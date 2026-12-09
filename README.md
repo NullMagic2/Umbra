@@ -32,15 +32,16 @@ Umbra is a native code editor written entirely in Rust, built as a lighter alter
 - Optional project embeddings and a local ChromaDB knowledge base for documentation lookups.
 - Image attachments for models that support vision.
 
-## Installing on Ubuntu or Debian
+## Installing on Debian, Ubuntu or Linux Mint
 
-Build the package and install it:
+Download the package for your system from the [latest release](https://github.com/NullMagic2/Umbra/releases/latest). There is one each for Debian 13, Ubuntu 26.04 and Linux Mint 22.3.
 
 ```bash
-./build_deb.sh
 sudo apt install ./umbra-code-editor_*_amd64.deb
 umbra-code-editor
 ```
+
+To build the package yourself, run `./build_deb.sh`. A package only installs on systems at least as new as the one it was built on.
 
 ## Building from source
 
@@ -49,7 +50,9 @@ umbra-code-editor
 Install Rust, CMake, a C++ compiler and the GTK3 development libraries:
 
 ```bash
-sudo apt install build-essential cmake pkg-config libclang-dev libgtk-3-dev \
+sudo apt install build-essential cmake pkg-config libclang-dev libssl-dev dpkg-dev \
+    libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev \
+    libgl1-mesa-dev libegl1-mesa-dev libglu1-mesa-dev \
     libxkbcommon-dev libwayland-dev libx11-dev libxtst-dev libsm-dev libice-dev \
     libpng-dev libjpeg-dev libexpat1-dev libtiff-dev zlib1g-dev
 ```
