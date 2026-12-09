@@ -7,7 +7,7 @@ export DEBIAN_FRONTEND=noninteractive
 
 apt-get update
 apt-get install -y --no-install-recommends \
-    ca-certificates curl build-essential cmake pkg-config libclang-dev dpkg-dev python3 \
+    ca-certificates curl build-essential cmake pkg-config libclang-dev libssl-dev dpkg-dev python3 git \
     libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev \
     libgl1-mesa-dev libegl1-mesa-dev libglu1-mesa-dev \
     libxkbcommon-dev libwayland-dev libx11-dev libxtst-dev libsm-dev libice-dev \
