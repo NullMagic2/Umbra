@@ -1,0 +1,75 @@
+{
+  "config": {
+    "name": "python",
+    "friendly_name": "Python",
+    "lexer_id": "STC_LEX_PYTHON",
+    "extensions": [
+      ".py",
+      ".pyw"
+    ],
+    "background_color": "#2B2017",
+    "text_color": "#D4C5A9",
+    "font_face": "Monospace",
+    "font_size": 17,
+    "line_number_background": "#211810",
+    "line_number_color": "#7A6A52",
+    "font_bold": false,
+    "font_italic": false,
+    "line_number_bold": false,
+    "line_number_italic": false,
+    "keywords": {
+      "0": [
+        "break",
+        "class",
+        "continue",
+        "def",
+        "else",
+        "except",
+        "finally",
+        "for",
+        "from",
+        "if",
+        "import",
+        "pass",
+        "return",
+        "try",
+        "while"
+      ],
+      "1": []
+    },
+    "items": {
+      "Comment": {
+        "lexer_type": "STC_P_COMMENTLINE",
+        "color": "#A89474"
+      },
+      "Number": {
+        "lexer_type": "STC_P_NUMBER",
+        "color": "#B58953"
+      },
+      "String": {
+        "lexer_type": "STC_P_STRING",
+        "color": "#8B9F5E"
+      },
+      "Keyword": {
+        "lexer_type": "STC_P_WORD",
+        "color": "#C75D27"
+      },
+      "Class Name": {
+        "lexer_type": "STC_P_CLASSNAME",
+        "color": "#D4A030"
+      },
+      "Function Name": {
+        "lexer_type": "STC_P_DEFNAME",
+        "color": "#6D9B8B"
+      },
+      "Operator": {
+        "lexer_type": "STC_P_OPERATOR",
+        "color": "#C4956A"
+      },
+      "Identifier": {
+        "lexer_type": "STC_P_IDENTIFIER",
+        "color": "#D4C5A9"
+      }
+    }
+  }
+}

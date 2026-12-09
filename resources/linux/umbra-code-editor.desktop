@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Umbra Code Editor
+GenericName=Code Editor
+Comment=Native Rust code editor with wxDragon UI, CodeGraph context, and local AI support
+Exec=/usr/bin/umbra-code-editor %F
+Icon=umbra-code-editor
+Terminal=false
+Categories=Development;TextEditor;IDE;
+Keywords=code;editor;rust;python;ai;strata;unsloth;codegraph;
+MimeType=text/plain;text/x-csrc;text/x-c++src;text/x-chdr;text/x-python;text/x-rust;text/javascript;application/json;text/markdown;text/x-shellscript;
+StartupNotify=true
+StartupWMClass=umbra-code-editor

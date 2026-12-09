@@ -1,0 +1,77 @@
+{
+    "config": {
+        "name": "text",
+        "friendly_name": "Umbra Dark",
+        "comment": "Default dark Umbra theme.",
+        "lexer_id": "STC_LEX_NULL",
+        "extensions": [],
+        "background_color": "#1E1E1E",
+        "text_color": "#D4D4D4",
+        "font_face": "Monospace",
+        "font_size": 11,
+        "line_number_background": "#181818",
+        "line_number_color": "#858585",
+        "font_bold": false,
+        "font_italic": false,
+        "line_number_bold": false,
+        "line_number_italic": false,
+        "keywords": {
+            "0": [],
+            "1": []
+        },
+        "items": {
+            "Keyword": {
+                "lexer_type": "STC_C_WORD",
+                "color": "#569CD6"
+            },
+            "Type": {
+                "lexer_type": "STC_C_WORD2",
+                "color": "#4EC9B0"
+            },
+            "String": {
+                "lexer_type": "STC_C_STRING",
+                "color": "#CE9178"
+            },
+            "Number": {
+                "lexer_type": "STC_C_NUMBER",
+                "color": "#B5CEA8"
+            },
+            "Comment": {
+                "lexer_type": "STC_C_COMMENTLINE",
+                "color": "#6A9955"
+            },
+            "Function": {
+                "lexer_type": "STC_P_DEFNAME",
+                "color": "#DCDCAA"
+            },
+            "Macro": {
+                "lexer_type": "STC_C_PREPROCESSOR",
+                "color": "#C586C0"
+            },
+            "Operator": {
+                "lexer_type": "STC_C_OPERATOR",
+                "color": "#D4D4D4"
+            },
+            "Preprocessor": {
+                "lexer_type": "STC_C_PREPROCESSOR",
+                "color": "#C586C0"
+            },
+            "Attribute": {
+                "lexer_type": "STC_P_DECORATOR",
+                "color": "#D7BA7D"
+            },
+            "Global Variable": {
+                "lexer_type": "STC_C_GLOBALCLASS",
+                "color": "#4FC1FF"
+            },
+            "Local Variable": {
+                "lexer_type": "STC_C_IDENTIFIER",
+                "color": "#9CDCFE"
+            }
+        },
+        "ai_panel_color": "#D4D4D4",
+        "ai_panel_size": 11,
+        "ai_panel_bold": false,
+        "ai_panel_italic": false
+    }
+}

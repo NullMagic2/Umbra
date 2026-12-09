@@ -1,0 +1,157 @@
+{
+  "config": {
+    "name": "python",
+    "friendly_name": "Python",
+    "lexer_id": "STC_LEX_PYTHON",
+    "extensions": [
+      ".py"
+    ],
+    "background_color": "#FFFFFF",
+    "text_color": "#000000",
+    "font_face": "Consolas",
+    "font_size": 14,
+    "line_number_background": "#F0F0F0",
+    "line_number_color": "#606060",
+    "keywords": {
+      "0": [
+        "and",
+        "as",
+        "assert",
+        "break",
+        "class",
+        "continue",
+        "def",
+        "del",
+        "elif",
+        "else",
+        "except",
+        "exec",
+        "finally",
+        "for",
+        "from",
+        "global",
+        "if",
+        "import",
+        "in",
+        "is",
+        "lambda",
+        "not",
+        "or",
+        "pass",
+        "print",
+        "raise",
+        "return",
+        "try",
+        "while",
+        "with",
+        "yield",
+        "True",
+        "False",
+        "None"
+      ]
+    },
+    "items": {
+      "Default Text": {
+        "lexer_type": "STC_P_DEFAULT",
+        "color": "#000000",
+        "bold": false,
+        "italic": false
+      },
+      "Comment (Line)": {
+        "lexer_type": "STC_P_COMMENTLINE",
+        "color": "#008000",
+        "bold": false,
+        "italic": false
+      },
+      "Number": {
+        "lexer_type": "STC_P_NUMBER",
+        "color": "#008080",
+        "bold": false,
+        "italic": false
+      },
+      "String": {
+        "lexer_type": "STC_P_STRING",
+        "color": "#800000",
+        "bold": false,
+        "italic": false
+      },
+      "Character": {
+        "lexer_type": "STC_P_CHARACTER",
+        "color": "#800000",
+        "bold": false,
+        "italic": false
+      },
+      "Keywords": {
+        "lexer_type": "STC_P_WORD",
+        "color": "#0000FF",
+        "bold": true,
+        "italic": false
+      },
+      "Triple Quote": {
+        "lexer_type": "STC_P_TRIPLE",
+        "color": "#800000",
+        "bold": false,
+        "italic": false
+      },
+      "Triple Double Quote": {
+        "lexer_type": "STC_P_TRIPLEDOUBLE",
+        "color": "#800000",
+        "bold": false,
+        "italic": false
+      },
+      "Class Name": {
+        "lexer_type": "STC_P_CLASSNAME",
+        "color": "#0000FF",
+        "bold": true,
+        "italic": false
+      },
+      "Function Name": {
+        "lexer_type": "STC_P_DEFNAME",
+        "color": "#007F7F",
+        "bold": true,
+        "italic": false
+      },
+      "Operator": {
+        "lexer_type": "STC_P_OPERATOR",
+        "color": "#000000",
+        "bold": true,
+        "italic": false
+      },
+      "Identifier": {
+        "lexer_type": "STC_P_IDENTIFIER",
+        "color": "#000000",
+        "bold": false,
+        "italic": false
+      }
+    },
+    "categories": {
+      "Comments": [
+        "STC_P_COMMENTLINE",
+        "STC_P_COMMENTBLOCK"
+      ],
+      "Operators": [
+        "STC_P_OPERATOR"
+      ],
+      "Literal strings": [
+        "STC_P_STRING",
+        "STC_P_CHARACTER",
+        "STC_P_TRIPLE",
+        "STC_P_TRIPLEDOUBLE"
+      ],
+      "Function identifiers": [
+        "STC_P_DEFNAME"
+      ],
+      "Class identifiers": [
+        "STC_P_CLASSNAME"
+      ],
+      "Parentheses": [],
+      "Brackets": [],
+      "Keywords": [
+        "STC_P_WORD"
+      ],
+      "Numbers": [
+        "STC_P_NUMBER"
+      ]
+    }
+  }
+}

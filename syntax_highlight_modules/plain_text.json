@@ -1,0 +1,40 @@
+{
+    "config": {
+        "name": "text",
+        "comment": "This can be used as a base for other syntax highlight modules.",
+        "friendly_name": "Plain text",
+        "lexer_id": "STC_LEX_NULL",
+        "extensions": [
+            ".txt",
+            ".log",
+            ".text",
+            ".readme",
+            ".nfo"
+        ],
+        "background_color": "#FFFFFF",
+        "text_color": "#000000",
+        "font_face": "Consolas",
+        "font_size": 12,
+        "line_number_background": "#F0F0F0",
+        "line_number_color": "#2B91AF",
+        "font_bold": false,
+        "font_italic": false,
+        "line_number_bold": false,
+        "line_number_italic": false,
+        "keywords": {
+            "0": [],
+            "1": [],
+            "2": []
+        },
+        "items": {
+            "Default": {
+                "lexer_type": "STC_C_DEFAULT",
+                "color": "#000000"
+            }
+        },
+        "ai_panel_color": "#80FF80",
+        "ai_panel_size": 12,
+        "ai_panel_bold": true,
+        "ai_panel_italic": false
+    }
+}

@@ -1,0 +1,218 @@
+{
+  "config": {
+    "name": "cpp",
+    "friendly_name": "C++",
+    "lexer_id": "STC_LEX_CPP",
+    "extensions": [
+      ".cpp",
+      ".hpp",
+      ".cc",
+      ".cxx"
+    ],
+    "background_color": "#FFFFFF",
+    "text_color": "#000000",
+    "font_face": "Consolas",
+    "font_size": 14,
+    "line_number_background": "#F0F0F0",
+    "line_number_color": "#606060",
+    "keywords": {
+      "0": [
+        "alignas",
+        "alignof",
+        "and",
+        "and_eq",
+        "asm",
+        "atomic_cancel",
+        "atomic_commit",
+        "atomic_noexcept",
+        "auto",
+        "bitand",
+        "bitor",
+        "bool",
+        "break",
+        "case",
+        "catch",
+        "char",
+        "char16_t",
+        "char32_t",
+        "class",
+        "compl",
+        "concept",
+        "const",
+        "constexpr",
+        "const_cast",
+        "continue",
+        "decltype",
+        "default",
+        "delete",
+        "do",
+        "double",
+        "dynamic_cast",
+        "else",
+        "enum",
+        "explicit",
+        "export",
+        "extern",
+        "false",
+        "float",
+        "for",
+        "friend",
+        "goto",
+        "if",
+        "inline",
+        "int",
+        "long",
+        "mutable",
+        "namespace",
+        "new",
+        "noexcept",
+        "not",
+        "not_eq",
+        "nullptr",
+        "operator",
+        "or",
+        "or_eq",
+        "private",
+        "protected",
+        "public",
+        "register",
+        "reinterpret_cast",
+        "requires",
+        "return",
+        "short",
+        "signed",
+        "sizeof",
+        "static",
+        "static_assert",
+        "static_cast",
+        "struct",
+        "switch",
+        "template",
+        "this",
+        "thread_local",
+        "throw",
+        "true",
+        "try",
+        "typedef",
+        "typeid",
+        "typename",
+        "union",
+        "unsigned",
+        "using",
+        "virtual",
+        "void",
+        "volatile",
+        "wchar_t",
+        "while",
+        "xor",
+        "xor_eq"
+      ],
+      "1": [
+        "std"
+      ]
+    },
+    "items": {
+      "Default Text": {
+        "lexer_type": "STC_C_DEFAULT",
+        "color": "#000000",
+        "bold": false,
+        "italic": false
+      },
+      "Comment (Block)": {
+        "lexer_type": "STC_C_COMMENT",
+        "color": "#008000",
+        "bold": false,
+        "italic": false
+      },
+      "Comment (Line)": {
+        "lexer_type": "STC_C_COMMENTLINE",
+        "color": "#008000",
+        "bold": false,
+        "italic": false
+      },
+      "Comment (Doc)": {
+        "lexer_type": "STC_C_COMMENTDOC",
+        "color": "#008000",
+        "bold": false,
+        "italic": false
+      },
+      "Number": {
+        "lexer_type": "STC_C_NUMBER",
+        "color": "#008080",
+        "bold": false,
+        "italic": false
+      },
+      "Keywords": {
+        "lexer_type": "STC_C_WORD",
+        "color": "#0000FF",
+        "bold": true,
+        "italic": false
+      },
+      "Standard Library": {
+        "lexer_type": "STC_C_WORD2",
+        "color": "#000080",
+        "bold": true,
+        "italic": false
+      },
+      "String": {
+        "lexer_type": "STC_C_STRING",
+        "color": "#800000",
+        "bold": false,
+        "italic": false
+      },
+      "Character": {
+        "lexer_type": "STC_C_CHARACTER",
+        "color": "#800000",
+        "bold": false,
+        "italic": false
+      },
+      "Preprocessor": {
+        "lexer_type": "STC_C_PREPROCESSOR",
+        "color": "#808000",
+        "bold": false,
+        "italic": false
+      },
+      "Operator": {
+        "lexer_type": "STC_C_OPERATOR",
+        "color": "#000000",
+        "bold": true,
+        "italic": false
+      },
+      "Identifier": {
+        "lexer_type": "STC_C_IDENTIFIER",
+        "color": "#000000",
+        "bold": false,
+        "italic": false
+      }
+    },
+    "categories": {
+      "Comments": [
+        "STC_C_COMMENT",
+        "STC_C_COMMENTLINE",
+        "STC_C_COMMENTDOC"
+      ],
+      "Operators": [
+        "STC_C_OPERATOR"
+      ],
+      "Literal strings": [
+        "STC_C_STRING",
+        "STC_C_CHARACTER"
+      ],
+      "Function identifiers": [],
+      "Parentheses": [],
+      "Brackets": [],
+      "Keywords": [
+        "STC_C_WORD"
+      ],
+      "Standard Library": [
+        "STC_C_WORD2"
+      ],
+      "Preprocessor": [
+        "STC_C_PREPROCESSOR"
+      ],
+      "Numbers": [
+        "STC_C_NUMBER"
+      ]
+    }
+  }
+}

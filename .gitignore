@@ -1,0 +1,11 @@
+/target/
+**/__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+Thumbs.db
+
+# Build outputs
+/umbra-code-editor
+/umbra-code-editor.exe
+*.deb

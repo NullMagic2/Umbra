@@ -1,0 +1,138 @@
+{
+    "config": {
+        "name": "cpp",
+        "friendly_name": "C++",
+        "lexer_id": "STC_LEX_CPP",
+        "extensions": [
+            ".cc",
+            ".cpp",
+            ".h",
+            ".hpp",
+            ".cxx"
+        ],
+        "background_color": "#000000",
+        "text_color": "#FFFFFF",
+        "font_face": "Cascadia Mono",
+        "font_size": 13,
+        "line_number_background": "#004080",
+        "line_number_color": "#FFFFFF",
+        "keywords": {
+            "0": [
+                "alignas",
+                "alignof",
+                "asm",
+                "break",
+                "case",
+                "catch",
+                "class",
+                "concept",
+                "const",
+                "const_cast",
+                "constexpr",
+                "continue",
+                "decltype",
+                "default",
+                "delete",
+                "do",
+                "dynamic_cast",
+                "else",
+                "enum",
+                "explicit",
+                "export",
+                "extern",
+                "false",
+                "for",
+                "friend",
+                "goto",
+                "if",
+                "inline",
+                "mutable",
+                "namespace",
+                "new",
+                "noexcept",
+                "nullptr",
+                "operator",
+                "private",
+                "protected",
+                "public",
+                "register",
+                "reinterpret_cast",
+                "requires",
+                "return",
+                "sizeof",
+                "static",
+                "static_cast",
+                "struct",
+                "switch",
+                "template",
+                "this",
+                "thread_local",
+                "throw",
+                "true",
+                "try",
+                "typedef",
+                "typeid",
+                "typename",
+                "union",
+                "using",
+                "virtual",
+                "volatile",
+                "while"
+            ],
+            "1": [
+                "auto",
+                "bool",
+                "char",
+                "char16_t",
+                "char32_t",
+                "double",
+                "float",
+                "int",
+                "long",
+                "short",
+                "signed",
+                "unsigned",
+                "void",
+                "wchar_t"
+            ]
+        },
+        "items": {
+            "Comment": {
+                "lexer_type": "STC_C_COMMENT",
+                "color": "#2BFF2B"
+            },
+            "Comment line": {
+                "lexer_type": "STC_C_COMMENTLINE",
+                "color": "#31F995"
+            },
+            "Number": {
+                "lexer_type": "STC_C_NUMBER",
+                "color": "#007F7F"
+            },
+            "Brackets & operators": {
+                "lexer_type": "STC_C_OPERATOR",
+                "color": "#FC03E3" 
+            },
+            "String": {
+                "lexer_type": "STC_C_STRING",
+                "color": "#FF2F2F"
+            },
+            "Preprocessor": {
+                "lexer_type": "STC_C_PREPROCESSOR",
+                "color": "#F2F200"
+            },
+            "Primary keywords": {
+                "lexer_type": "STC_C_WORD",
+                "color": "#FFFF00"
+            },
+            "Secondary keywords": {
+                "lexer_type": "STC_C_WORD2",
+                "color": "#FFCC00"
+            }
+        },
+        "font_bold": false,
+        "font_italic": false,
+        "line_number_bold": true,
+        "line_number_italic": false
+    }
+}

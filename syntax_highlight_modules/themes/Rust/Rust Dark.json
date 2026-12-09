@@ -1,0 +1,160 @@
+{
+  "config": {
+    "name": "rust",
+    "friendly_name": "Rust",
+    "lexer_id": "STC_LEX_RUST",
+    "extensions": [
+      ".rs"
+    ],
+    "background_color": "#1E1E1E",
+    "text_color": "#D4D4D4",
+    "font_face": "Consolas",
+    "font_size": 14,
+    "line_number_background": "#181818",
+    "line_number_color": "#858585",
+    "ai_panel_color": "#D4D4D4",
+    "ai_panel_size": 14,
+    "keywords": {
+      "0": [
+        "as",
+        "async",
+        "await",
+        "break",
+        "const",
+        "continue",
+        "crate",
+        "dyn",
+        "else",
+        "enum",
+        "extern",
+        "false",
+        "fn",
+        "for",
+        "if",
+        "impl",
+        "in",
+        "let",
+        "loop",
+        "match",
+        "mod",
+        "move",
+        "mut",
+        "pub",
+        "ref",
+        "return",
+        "self",
+        "Self",
+        "static",
+        "struct",
+        "super",
+        "trait",
+        "true",
+        "type",
+        "unsafe",
+        "use",
+        "where",
+        "while"
+      ],
+      "1": [
+        "bool",
+        "char",
+        "str",
+        "String",
+        "usize",
+        "isize",
+        "u8",
+        "u16",
+        "u32",
+        "u64",
+        "u128",
+        "i8",
+        "i16",
+        "i32",
+        "i64",
+        "i128",
+        "f32",
+        "f64",
+        "Option",
+        "Result",
+        "Vec",
+        "Box",
+        "Arc",
+        "Rc"
+      ]
+    },
+    "items": {
+      "Default": {
+        "lexer_type": "STC_RUST_DEFAULT",
+        "color": "#D4D4D4",
+        "bold": false,
+        "italic": false
+      },
+      "Keywords": {
+        "lexer_type": "STC_RUST_WORD",
+        "color": "#569CD6",
+        "bold": true,
+        "italic": false
+      },
+      "Types": {
+        "lexer_type": "STC_RUST_WORD2",
+        "color": "#4EC9B0",
+        "bold": false,
+        "italic": false
+      },
+      "Strings": {
+        "lexer_type": "STC_RUST_STRING",
+        "color": "#CE9178",
+        "bold": false,
+        "italic": false
+      },
+      "Numbers": {
+        "lexer_type": "STC_RUST_NUMBER",
+        "color": "#B5CEA8",
+        "bold": false,
+        "italic": false
+      },
+      "Comments": {
+        "lexer_type": "STC_RUST_COMMENTLINE",
+        "color": "#6A9955",
+        "bold": false,
+        "italic": false
+      },
+      "Functions": {
+        "lexer_type": "function",
+        "color": "#DCDCAA",
+        "bold": false,
+        "italic": false
+      },
+      "Macros": {
+        "lexer_type": "macro",
+        "color": "#C586C0",
+        "bold": false,
+        "italic": false
+      },
+      "Operators": {
+        "lexer_type": "STC_RUST_OPERATOR",
+        "color": "#D4D4D4",
+        "bold": false,
+        "italic": false
+      },
+      "Attributes": {
+        "lexer_type": "attribute",
+        "color": "#D7BA7D",
+        "bold": false,
+        "italic": false
+      },
+      "Global Variable": {
+        "lexer_type": "global_variable",
+        "color": "#4FC1FF",
+        "bold": false,
+        "italic": false
+      },
+      "Local Variable": {
+        "lexer_type": "local_variable",
+        "color": "#9CDCFE",
+        "bold": false,
+        "italic": false
+      }
+    }
+  }
+}

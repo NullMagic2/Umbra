@@ -1,0 +1,41 @@
+{
+    "config": {
+        "name": "text",
+        "comment": "This can be used as a base for other syntax highlight modules.",
+        "friendly_name": "Plain text",
+        "lexer_id": "STC_LEX_NULL",
+        "extensions": [
+            ".txt",
+            ".log",
+            ".text",
+            ".readme",
+            ".nfo"
+        ],
+        "background_color": "#1F2329",
+        "text_color": "#D8DEE9",
+        "font_face": "Cascadia Mono",
+        "font_size": 12,
+        "line_number_background": "#1A1E24",
+        "line_number_color": "#7F8A9A",
+        "font_bold": false,
+        "font_italic": false,
+        "line_number_bold": false,
+        "line_number_italic": false,
+        "keywords": {
+            "0": [],
+            "1": [],
+            "2": []
+        },
+        "items": {
+            "Default": {
+                "lexer_type": "STC_C_DEFAULT",
+                "color": "#D8DEE9"
+            }
+        },
+        "ai_panel_color": "#D8DEE9",
+        "ai_panel_size": 10,
+        "ai_panel_bold": false,
+        "ai_panel_italic": false,
+        "ai_panel_font_face": "Segoe UI Variable Text"
+    }
+}

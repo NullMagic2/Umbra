@@ -1,0 +1,26 @@
+[package]
+name = "umbra-code-editor"
+version = "0.7.2"
+edition = "2024"
+description = "Native Rust port of Umbra Code Editor with wxDragon UI and CodeGraph-powered agent context"
+license = "MIT"
+
+[dependencies]
+codegraph = { path = "CodeGraph" }
+wxdragon = { version = "0.9.25", default-features = false, features = ["stc", "richtext", "webview"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+encoding_rs = "0.8"
+# Decodes attached PNG/JPEG images for the AI panel thumbnails.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[dev-dependencies]
+tempfile = "3"

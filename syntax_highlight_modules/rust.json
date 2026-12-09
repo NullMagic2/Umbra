@@ -1,0 +1,142 @@
+{
+    "config": {
+        "name": "rust",
+        "friendly_name": "Rust",
+        "comment": "Default Rust syntax highlight module.",
+        "lexer_id": "STC_LEX_RUST",
+        "extensions": [
+            ".rs"
+        ],
+        "background_color": "#1F2329",
+        "text_color": "#D8DEE9",
+        "font_face": "Monospace",
+        "font_size": 12,
+        "line_number_background": "#1A1E24",
+        "line_number_color": "#7F8A9A",
+        "font_bold": false,
+        "font_italic": false,
+        "line_number_bold": false,
+        "line_number_italic": false,
+        "keywords": {
+            "0": [
+                "as",
+                "async",
+                "await",
+                "break",
+                "const",
+                "continue",
+                "crate",
+                "dyn",
+                "else",
+                "enum",
+                "extern",
+                "false",
+                "fn",
+                "for",
+                "if",
+                "impl",
+                "in",
+                "let",
+                "loop",
+                "match",
+                "mod",
+                "move",
+                "mut",
+                "pub",
+                "ref",
+                "return",
+                "self",
+                "Self",
+                "static",
+                "struct",
+                "super",
+                "trait",
+                "true",
+                "try",
+                "type",
+                "union",
+                "unsafe",
+                "use",
+                "where",
+                "while",
+                "yield"
+            ],
+            "1": [
+                "bool",
+                "char",
+                "str",
+                "String",
+                "usize",
+                "isize",
+                "u8",
+                "u16",
+                "u32",
+                "u64",
+                "u128",
+                "i8",
+                "i16",
+                "i32",
+                "i64",
+                "i128",
+                "f32",
+                "f64",
+                "Option",
+                "Result",
+                "Vec",
+                "Box",
+                "Arc",
+                "Rc"
+            ]
+        },
+        "items": {
+            "Keyword": {
+                "lexer_type": "STC_C_WORD",
+                "color": "#569CD6"
+            },
+            "Type": {
+                "lexer_type": "STC_C_WORD2",
+                "color": "#4EC9B0"
+            },
+            "String": {
+                "lexer_type": "STC_C_STRING",
+                "color": "#CE9178"
+            },
+            "Number": {
+                "lexer_type": "STC_C_NUMBER",
+                "color": "#B5CEA8"
+            },
+            "Comment": {
+                "lexer_type": "STC_C_COMMENTLINE",
+                "color": "#6A9955"
+            },
+            "Function": {
+                "lexer_type": "STC_P_DEFNAME",
+                "color": "#DCDCAA"
+            },
+            "Macro": {
+                "lexer_type": "STC_C_PREPROCESSOR",
+                "color": "#C586C0"
+            },
+            "Operator": {
+                "lexer_type": "STC_C_OPERATOR",
+                "color": "#D8DEE9"
+            },
+            "Attribute": {
+                "lexer_type": "STC_P_DECORATOR",
+                "color": "#D7BA7D"
+            },
+            "Global Variable": {
+                "lexer_type": "STC_C_GLOBALCLASS",
+                "color": "#4FC1FF"
+            },
+            "Local Variable": {
+                "lexer_type": "STC_C_IDENTIFIER",
+                "color": "#9CDCFE"
+            }
+        },
+        "ai_panel_color": "#D8DEE9",
+        "ai_panel_size": 11,
+        "ai_panel_bold": false,
+        "ai_panel_italic": false
+    }
+}

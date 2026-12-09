@@ -1,0 +1,77 @@
+{
+  "config": {
+    "name": "yaml",
+    "friendly_name": "YAML",
+    "lexer_id": "STC_LEX_YAML",
+    "extensions": [
+      ".yaml",
+      ".yml"
+    ],
+    "background_color": "#1E1E1E",
+    "text_color": "#D8D8D8",
+    "font_face": "Consolas",
+    "font_size": 18,
+    "line_number_background": "#181818",
+    "line_number_color": "#8D8D8D",
+    "ai_panel_color": "#D8D8D8",
+    "ai_panel_size": 18,
+    "keywords": {
+      "0": [],
+      "1": []
+    },
+    "items": {
+      "Default": {
+        "lexer_type": "default",
+        "color": "#D8D8D8"
+      },
+      "Keyword": {
+        "lexer_type": "keyword",
+        "color": "#5CA2DC"
+      },
+      "Type": {
+        "lexer_type": "type",
+        "color": "#54CFB6"
+      },
+      "String": {
+        "lexer_type": "string",
+        "color": "#D4977E"
+      },
+      "Number": {
+        "lexer_type": "number",
+        "color": "#BBD4AE"
+      },
+      "Comment": {
+        "lexer_type": "comment",
+        "color": "#72A15D"
+      },
+      "Function": {
+        "lexer_type": "function",
+        "color": "#E0E0AE"
+      },
+      "Macro": {
+        "lexer_type": "macro",
+        "color": "#CB8CC6"
+      },
+      "Operator": {
+        "lexer_type": "operator",
+        "color": "#D8D8D8"
+      },
+      "Preprocessor": {
+        "lexer_type": "preprocessor",
+        "color": "#CB8CC6"
+      },
+      "Attribute": {
+        "lexer_type": "attribute",
+        "color": "#DDBF83"
+      },
+      "Heading": {
+        "lexer_type": "heading",
+        "color": "#55C7FF"
+      },
+      "Link": {
+        "lexer_type": "link",
+        "color": "#3D9AFF"
+      }
+    }
+  }
+}

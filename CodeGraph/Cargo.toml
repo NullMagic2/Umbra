@@ -1,0 +1,23 @@
+[package]
+name = "codegraph"
+version = "0.6.11"
+edition = "2021"
+description = "Extensible source and binary code graph for selective analysis, AI context management, and reverse engineering"
+license = "MIT"
+
+[workspace]
+members = ["demo"]
+resolver = "2"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tree-sitter = "0.26.12"
+tree-sitter-c = "0.24.2"
+tree-sitter-cpp = "0.23.4"
+tree-sitter-rust = "0.24.2"
+tree-sitter-python = "0.25.0"
+tree-sitter-pascal = "0.10.2"
+
+goblin = "0.10.7"
+iced-x86 = { version = "1.21.0", default-features = false, features = ["std", "decoder", "nasm", "instr_info"] }

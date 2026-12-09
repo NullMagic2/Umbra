@@ -1,0 +1,1014 @@
+use crate::agent::{AgentClient, AgentError, ConversationHistory};
+use crate::codegraph_service::{CodeGraphService, CodeGraphSnapshot, GraphError, IndexStatus, IndexSummary};
+use crate::document::{same_path, EditorDocument};
+use crate::project::{ProjectConfig, UmbraProjectFile};
+use crate::session;
+use crate::settings::{AiProvider, Settings};
+use crate::validation::ValidationFinding;
+use regex::RegexBuilder;
+use serde_json::json;
+use std::collections::HashSet;
+use std::io;
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum AppError {
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+    #[error("CodeGraph error: {0}")]
+    Graph(#[from] GraphError),
+    #[error("agent error: {0}")]
+    Agent(#[from] AgentError),
+    #[error("no active document")]
+    NoActiveDocument,
+    #[error("invalid document index {0}")]
+    InvalidDocument(usize),
+    #[error("find expression is invalid: {0}")]
+    InvalidFindExpression(#[from] regex::Error),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FindOptions {
+    pub case_sensitive: bool,
+    pub regex: bool,
+    pub whole_word: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextMatch {
+    pub start: usize,
+    pub end: usize,
+}
+
+pub struct AppModel {
+    pub settings: Settings,
+    settings_path: PathBuf,
+    documents: Vec<EditorDocument>,
+    active: usize,
+    next_document_id: u64,
+    graph: CodeGraphService,
+    pub conversation: ConversationHistory,
+    pub validation_findings: Vec<ValidationFinding>,
+    pub validation_generation: u64,
+}
+
+impl AppModel {
+    #[cfg(test)]
+    pub(crate) fn tool_test_model(root: PathBuf) -> Self {
+        let mut settings=Settings::default();
+        settings.project_root=Some(root.clone());
+        settings.project=ProjectConfig::from_root(root.clone());
+        settings.autosave_recovery=false;
+        settings.reopen_session=false;
+        Self { settings, settings_path:root.join("test-settings.json"), documents:vec![EditorDocument::untitled(1)],
+            active:0,next_document_id:2,graph:CodeGraphService::new(),conversation:ConversationHistory::default(),
+            validation_findings:Vec::new(),validation_generation:0 }
+    }
+
+    pub fn load() -> Result<Self, AppError> {
+        let (mut settings, path) = Settings::load_or_migrate()?;
+        settings.prune_missing_recent_files();
+        settings.save_to(&path)?;
+
+        let mut model = Self {
+            settings,
+            settings_path: path,
+            documents: Vec::new(),
+            active: 0,
+            next_document_id: 1,
+            graph: CodeGraphService::new(),
+            conversation: ConversationHistory::default(),
+            validation_findings: Vec::new(),
+            validation_generation: 0,
+        };
+
+        let mut restored_recovery_ids = HashSet::new();
+        if model.settings.reopen_session {
+            let _ = model.restore_session(&mut restored_recovery_ids);
+        }
+        if model.settings.autosave_recovery {
+            let _ = model.restore_recovery(&restored_recovery_ids);
+        }
+        if model.documents.is_empty() {
+            let id = model.next_id();
+            model.documents.push(EditorDocument::untitled(id));
+        }
+        Ok(model)
+    }
+
+    fn next_id(&mut self) -> u64 {
+        let id = self.next_document_id;
+        self.next_document_id += 1;
+        id
+    }
+
+    pub fn documents(&self) -> &[EditorDocument] {
+        &self.documents
+    }
+
+    pub fn active_index(&self) -> usize {
+        self.active
+    }
+
+    pub fn active_document(&self) -> Option<&EditorDocument> {
+        self.documents.get(self.active)
+    }
+
+    pub fn active_document_mut(&mut self) -> Option<&mut EditorDocument> {
+        self.documents.get_mut(self.active)
+    }
+
+    pub fn new_document(&mut self) -> usize {
+        let id = self.next_id();
+        self.documents.push(EditorDocument::untitled(id));
+        self.active = self.documents.len() - 1;
+        let _ = self.persist_session();
+        self.active
+    }
+
+    pub fn open_document(&mut self, path: impl AsRef<Path>) -> Result<usize, AppError> {
+        let path = path.as_ref().to_path_buf();
+        if let Some(index) = self
+            .documents
+            .iter()
+            .position(|d| d.path.as_deref().is_some_and(|p| same_path(p, &path)))
+        {
+            self.active = index;
+            return Ok(index);
+        }
+
+        let doc = EditorDocument::open(self.next_id(), &path)?;
+        if self.documents.len() == 1
+            && self.documents[0].path.is_none()
+            && self.documents[0].text.is_empty()
+            && !self.documents[0].dirty
+        {
+            self.documents[0] = doc;
+            self.active = 0;
+        } else {
+            self.documents.push(doc);
+            self.active = self.documents.len() - 1;
+        }
+
+        self.settings.remember_file(path);
+        self.save_settings()?;
+        let _ = self.persist_session();
+        Ok(self.active)
+    }
+
+    pub fn activate(&mut self, index: usize) -> Result<(), AppError> {
+        if index >= self.documents.len() {
+            return Err(AppError::InvalidDocument(index));
+        }
+        self.active = index;
+        let _ = self.persist_session();
+        Ok(())
+    }
+
+    pub fn has_dirty_documents(&self) -> bool {
+        self.documents.iter().any(|d| d.dirty)
+    }
+
+    /// Updates the text of document `index` (which need not be the active one).
+    pub fn sync_text_at(&mut self, index: usize, text: String) -> Result<(), AppError> {
+        let recovery = self.settings.autosave_recovery;
+        let doc = self.documents.get_mut(index).ok_or(AppError::InvalidDocument(index))?;
+        doc.set_text(text);
+        if recovery {
+            let _ = session::write_recovery(doc);
+        }
+        Ok(())
+    }
+
+    /// Updates an open tab after `write_file` wrote directly to disk so the editor buffer,
+    /// dirty flag, disk timestamp, and CodeGraph stay in sync with disk.
+    pub fn sync_saved_disk_text_at(&mut self, index: usize, text: String) -> Result<(), AppError> {
+        let (path, source, id) = {
+            let doc = self.documents.get_mut(index).ok_or(AppError::InvalidDocument(index))?;
+            doc.text = text.replace("\r\n", "\n").replace('\r', "\n");
+            doc.dirty = false;
+            doc.last_disk_modified = doc
+                .path
+                .as_ref()
+                .and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+            (doc.path.clone(), doc.text.clone(), doc.id)
+        };
+        if let Some(p) = path {
+            let _ = self.graph.index_source(&p, source);
+        }
+        let _ = session::clear_recovery(id);
+        let _ = self.persist_session();
+        Ok(())
+    }
+
+    pub fn sync_active_text(&mut self, text: String) -> Result<(), AppError> {
+        let recovery = self.settings.autosave_recovery;
+        let doc = self.active_document_mut().ok_or(AppError::NoActiveDocument)?;
+        doc.set_text(text);
+        if recovery {
+            let _ = session::write_recovery(doc);
+        }
+        Ok(())
+    }
+
+    pub fn refresh_graph_buffers(&mut self) {
+        for doc in &self.documents {
+            if let Some(path) = &doc.path {
+                let _ = self.graph.index_source_if_changed(path, &doc.text);
+            }
+        }
+    }
+
+    pub fn save_active(&mut self) -> Result<(), AppError> {
+        let (path, source, id) = {
+            let doc = self.active_document_mut().ok_or(AppError::NoActiveDocument)?;
+            doc.save()?;
+            (doc.path.clone(), doc.text.clone(), doc.id)
+        };
+        if let Some(path) = path {
+            self.settings.remember_file(path.clone());
+            let _ = self.graph.index_source(&path, source);
+            self.save_settings()?;
+        }
+        let _ = session::clear_recovery(id);
+        let _ = self.persist_session();
+        Ok(())
+    }
+
+    /// Saves the document at `index` (which must have a path), like `save_active`.
+    pub fn save_document_at(&mut self, index: usize) -> Result<PathBuf, AppError> {
+        let (path, source, id) = {
+            let doc = self.documents.get_mut(index).ok_or(AppError::NoActiveDocument)?;
+            doc.save()?;
+            (doc.path.clone(), doc.text.clone(), doc.id)
+        };
+        let path = path.ok_or(AppError::NoActiveDocument)?;
+        let _ = self.graph.index_source(&path, source);
+        let _ = session::clear_recovery(id);
+        let _ = self.persist_session();
+        Ok(path)
+    }
+
+    pub fn save_active_as(&mut self, path: impl AsRef<Path>) -> Result<(), AppError> {
+        let path = path.as_ref().to_path_buf();
+        let old = self.active_document().and_then(|d| d.path.clone());
+        let (source, id) = {
+            let doc = self.active_document_mut().ok_or(AppError::NoActiveDocument)?;
+            doc.save_as(&path)?;
+            (doc.text.clone(), doc.id)
+        };
+        if let Some(old) = old {
+            if !same_path(&old, &path) {
+                self.graph.remove_path(old);
+            }
+        }
+        self.settings.remember_file(path.clone());
+        let _ = self.graph.index_source(&path, source);
+        self.save_settings()?;
+        let _ = session::clear_recovery(id);
+        let _ = self.persist_session();
+        Ok(())
+    }
+
+    pub fn close_active(&mut self) -> Result<(), AppError> {
+        self.close_document_at(self.active)
+    }
+
+    pub fn close_document_at(&mut self, index: usize) -> Result<(), AppError> {
+        if self.documents.is_empty() || index >= self.documents.len() {
+            return Ok(());
+        }
+        let id = self.documents[index].id;
+        self.documents.remove(index);
+        let _ = session::clear_recovery(id);
+        if self.documents.is_empty() {
+            let id = self.next_id();
+            self.documents.push(EditorDocument::untitled(id));
+            self.active = 0;
+        } else if index < self.active {
+            self.active = self.active.saturating_sub(1);
+        } else if self.active >= self.documents.len() {
+            self.active = self.documents.len() - 1;
+        }
+        let _ = self.persist_session();
+        Ok(())
+    }
+
+    pub fn open_folder_project(&mut self, folder: PathBuf) -> Result<(), AppError> {
+        self.settings.active_project_file = None;
+        let mut cfg = ProjectConfig::from_root(folder.clone());
+        let key = cfg.profile_key(None);
+        if let Some(profile) = self.settings.project_profiles.get(&key) {
+            cfg.ignore_entries = profile.ignore_entries.clone();
+        }
+        self.settings.project = cfg;
+        self.settings.remember_folder(folder.clone());
+        self.settings.project_root = Some(folder);
+        self.validation_findings.clear();
+        self.validation_generation = self.validation_generation.wrapping_add(1);
+        self.save_settings()
+    }
+
+    /// The folders of the open project (folder entries and the project root).
+    pub fn project_folders(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = self
+            .settings
+            .project
+            .enabled_entries()
+            .filter(|e| e.kind == crate::project::ProjectEntryKind::Folder)
+            .map(|e| e.path.clone())
+            .collect();
+        if let Some(root) = &self.settings.project_root {
+            if !out.iter().any(|p| p == root) {
+                out.push(root.clone());
+            }
+        }
+        out
+    }
+
+    /// The same directory used by shell and file tools and reported to the agent.
+    pub fn tool_working_directory(&self) -> Option<PathBuf> {
+        let active = self.active_document().and_then(|d| d.path.as_deref());
+        let folders = self.project_folders();
+        let directory = active
+            .and_then(|file| {
+                folders.iter().filter(|root| file.starts_with(root))
+                    .max_by_key(|root| root.components().count()).cloned()
+            })
+            .or_else(|| self.settings.project_root.clone().map(|root| {
+                if root.is_file() { root.parent().unwrap_or(&root).to_path_buf() } else { root }
+            }))
+            .or_else(|| folders.first().cloned())
+            .or_else(|| active.and_then(Path::parent).map(Path::to_path_buf))?;
+        Some(std::path::absolute(&directory).unwrap_or(directory))
+    }
+
+    /// Exact, case-preserving identity so approvals never leak between different projects.
+    pub fn directory_permission_key(&self) -> String {
+        let normalize = |p: &Path| crate::directory_access::normalize(p).unwrap_or_else(|_| p.to_path_buf());
+        if let Some(file) = &self.settings.active_project_file {
+            return format!("file:{}", normalize(file).display());
+        }
+        let mut roots: Vec<PathBuf> = self.settings.project.enabled_entries()
+            .map(|entry| normalize(&entry.path)).collect();
+        if roots.is_empty() {
+            roots.extend(self.tool_working_directory().as_deref().map(normalize));
+        }
+        roots.sort();
+        roots.dedup();
+        serde_json::to_string(&roots).unwrap_or_default()
+    }
+
+    pub fn saved_tool_directories(&self) -> Vec<PathBuf> {
+        self.settings.active_profile().directory_grants
+            .get(&self.directory_permission_key()).cloned().unwrap_or_default()
+    }
+
+    pub fn tool_write_allowed(&self, path: &Path, directory: bool) -> bool {
+        self.project_folders().iter().chain(self.saved_tool_directories().iter())
+            .any(|root| crate::directory_access::contains(root, path))
+            || (!directory && self.documents.iter().filter_map(|d| d.path.as_deref())
+                .any(|open| crate::directory_access::normalize(open).ok()
+                    .zip(crate::directory_access::normalize(path).ok()).is_some_and(|(a, b)| a == b)))
+    }
+
+    /// Drops CodeGraph modules whose files are neither open in a tab nor part of the open
+    /// project, so closed files leave the project tree and the AI's view.
+    pub fn prune_graph_to_scope(&mut self) {
+        let entries: Vec<PathBuf> = self.settings.project.enabled_entries().map(|e| e.path.clone()).collect();
+        let open: Vec<PathBuf> = self.documents.iter().filter_map(|d| d.path.clone()).collect();
+        let snap = self.graph.snapshot();
+        let stale: Vec<PathBuf> = snap
+            .module_names()
+            .iter()
+            .filter_map(|name| snap.module_path(name).map(Path::to_path_buf))
+            .filter(|p| {
+                !open.iter().any(|o| same_path(o, p))
+                    && !entries.iter().any(|e| same_path(e, p) || p.starts_with(e))
+            })
+            .collect();
+        for p in stale {
+            self.graph.remove_path(&p);
+        }
+    }
+
+    /// Whether a folder or .umbra project is open.
+    pub fn has_open_project(&self) -> bool {
+        self.settings.project_root.is_some()
+            || self.settings.active_project_file.is_some()
+            || !self.settings.project.entries.is_empty()
+    }
+
+    /// Closes the open folder / .umbra project: no project roots, and a CodeGraph index of only
+    /// the files open in tabs (which stay open).
+    pub fn close_folder_project(&mut self) -> Result<(), AppError> {
+        self.settings.active_project_file = None;
+        self.settings.project_root = None;
+        self.settings.project = ProjectConfig::default();
+        self.validation_findings.clear();
+        self.validation_generation = self.validation_generation.wrapping_add(1);
+        self.graph = CodeGraphService::new();
+        self.refresh_graph_buffers();
+        self.save_settings()
+    }
+
+    pub fn open_umbra_project(&mut self, path: &Path) -> Result<(), AppError> {
+        let (cfg, mut profile) = UmbraProjectFile::load(path)?;
+        self.settings.active_project_file = Some(path.to_path_buf());
+        self.settings.project_root = cfg.primary_root();
+        self.settings.project = cfg;
+        profile.directory_grants = self.settings.active_profile().directory_grants;
+        self.settings.save_active_profile(profile);
+        self.validation_findings.clear();
+        self.validation_generation = self.validation_generation.wrapping_add(1);
+        self.save_settings()
+    }
+
+    pub fn save_umbra_project(&mut self, path: &Path) -> Result<(), AppError> {
+        let mut profile = self.settings.active_profile();
+        let approved = self.saved_tool_directories();
+        let file = UmbraProjectFile::from_state(&self.settings.project, &profile, path);
+        file.save(path)?;
+        self.settings.active_project_file = Some(path.to_path_buf());
+        if !approved.is_empty() {
+            profile.directory_grants.insert(self.directory_permission_key(), approved);
+        }
+        self.settings.save_active_profile(profile);
+        self.save_settings()
+    }
+
+    pub fn flush_on_exit(&self) {
+        let _ = self.persist_session();
+        session::flush_recovery();
+    }
+
+    pub fn build_project_index(config: &ProjectConfig) -> Result<(CodeGraphService, IndexSummary), AppError> {
+        let mut graph = CodeGraphService::new();
+        let summary = graph.index_workspace(config)?;
+        Ok((graph, summary))
+    }
+
+    pub fn apply_project_index(&mut self, mut graph: CodeGraphService, config: ProjectConfig) -> Result<(), AppError> {
+        for doc in &self.documents {
+            if let Some(path) = &doc.path {
+                let _ = graph.index_source_if_changed(path, &doc.text);
+            }
+        }
+        self.graph = graph;
+        self.settings.project = config;
+        self.settings.project_root = self
+            .settings
+            .project
+            .enabled_entries()
+            .find(|e| e.path.is_dir())
+            .map(|e| e.path.clone());
+        self.save_settings()
+    }
+
+    /// Installs a background-built graph without touching the saved project settings
+    /// (used by automatic indexing of the folder shown in the project tree).
+    pub fn apply_graph_only(&mut self, mut graph: CodeGraphService) {
+        for doc in &self.documents {
+            if let Some(path) = &doc.path {
+                let _ = graph.index_source_if_changed(path, &doc.text);
+            }
+        }
+        self.graph = graph;
+    }
+
+    /// Parse locally on demand; the model receives an outline, never the entire source.
+    pub fn agent_open_code_file(&mut self, path: &Path) -> serde_json::Value {
+        if !CodeGraphService::supports_path(path) {
+            return json!({"ok": false, "status": "unsupported_language", "path": path,
+                "error": "CodeGraph supports C, C++, Rust, Pascal and Python source files. This file is not supported; use read_file with a line range for text/configuration files."});
+        }
+        let text = if let Some(doc) = self.documents.iter().find(|d| d.path.as_deref()
+            .is_some_and(|p| crate::document::same_path(p, path))) {
+            Ok(doc.text.clone())
+        } else {
+            std::fs::metadata(path).and_then(|meta| {
+                if meta.len() > 4 * 1024 * 1024 {
+                    Err(std::io::Error::other("CodeGraph file exceeds 4 MiB; use bounded read_file ranges."))
+                } else { std::fs::read_to_string(path) }
+            })
+        };
+        let text = match text { Ok(text) => text, Err(e) => return json!({"ok": false, "error": e.to_string(), "path": path}) };
+        if let Err(e) = self.graph.index_source_if_changed(path, &text) {
+            return json!({"ok": false, "status": "parse_failed", "error": e.to_string(), "path": path});
+        }
+        let graph = self.graph.snapshot();
+        let Some(module) = graph.module_name_for_path(path) else {
+            return json!({"ok": false, "error": "File was not indexed.", "path": path});
+        };
+        fn collect(nodes: &[crate::codegraph_service::TreeSymbol], result: &mut Vec<serde_json::Value>) {
+            for node in nodes {
+                if result.len() >= 100 { break; }
+                result.push(json!({"id": node.id, "name": node.name, "kind": node.kind_label,
+                    "signature": node.signature.chars().take(240).collect::<String>(), "start_line": node.start_line}));
+                collect(&node.children, result);
+            }
+        }
+        let mut symbols = Vec::new();
+        if let Some(tree) = graph.module_tree_for_path(path) { collect(&tree.symbols, &mut symbols); }
+        json!({"ok": true, "status": "codegraph_outline", "path": path, "module": module, "symbols": symbols,
+            "symbols_truncated": symbols.len() >= 100,
+            "summary": format!("CodeGraph outline: {}", path.display()),
+            "hint": "Use codegraph_symbol_source with module and a symbol_id from the outline to fetch only the required code; use dependencies for relationships. Explicit read_file start_line/end_line ranges remain available."})
+    }
+
+    /// Refresh requested modules so post-edit queries do not serve the request's old snapshot.
+    pub fn agent_codegraph_query(&mut self, name: &str, args: &serde_json::Value) -> String {
+        let mut modules: Vec<&str> = args.get("modules").and_then(serde_json::Value::as_array)
+            .into_iter().flatten().filter_map(serde_json::Value::as_str).collect();
+        if let Some(module) = args.get("module").and_then(serde_json::Value::as_str) { modules.push(module); }
+        let graph = self.graph.snapshot();
+        let paths: Vec<PathBuf> = modules.into_iter().filter_map(|module| graph.module_path(module).map(Path::to_path_buf)).collect();
+        for path in paths { let _ = self.agent_open_code_file(&path); }
+        self.refresh_graph_buffers();
+        let graph = self.graph.snapshot();
+        if name == "codegraph_project_overview" {
+            let modules = graph.module_names();
+            let page = args["page"].as_u64().unwrap_or(1).max(1).min(100_000) as usize;
+            return json!({"ok": true, "page": page, "total_modules": modules.len(),
+                "next_page": if page * 50 < modules.len() { Some(page + 1) } else { None },
+                "modules": modules.iter().skip((page - 1) * 50).take(50).map(|module|
+                json!({"module": module, "file": graph.module_path(module)})).collect::<Vec<_>>(),
+                "hint": "Choose a module outline, search symbols, or codegraph_open_file a discovered code file to index it on demand."}).to_string();
+        }
+        if name == "codegraph_module_outline" {
+            if let Some(path) = args["module"].as_str().and_then(|module| graph.module_path(module)).map(Path::to_path_buf) {
+                return self.agent_open_code_file(&path).to_string();
+            }
+        }
+        graph.tool_result(name, args)
+    }
+
+    pub fn graph_snapshot(&self) -> CodeGraphSnapshot {
+        self.graph.snapshot()
+    }
+
+    pub fn find_definitions(&self, name: &str) -> Vec<(crate::codegraph_service::SymbolHit, Option<String>)> {
+        self.graph.snapshot().find_definitions(name)
+    }
+
+    /// Path of an indexed module given its key, a path suffix or a unique file name.
+    pub fn graph_module_path(&self, module: &str) -> Option<std::path::PathBuf> {
+        self.graph.snapshot().module_path(module).map(|p| p.to_path_buf())
+    }
+
+    pub fn graph_module_count(&self) -> usize {
+        self.graph.module_count()
+    }
+
+    pub fn graph_status(&self) -> IndexStatus {
+        self.graph.status()
+    }
+
+    pub fn active_module_name(&self) -> Option<String> {
+        let path = self.active_document()?.path.as_ref()?;
+        self.graph
+            .module_name_for_path(path)
+            .or_else(|| Some(path.to_string_lossy().replace('\\', "/")))
+    }
+
+    pub fn make_agent_client(&self) -> Result<AgentClient, AgentError> {
+        let client = AgentClient::new(
+            self.settings.ai_provider,
+            self.settings.active_ai_url().to_owned(),
+            Some(self.settings.active_ai_api_key().to_owned()),
+            self.settings.agent_tool_rounds,
+            self.settings.ai_temperature,
+        )?;
+        Ok(if self.settings.ai_provider == AiProvider::Strata {
+            client.with_request_overrides(self.settings.strata_sampling.clone())
+        } else {
+            client
+        })
+    }
+
+    pub fn find_all(&self, needle: &str, options: FindOptions) -> Result<Vec<TextMatch>, AppError> {
+        let text = &self.active_document().ok_or(AppError::NoActiveDocument)?.text;
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pattern = find_pattern(needle, options);
+        let regex = RegexBuilder::new(&pattern)
+            .case_insensitive(!options.case_sensitive)
+            .build()?;
+        Ok(regex
+            .find_iter(text)
+            .map(|m| TextMatch { start: m.start(), end: m.end() })
+            .collect())
+    }
+
+    pub fn replace_one(
+        &mut self,
+        needle: &str,
+        replacement: &str,
+        options: FindOptions,
+        from: usize,
+    ) -> Result<Option<TextMatch>, AppError> {
+        let text = self.active_document().ok_or(AppError::NoActiveDocument)?.text.clone();
+        if needle.is_empty() {
+            return Ok(None);
+        }
+        let pattern = find_pattern(needle, options);
+        let regex = RegexBuilder::new(&pattern)
+            .case_insensitive(!options.case_sensitive)
+            .build()?;
+        let hit = regex.find_at(&text, from.min(text.len())).or_else(|| regex.find(&text));
+        let Some(hit) = hit else {
+            return Ok(None);
+        };
+        let start = hit.start();
+        let end = hit.end();
+        let replacement_text = if options.regex {
+            regex.replace(&text[start..end], replacement).into_owned()
+        } else {
+            replacement.to_owned()
+        };
+        let mut next = text;
+        next.replace_range(start..end, &replacement_text);
+        self.sync_active_text(next)?;
+        Ok(Some(TextMatch { start, end: start + replacement_text.len() }))
+    }
+
+    pub fn replace_all(&mut self, needle: &str, replacement: &str, options: FindOptions) -> Result<usize, AppError> {
+        let text = self.active_document().ok_or(AppError::NoActiveDocument)?.text.clone();
+        if needle.is_empty() {
+            return Ok(0);
+        }
+        let pattern = find_pattern(needle, options);
+        let regex = RegexBuilder::new(&pattern)
+            .case_insensitive(!options.case_sensitive)
+            .build()?;
+        let count = regex.find_iter(&text).count();
+        if count == 0 {
+            return Ok(0);
+        }
+        let next = regex.replace_all(&text, replacement).into_owned();
+        self.sync_active_text(next)?;
+        Ok(count)
+    }
+
+    pub fn external_change_pending(&self) -> bool {
+        self.active_document().map(EditorDocument::changed_externally).unwrap_or(false)
+    }
+
+    pub fn reload_active_from_disk(&mut self) -> Result<(), AppError> {
+        let path = self
+            .active_document()
+            .and_then(|d| d.path.clone())
+            .ok_or(AppError::NoActiveDocument)?;
+        let id = self.active_document().unwrap().id;
+        let doc = EditorDocument::open(id, &path)?;
+        self.documents[self.active] = doc;
+        Ok(())
+    }
+
+    pub fn acknowledge_external_change(&mut self) {
+        if let Some(doc) = self.active_document_mut() {
+            if let Some(path) = &doc.path {
+                doc.last_disk_modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+            }
+        }
+    }
+
+    pub fn save_settings(&self) -> Result<(), AppError> {
+        self.settings.save_to(&self.settings_path)?;
+        Ok(())
+    }
+
+    pub fn persist_session(&self) -> Result<(), AppError> {
+        session::save_session(&self.documents, self.active)?;
+        Ok(())
+    }
+
+    pub fn clear_conversation(&mut self) {
+        self.conversation.clear();
+    }
+
+    fn restore_session(&mut self, restored_recovery_ids: &mut HashSet<u64>) -> Result<(), AppError> {
+        let state = session::load_session()?;
+        if !state.tabs.is_empty() {
+            for tab in state.tabs {
+                if let Some(path) = tab.path {
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let id = self.next_id();
+                    if let Ok(mut doc) = EditorDocument::open(id, &path) {
+                        if let Some(rec_id) = tab.recovery_id {
+                            if let Some((_, _, body)) = session::read_recovery_by_id(rec_id) {
+                                restored_recovery_ids.insert(rec_id);
+                                if doc.text != body {
+                                    doc.set_text(body);
+                                }
+                            }
+                        }
+                        if tab.manual_language && !tab.language.is_empty() {
+                            doc.set_manual_language(tab.language);
+                        }
+                        self.documents.push(doc);
+                    }
+                } else {
+                    let id = self.next_id();
+                    let mut doc = EditorDocument::untitled(id);
+                    if !tab.language.is_empty() && tab.language != "Plain Text" {
+                        if tab.manual_language {
+                            doc.set_manual_language(tab.language);
+                        } else {
+                            doc.language = tab.language;
+                        }
+                    }
+                    if let Some(rec_id) = tab.recovery_id {
+                        if let Some((_, rec_lang, body)) = session::read_recovery_by_id(rec_id) {
+                            restored_recovery_ids.insert(rec_id);
+                            doc.set_text(body);
+                            if tab.manual_language && !rec_lang.is_empty() {
+                                doc.set_manual_language(rec_lang);
+                            }
+                        }
+                    }
+                    self.documents.push(doc);
+                }
+            }
+            if !self.documents.is_empty() {
+                self.active = state.active_index.min(self.documents.len() - 1);
+            }
+            return Ok(());
+        }
+
+        for path in state.open_files {
+            if !path.is_file() {
+                continue;
+            }
+            let id = self.next_id();
+            if let Ok(doc) = EditorDocument::open(id, &path) {
+                self.documents.push(doc);
+            }
+        }
+        if let Some(active) = state.active_file {
+            if let Some(index) = self
+                .documents
+                .iter()
+                .position(|d| d.path.as_deref().is_some_and(|p| same_path(p, &active)))
+            {
+                self.active = index;
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_recovery(&mut self, restored_recovery_ids: &HashSet<u64>) -> Result<(), AppError> {
+        let _ = restored_recovery_ids;
+        for (path, text) in session::scan_recovery()? {
+            if let Some(path) = path {
+                if let Some(index) = self
+                    .documents
+                    .iter()
+                    .position(|d| d.path.as_deref().is_some_and(|p| same_path(p, &path)))
+                {
+                    if self.documents[index].text != text {
+                        self.documents[index].set_text(text);
+                    }
+                    continue;
+                }
+                let id = self.next_id();
+                let mut doc = if path.is_file() {
+                    EditorDocument::open(id, &path).unwrap_or_else(|_| EditorDocument::untitled(id))
+                } else {
+                    EditorDocument::untitled(id)
+                };
+                doc.path = Some(path);
+                doc.set_text(text);
+                self.documents.push(doc);
+            } else if !self.documents.iter().any(|d| d.path.is_none() && d.text == text) {
+                let id = self.next_id();
+                let mut doc = EditorDocument::untitled(id);
+                doc.set_text(text);
+                self.documents.push(doc);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn find_pattern(needle: &str, options: FindOptions) -> String {
+    let base = if options.regex {
+        needle.to_owned()
+    } else {
+        regex::escape(needle)
+    };
+    if options.whole_word {
+        format!(r"\b(?:{base})\b")
+    } else {
+        base
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    fn model() -> AppModel {
+        let dir = tempdir().unwrap();
+        let settings_path = dir.path().join("settings.json");
+        AppModel {
+            settings: Settings::default(),
+            settings_path,
+            documents: vec![EditorDocument::untitled(1)],
+            active: 0,
+            next_document_id: 2,
+            graph: CodeGraphService::new(),
+            conversation: ConversationHistory::default(),
+            validation_findings: Vec::new(),
+            validation_generation: 0,
+        }
+    }
+
+    #[test]
+    fn on_demand_codegraph_returns_outline_then_only_selected_symbol_and_refreshes_edits() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("new_source.rs");
+        fs::write(&path, "pub fn needed() -> u32 { 7 }\npub fn unrelated() -> u32 { 91 }\n").unwrap();
+        let mut m = model();
+        assert!(m.graph_snapshot().is_empty());
+        let opened = m.agent_open_code_file(&path);
+        assert_eq!(opened["ok"], true);
+        assert_eq!(opened["status"], "codegraph_outline");
+        assert!(opened["content"].is_null(), "opening a code file must not send its entire source");
+        let symbol = opened["symbols"].as_array().unwrap().iter().find(|symbol| symbol["name"] == "needed").unwrap();
+        let args = json!({"module": opened["module"], "symbol_id": symbol["id"]});
+        let source = m.agent_codegraph_query("codegraph_symbol_source", &args);
+        assert!(source.contains("{ 7 }"));
+        assert!(!source.contains("{ 91 }"));
+        fs::write(&path, "pub fn needed() -> u32 { 8 }\npub fn unrelated() -> u32 { 91 }\n").unwrap();
+        let refreshed = m.agent_open_code_file(&path);
+        let symbol = refreshed["symbols"].as_array().unwrap().iter().find(|symbol| symbol["name"] == "needed").unwrap();
+        let source = m.agent_codegraph_query("codegraph_symbol_source", &json!({"module":refreshed["module"],"symbol_id":symbol["id"]}));
+        assert!(source.contains("{ 8 }"));
+        assert_eq!(m.agent_open_code_file(&dir.path().join("report.html"))["status"], "unsupported_language");
+    }
+
+    #[test]
+    fn tool_cwd_uses_open_project_entries_and_the_active_project_root() {
+        let dir = tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("My Tasks/Slate-XTX_7900");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(second.join("src")).unwrap();
+        let mut m = model();
+        m.settings.project = ProjectConfig::from_root(first.clone());
+        m.settings.project.entries.push(crate::project::ProjectEntry { path: second.clone(), ..Default::default() });
+        m.documents[0].path = Some(second.join("src/main.rs"));
+        assert_eq!(m.tool_working_directory(), Some(second));
+        m.documents[0].path = None;
+        assert_eq!(m.tool_working_directory(), Some(first));
+    }
+
+    #[test]
+    fn standalone_open_files_have_a_working_directory_and_write_access() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("source.rs");
+        fs::write(&file, "fn main() {}\n").unwrap();
+        let mut m = model();
+        m.documents[0].path = Some(file.clone());
+        assert_eq!(m.tool_working_directory(), Some(dir.path().to_path_buf()));
+        assert!(m.tool_write_allowed(&file, false));
+        assert!(!m.tool_write_allowed(&dir.path().join("other.rs"), false));
+    }
+
+    #[test]
+    fn approvals_survive_reopening_a_project_but_are_not_imported_from_project_files() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("project");
+        let external = dir.path().join("external");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&external).unwrap();
+        let mut m = model();
+        m.settings_path = dir.path().join("settings.json");
+        m.settings.project = ProjectConfig::from_root(root);
+        let mut profile = m.settings.active_profile();
+        profile.directory_grants.insert(m.directory_permission_key(), vec![external.clone()]);
+        m.settings.save_active_profile(profile);
+        let project_file = dir.path().join("project.umbra");
+        m.save_umbra_project(&project_file).unwrap();
+        m.open_umbra_project(&project_file).unwrap();
+        assert_eq!(m.saved_tool_directories(), vec![external]);
+        let mut fresh = model();
+        fresh.settings_path = dir.path().join("fresh-settings.json");
+        fresh.open_umbra_project(&project_file).unwrap();
+        assert!(fresh.saved_tool_directories().is_empty());
+    }
+
+    #[test]
+    fn saved_directory_permissions_are_project_scoped_and_persisted() {
+        let dir = tempdir().unwrap();
+        let first = dir.path().join("Project");
+        let second = dir.path().join("project");
+        let external = dir.path().join("Shared assets");
+        for path in [&first, &second, &external] { fs::create_dir_all(path).unwrap(); }
+        let mut m = model();
+        m.settings.project = ProjectConfig::from_root(first.clone());
+        let mut profile = m.settings.active_profile();
+        profile.directory_grants.insert(m.directory_permission_key(), vec![external.clone()]);
+        m.settings.save_active_profile(profile);
+        m.settings = serde_json::from_str(&serde_json::to_string(&m.settings).unwrap()).unwrap();
+        assert!(m.tool_write_allowed(&external.join("new/file.txt"), false));
+        m.settings.project = ProjectConfig::from_root(second);
+        assert!(m.saved_tool_directories().is_empty());
+        assert!(!m.tool_write_allowed(&external.join("new/file.txt"), false));
+        m.settings.project = ProjectConfig::from_root(first);
+        assert_eq!(m.saved_tool_directories(), vec![external]);
+    }
+
+    #[test]
+    fn duplicate_open_reuses_existing_tab() {
+        let dir = tempdir().unwrap();
+        let p = dir.path().join("a.rs");
+        fs::write(&p, "fn main(){}\n").unwrap();
+        let mut m = model();
+        m.open_document(&p).unwrap();
+        m.open_document(&p).unwrap();
+        assert_eq!(m.documents.len(), 1);
+    }
+
+    #[test]
+    fn literal_replace_all_is_case_sensitive_when_requested() {
+        let mut m = model();
+        m.sync_active_text("foo Foo foo".into()).unwrap();
+        let n = m.replace_all("foo", "bar", FindOptions { case_sensitive: true, regex: false, whole_word: false }).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(m.active_document().unwrap().text, "bar Foo bar");
+    }
+
+    #[test]
+    fn whole_word_does_not_match_substrings() {
+        let mut m = model();
+        m.sync_active_text("cat scatter cat".into()).unwrap();
+        let hits = m.find_all("cat", FindOptions { case_sensitive: true, regex: false, whole_word: true }).unwrap();
+        assert_eq!(hits.len(), 2);
+    }
+
+    #[test]
+    fn invalid_regex_is_reported() {
+        let m = model();
+        assert!(m.find_all("(", FindOptions { case_sensitive: true, regex: true, whole_word: false }).is_err());
+    }
+
+    #[test]
+    fn save_as_updates_path() {
+        let dir = tempdir().unwrap();
+        let p = dir.path().join("a.rs");
+        let mut m = model();
+        m.sync_active_text("fn a(){}".into()).unwrap();
+        m.save_active_as(&p).unwrap();
+        assert_eq!(m.active_document().unwrap().path.as_deref(), Some(p.as_path()));
+    }
+
+    #[test]
+    fn failed_save_as_does_not_change_document_path() {
+        let dir = tempdir().unwrap();
+        let mut m = model();
+        m.sync_active_text("fn a(){}".into()).unwrap();
+        assert!(m.save_active_as(dir.path()).is_err());
+        assert!(m.active_document().unwrap().path.is_none());
+    }
+
+    #[test]
+    fn save_without_a_path_fails_without_clearing_dirty_state() {
+        let mut m = model();
+        m.sync_active_text("changed".into()).unwrap();
+        assert!(m.save_active().is_err());
+        assert!(m.active_document().unwrap().dirty);
+        assert!(m.active_document().unwrap().path.is_none());
+    }
+
+    #[test]
+    fn save_as_removes_old_graph_path() {
+        let dir = tempdir().unwrap();
+        let first = dir.path().join("first.rs");
+        let second = dir.path().join("second.rs");
+        let mut m = model();
+        m.sync_active_text("fn a(){}".into()).unwrap();
+        m.save_active_as(&first).unwrap();
+        m.save_active_as(&second).unwrap();
+        let snap = m.graph.snapshot();
+        let names = snap.module_names();
+        assert_eq!(names.len(), 1);
+        assert_eq!(snap.module_path(&names[0]), Some(second.as_path()));
+    }
+
+    #[test]
+    fn regex_capture_replacement_works() {
+        let mut m = model();
+        m.sync_active_text("abc-123".into()).unwrap();
+        let n = m.replace_all(r"([a-z]+)-(\d+)", "$2:$1", FindOptions { case_sensitive: true, regex: true, whole_word: false }).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(m.active_document().unwrap().text, "123:abc");
+    }
+}
