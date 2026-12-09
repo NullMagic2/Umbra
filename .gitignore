@@ -9,3 +9,4 @@ Thumbs.db
 /umbra-code-editor
 /umbra-code-editor.exe
 *.deb
+/dist/

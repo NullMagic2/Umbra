@@ -1,0 +1,86 @@
+name: Linux packages
+on: workflow_dispatch
+permissions:
+  contents: write
+concurrency: linux-packages
+jobs:
+  build:
+    name: ${{ matrix.title }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: debian13
+            title: Debian 13
+            build_image: debian:13
+            test_image: debian:13
+          - label: ubuntu26.04
+            title: Ubuntu 26.04
+            build_image: ubuntu:26.04
+            test_image: ubuntu:26.04
+          # Linux Mint 22.3 uses the Ubuntu 24.04 package base.
+          - label: mint22.3
+            title: Linux Mint 22.3
+            build_image: ubuntu:24.04
+            test_image: linuxmintd/mint22.3-amd64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the package in ${{ matrix.build_image }}
+        run: |
+          docker run --rm --user 0 --entrypoint /bin/bash -v "$PWD:/src" -w /src \
+            "${{ matrix.build_image }}" packaging/build-in-container.sh "${{ matrix.label }}"
+      - name: Install it on ${{ matrix.title }}
+        run: |
+          docker run --rm --user 0 --entrypoint /bin/bash -v "$PWD/dist:/dist:ro" "${{ matrix.test_image }}" -c '
+            set -euo pipefail
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+            apt-get install -y /dist/*.deb
+            dpkg -s umbra-code-editor | grep -E "^(Status|Version)"
+            if ldd /usr/bin/umbra-code-editor | grep "not found"; then exit 1; fi
+            test -f /usr/share/umbra-code-editor/syntax_highlight_modules/rust.json'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.label }}
+          path: dist/*.deb
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          cd packages
+          sha256sum *.deb > SHA256SUMS
+          cat SHA256SUMS
+          cat > notes.md <<NOTES
+          Install the package built for your system:
+
+          | System | Package |
+          |---|---|
+          | Debian 13 | \`umbra-code-editor_${VERSION}_debian13_amd64.deb\` |
+          | Ubuntu 26.04 | \`umbra-code-editor_${VERSION}_ubuntu26.04_amd64.deb\` |
+          | Linux Mint 22.3 | \`umbra-code-editor_${VERSION}_mint22.3_amd64.deb\` |
+
+          \`\`\`bash
+          sudo apt install ./umbra-code-editor_${VERSION}_<system>_amd64.deb
+          umbra-code-editor
+          \`\`\`
+
+          Each package was built and test-installed on the system it is named for. \`SHA256SUMS\` lists the checksums.
+          NOTES
+          sed -i 's/^          //' notes.md
+          gh release create "v${VERSION}" *.deb SHA256SUMS --target "$GITHUB_SHA" \
+            --title "Umbra Code Editor ${VERSION}" --notes-file notes.md
