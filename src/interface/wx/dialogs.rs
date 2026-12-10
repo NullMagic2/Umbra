@@ -10,7 +10,7 @@ use crate::knowledge;
 use crate::project::{IgnoreEntry, ProjectEntry, ProjectEntryKind};
 use crate::settings::{
     default_editor_font_face, AiProvider, IndentMode, KnowledgeResource, UiAppearance, UiLanguage,
-    DEFAULT_AGENT_TOOL_ROUNDS, DEFAULT_SYSTEM_PROMPT,
+    DEFAULT_SYSTEM_PROMPT,
 };
 use crate::syntax::{theme_from_config, token_kind_for_python_item, Theme, TokenKind};
 use crate::theme_store::{canonical_key_for_language, ThemeChoice, ThemeFile, ThemeItemConfig, ThemeStore};
@@ -668,14 +668,14 @@ pub fn open_preferences_window(
     ai_grid.add(&ai_hint, 1, SizerFlag::Expand, 0);
 
     let params_row = BoxSizer::builder(Orientation::Horizontal).build();
-    let rounds_edit = TextCtrl::builder(&general_page).with_size(Size::new(56, -1)).build();
-    super::text_undo::attach(&rounds_edit);
+    let read_lines_edit = TextCtrl::builder(&general_page).with_size(Size::new(64, -1)).build();
+    super::text_undo::attach(&read_lines_edit);
     let temp_edit = TextCtrl::builder(&general_page).with_size(Size::new(64, -1)).build();
     super::text_undo::attach(&temp_edit);
     let idle_edit = TextCtrl::builder(&general_page).with_size(Size::new(64, -1)).build();
     super::text_undo::attach(&idle_edit);
-    params_row.add(&StaticText::builder(&general_page).with_label("Tool rounds:").build(), 0, SizerFlag::AlignCenterVertical | SizerFlag::Right, 4);
-    params_row.add(&rounds_edit, 0, SizerFlag::Right, 12);
+    params_row.add(&StaticText::builder(&general_page).with_label("Lines per file read:").build(), 0, SizerFlag::AlignCenterVertical | SizerFlag::Right, 4);
+    params_row.add(&read_lines_edit, 0, SizerFlag::Right, 12);
     params_row.add(&StaticText::builder(&general_page).with_label("Temperature:").build(), 0, SizerFlag::AlignCenterVertical | SizerFlag::Right, 4);
     params_row.add(&temp_edit, 0, SizerFlag::Right, 12);
     params_row.add(&StaticText::builder(&general_page).with_label("Action bar delay (s):").build(), 0, SizerFlag::AlignCenterVertical | SizerFlag::Right, 4);
@@ -832,7 +832,7 @@ pub fn open_preferences_window(
     // Populate initial general values
     lines_check.set_value(initial_settings.show_line_numbers);
     max_recent.set_value(&initial_settings.max_recent_files.to_string());
-    rounds_edit.set_value(&initial_settings.agent_tool_rounds.to_string());
+    read_lines_edit.set_value(&initial_settings.read_file_max_lines.to_string());
     temp_edit.set_value(&format!("{:.2}", initial_settings.ai_temperature));
     {
         let (strength, growth, free_tokens) = crate::settings::strata_dry(&initial_settings.strata_sampling);
@@ -2038,11 +2038,8 @@ pub fn open_preferences_window(
                 if provider_changed {
                     m.settings.model_key = m.settings.active_model_key().map(str::to_owned);
                 }
-                m.settings.agent_tool_rounds = rounds_edit
-                    .get_value()
-                    .parse::<usize>()
-                    .unwrap_or(DEFAULT_AGENT_TOOL_ROUNDS)
-                    .clamp(1, 32);
+                m.settings.read_file_max_lines = read_lines_edit.get_value().trim().parse::<usize>()
+                    .unwrap_or(crate::settings::DEFAULT_READ_FILE_MAX_LINES).max(1);
                 m.settings.ai_temperature = temp_edit.get_value().parse::<f32>().unwrap_or(0.2).clamp(0.0, 2.0);
                 crate::settings::set_strata_dry(&mut m.settings.strata_sampling, &dry_strength_edit.get_value(),
                     &dry_growth_edit.get_value(), &dry_free_edit.get_value());

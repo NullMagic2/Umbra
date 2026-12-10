@@ -88,7 +88,7 @@ Open **Tools → Preferences → General settings** and choose a provider. Umbra
 
 Each provider keeps its own address and optional API key.
 
-The same page has the assistant's temperature and the number of tool rounds per request. For Strata it also has three anti-loop (DRY) values that Umbra sends with each request: strength, growth and free tokens. A strong anti-repetition penalty stops a model from copying paths, numbers and code out of the conversation, so the defaults are gentle; set strength to 0 to switch it off.
+The same page has the assistant's temperature and the number of lines one file read returns. A request has no limit on tool calls: it runs until the model answers or you press Cancel. For Strata it also has three anti-loop (DRY) values that Umbra sends with each request: strength, growth and free tokens. A strong anti-repetition penalty stops a model from copying paths, numbers and code out of the conversation, so the defaults are gentle; set strength to 0 to switch it off.
 
 ## Model adapters
 

@@ -11,7 +11,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_AGENT_TOOL_ROUNDS: usize = 20;
+pub const DEFAULT_READ_FILE_MAX_LINES: usize = 2000;
 
 pub const DEFAULT_SYSTEM_PROMPT: &str = "\
 You are Umbra, a precise coding assistant embedded in Umbra Code Editor.\n\
@@ -386,7 +386,8 @@ pub struct Settings {
     pub strata_api_key: String,
     pub llama_cpp_url: String,
     pub llama_cpp_api_key: String,
-    pub agent_tool_rounds: usize,
+    /// Most lines one `read_file` call returns (Preferences → General settings).
+    pub read_file_max_lines: usize,
     pub tool_execution_mode: ToolExecutionMode,
     /// Which groups of AI tools are allowed at all (Preferences → Permissions).
     pub tool_permissions: ToolPermissions,
@@ -458,7 +459,7 @@ impl Default for Settings {
             strata_api_key: String::new(),
             llama_cpp_url: AiProvider::LlamaCpp.default_url().to_owned(),
             llama_cpp_api_key: String::new(),
-            agent_tool_rounds: DEFAULT_AGENT_TOOL_ROUNDS,
+            read_file_max_lines: DEFAULT_READ_FILE_MAX_LINES,
             tool_execution_mode: ToolExecutionMode::Manual,
             ai_temperature: 0.2,
             strata_sampling: default_strata_sampling(),
@@ -677,7 +678,7 @@ impl Settings {
 
     fn normalize(&mut self) {
         self.max_recent_files = self.max_recent_files.min(10);
-        self.agent_tool_rounds = self.agent_tool_rounds.clamp(1, 32);
+        self.read_file_max_lines = self.read_file_max_lines.max(1);
         self.editor_font_size = self.editor_font_size.clamp(4, 100);
         if let IndentMode::Spaces(n) = &mut self.smart_indent {
             *n = (*n).clamp(1, 16);
@@ -843,11 +844,9 @@ mod tests {
     #[test]
     fn normalizes_extreme_values() {
         let mut s = Settings::default();
-        s.agent_tool_rounds = 0;
         s.editor_font_size = 200;
         s.detect_external_changes = false;
         s.normalize();
-        assert_eq!(s.agent_tool_rounds, 1);
         assert_eq!(s.editor_font_size, 100);
         assert!(s.detect_external_changes);
     }
@@ -898,9 +897,8 @@ mod tests {
     }
 
     #[test]
-    fn defaults_use_updated_prompts_and_tool_rounds() {
+    fn defaults_use_updated_prompts() {
         let s = Settings::default();
-        assert_eq!(s.agent_tool_rounds, 20);
         assert!(s.system_prompt.contains("3-4 lines at most"));
         assert!(s.system_prompt.contains("apply the changes directly"));
         assert!(s.system_prompt.contains("do not use en dashes."));

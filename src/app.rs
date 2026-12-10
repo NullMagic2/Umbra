@@ -573,11 +573,11 @@ impl AppModel {
     }
 
     pub fn make_agent_client(&self) -> Result<AgentClient, AgentError> {
+        crate::tools::set_read_file_max_lines(self.settings.read_file_max_lines);
         let client = AgentClient::new(
             self.settings.ai_provider,
             self.settings.active_ai_url().to_owned(),
             Some(self.settings.active_ai_api_key().to_owned()),
-            self.settings.agent_tool_rounds,
             self.settings.ai_temperature,
         )?;
         Ok(if self.settings.ai_provider == AiProvider::Strata {

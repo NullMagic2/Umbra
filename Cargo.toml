@@ -1,6 +1,6 @@
 [package]
 name = "umbra-code-editor"
-version = "0.7.2"
+version = "0.7.5"
 edition = "2024"
 description = "Native Rust port of Umbra Code Editor with wxDragon UI and CodeGraph-powered agent context"
 license = "MIT"

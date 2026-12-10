@@ -47,7 +47,7 @@ Independent of those: `update_progress` (the milestone window), `validate_tool` 
 
 ## Rules the tools follow
 
-- **Reading.** `read_file` on a supported source file without a line range returns its outline. With `start_line` and `end_line` it returns that region of any text file, in pages.
+- **Reading.** `read_file` returns a text file with line numbers, up to 1500 lines or 120 KB per call; `start_line` and `end_line` select a part. Outlines come from the CodeGraph tools.
 - **Editing.** `edit_module` inserts, replaces or deletes whole lines by number, applies the change in the editor and saves it. The result shows the edited lines and whether the save succeeded.
 - **Commands.** `run_command` runs in the open project by default. Other folders are chosen by an ID returned from `list_directory` or `request_directory_access`.
 - **Folders outside the project.** Changing files there needs `request_directory_access`, which asks the user. A refusal must be respected.

@@ -72,7 +72,7 @@ pub fn fit_request(
             let value:Value=serde_json::from_str(original).unwrap_or(Value::Null);
             let summary=if value.is_object() {json!({"ok":value["ok"],"status":value["status"],"path":value["path"],"summary":value["summary"],"error":value["error"],"total_lines":value["total_lines"]}).to_string()}
                 else {original.chars().take(600).collect::<String>()};
-            message["content"]=json!(format!("[Earlier tool result compacted] {summary}\nRe-fetch the source if needed. The application retains verification outcomes separately."));
+            message["content"]=json!(format!("[Earlier tool result compacted] {summary}\nCall the tool again only if you need the full text."));
             compacted=true;continue;
         }
         return Err(format!("This request needs {tokens} prompt tokens, exceeding the loaded model's {window}-token window after reserving {reserve} tokens for its response. The current task and latest tool results were preserved. Reduce the current attachment/input or increase the server's context allocation."));

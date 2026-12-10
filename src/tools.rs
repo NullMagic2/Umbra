@@ -10,7 +10,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_IMAGE_BYTES: usize = 12 * 1024 * 1024;
 const MAX_COMMAND_OUTPUT_CHARS: usize = 12_000;
-const MAX_READ_FILE_CHARS: usize = 16_000;
+/// Most lines one `read_file` call returns; set from the user's settings.
+static READ_FILE_MAX_LINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(crate::settings::DEFAULT_READ_FILE_MAX_LINES);
+pub fn set_read_file_max_lines(lines: usize) { READ_FILE_MAX_LINES.store(lines.max(1), std::sync::atomic::Ordering::Relaxed); }
+fn read_file_max_lines() -> usize { READ_FILE_MAX_LINES.load(std::sync::atomic::Ordering::Relaxed) }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ImageAttachment {
@@ -498,7 +501,7 @@ fn base_computer_tool_definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "Read part of a text file using 1-based start_line and end_line (up to 120 lines and 16 KB per call). Follow next_start_line when truncated; do not repeat the same prefix. For a supported code file without a range, return a CodeGraph outline, then use codegraph_symbol_source for needed symbols. Copy paths from observed listings; archives use inspect_archive.",
+                "description": format!("Read a text file. Without a range it returns the file from line 1; start_line and end_line (1-based, inclusive) select a part. One call returns up to {} lines, with line numbers; if truncated is true, continue from next_start_line. Archives use inspect_archive.", read_file_max_lines()),
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -928,15 +931,6 @@ pub fn read_file_tool(
         return ToolOutput::text(json!({"ok": false, "status": "archive_requires_tool", "path": resolved,
             "error": "This is an archive, not a UTF-8 text file. Use inspect_archive to list or preview its contents; extract_archive to unpack it."}).to_string());
     }
-    if args.get("start_line").is_none() && args.get("end_line").is_none()
-        && crate::codegraph_service::CodeGraphService::supports_path(&resolved) && resolved.is_file() {
-        match app_bridge(AppToolRequest::OpenCodeFile { path: resolved.clone() }) {
-            Ok(out) => return out,
-            Err(error) => return ToolOutput::text(json!({"ok": false, "error": error,
-                "hint": "CodeGraph is unavailable; use an explicit bounded start_line/end_line range if necessary."}).to_string()),
-        }
-    }
-
     // Prefer the live editor buffer if this file is currently open in Umbra so `read_file`
     // and `edit_module` never disagree.
     let open_buf = app_bridge(AppToolRequest::ReadOpenFile {
@@ -968,6 +962,9 @@ pub fn read_file_tool(
     };
 
     let lines: Vec<&str> = text.lines().collect();
+    // The size bound follows the line setting, so one very long line cannot exceed it.
+    let max_lines = read_file_max_lines();
+    let max_chars = max_lines.saturating_mul(200);
     let start = args.get("start_line").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
     let requested_end = args.get("end_line").and_then(Value::as_u64).map(|v| v as usize).unwrap_or(lines.len());
     if requested_end < start && !lines.is_empty() {
@@ -977,19 +974,19 @@ pub fn read_file_tool(
         return ToolOutput::text(json!({"ok": false, "status": "out_of_range", "path": display_path,
             "total_lines": lines.len(), "requested_start_line": start,
             "error": format!("Cannot read line {start}: this file has only {} lines. No content was returned.", lines.len()),
-            "retry": {"start_line": 1, "end_line": lines.len().min(120)},
+            "retry": {"start_line": 1, "end_line": lines.len().min(max_lines)},
         }).to_string());
     }
-    let end = requested_end.min(lines.len()).min(start.saturating_add(119));
+    let end = requested_end.min(lines.len()).min(start.saturating_add(max_lines - 1));
     let mut numbered = String::new();
     let mut returned_end = None;
     let mut partial_last_line = false;
     if start <= end && start <= lines.len() {
         for (i, line) in lines[start - 1..end].iter().enumerate() {
             let line_text = format!("{}: {}\n", start + i, line);
-            if !numbered.is_empty() && numbered.len() + line_text.len() > MAX_READ_FILE_CHARS { break; }
+            if !numbered.is_empty() && numbered.len() + line_text.len() > max_chars { break; }
             // A single very long line must not bypass the byte limit; expose its truncation.
-            let mut cap = line_text.len().min(MAX_READ_FILE_CHARS);
+            let mut cap = line_text.len().min(max_chars);
             while !line_text.is_char_boundary(cap) { cap -= 1; }
             numbered.push_str(&line_text[..cap]);
             returned_end = Some(start + i);
@@ -1294,31 +1291,26 @@ mod tests {
     #[test]
     fn reads_return_requested_parts_and_pagination() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("report.html"), (1..=560).map(|i| format!("line {i}\n")).collect::<String>()).unwrap();
+        fs::write(dir.path().join("report.html"), (1..=2300).map(|i| format!("line {i}\n")).collect::<String>()).unwrap();
         let mut directories = ToolDirectories::new(Some(dir.path()), &[], &[]);
         let part = session_tool(&mut directories, "read_file", json!({"path":"report.html","start_line":330,"end_line":365}), dir.path());
         assert_eq!(part["start_line"], 330); assert_eq!(part["end_line"], 365);assert_eq!(part["truncated"], false);
         assert!(part["content"].as_str().unwrap().starts_with("330:"));assert!(!part["content"].as_str().unwrap().contains("329:"));
-        let broad = session_tool(&mut directories, "read_file", json!({"path":"report.html","end_line":560}), dir.path());
-        assert_eq!(broad["end_line"],120);assert_eq!(broad["next_start_line"],121);assert_eq!(broad["truncated"],true);
-        let repeated = session_tool(&mut directories, "read_file", json!({"path":"report.html","end_line":560}), dir.path());
+        let broad = session_tool(&mut directories, "read_file", json!({"path":"report.html"}), dir.path());
+        assert_eq!(broad["end_line"],2000);assert_eq!(broad["next_start_line"],2001);assert_eq!(broad["total_lines"],2300);assert_eq!(broad["truncated"],true);
+        let repeated = session_tool(&mut directories, "read_file", json!({"path":"report.html"}), dir.path());
         assert_eq!(repeated["content"], broad["content"], "a repeated read returns the text again");
         fs::write(dir.path().join("report.html"), "updated\n").unwrap();
-        let updated = session_tool(&mut directories, "read_file", json!({"path":"report.html","end_line":560}), dir.path());
+        let updated = session_tool(&mut directories, "read_file", json!({"path":"report.html"}), dir.path());
         assert!(updated["content"].as_str().unwrap().contains("updated"));
     }
 
     #[test]
-    fn code_without_a_range_indexes_on_demand_and_explicit_range_still_reads_source() {
-        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("new.rs");fs::write(&path,"fn needed() { }\n").unwrap();
-        let mut called=false;
-        let outline=read_file_tool(&json!({"path":"new.rs"}),Some(dir.path()),&mut |request|{
-            if let AppToolRequest::OpenCodeFile{path:actual}=request {assert_eq!(actual,path);called=true;}
-            Ok(ToolOutput::text(json!({"ok":true,"status":"codegraph_outline","symbols":[]}).to_string()))
-        });
-        assert!(called);assert!(outline.content.contains("codegraph_outline"));
-        let part=read_file_tool(&json!({"path":"new.rs","start_line":1,"end_line":1}),Some(dir.path()),&mut |_| Ok(ToolOutput::text("{}")));
-        assert!(serde_json::from_str::<Value>(&part.content).unwrap()["content"].as_str().unwrap().contains("fn needed()"));
+    fn code_without_a_range_returns_the_source_itself() {
+        let dir=tempfile::tempdir().unwrap();fs::write(dir.path().join("new.rs"),"fn needed() { }\n").unwrap();
+        let whole=read_file_tool(&json!({"path":"new.rs"}),Some(dir.path()),&mut |_| Ok(ToolOutput::text("{}")));
+        let whole:Value=serde_json::from_str(&whole.content).unwrap();
+        assert_eq!(whole["content"],"1: fn needed() { }\n");assert_eq!(whole["truncated"],false);
     }
 
     #[test]

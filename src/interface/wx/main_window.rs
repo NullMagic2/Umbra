@@ -1174,7 +1174,6 @@ impl UiController {
                 active_provider,
                 settings.active_ai_url().to_owned(),
                 Some(settings.active_ai_api_key().to_owned()),
-                settings.agent_tool_rounds,
                 settings.ai_temperature,
             ) {
                 Ok(client) => {
@@ -5590,7 +5589,7 @@ mod tool_bridge_tests {
         with_test_ui(move |ui,root| {
             let (snapshot,settings)={let m=ui.model.lock().unwrap();(m.graph_snapshot(),m.settings.clone())};
             let context=EditorAgentContext {working_directory:Some(root.to_path_buf()),project_roots:vec![root.to_path_buf()],settings,..Default::default()};
-            let client=AgentClient::new(crate::settings::AiProvider::Strata,url,None,20,0.2).unwrap()
+            let client=AgentClient::new(crate::settings::AiProvider::Strata,url,None,0.2).unwrap()
                 .with_request_overrides(crate::settings::default_strata_sampling());
             let cancel=AtomicBool::new(false);let queue=agent::shared_message_queue();
             let mut history=ConversationHistory::default();let mut directories=tools::ToolDirectories::new(Some(root),&[],&[]);
@@ -5613,7 +5612,8 @@ mod tool_bridge_tests {
             eprintln!("answer> {answer}");
             let on_disk=std::fs::read_to_string(root.join("src/power.rs")).unwrap();
             eprintln!("disk> {on_disk}");
-            assert_eq!(on_disk.trim(),"pub fn power() -> u32 { 42 }","the model said: {answer}\nbut the file on disk is: {on_disk}");
+            // Layout is the model's choice; the code must be the requested function.
+            assert_eq!(on_disk.split_whitespace().collect::<String>(),"pubfnpower()->u32{42}","the model said: {answer}\nbut the file on disk is: {on_disk}");
         });
     }
 }

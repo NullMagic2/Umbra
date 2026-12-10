@@ -61,9 +61,6 @@ pub fn translate_error(lang: UiLanguage, raw: &str) -> String {
     if lower.contains("request was cancelled") || lower == "cancelled" {
         return tr(lang, "err.cancelled").to_owned();
     }
-    if lower.contains("tool-call round limit") {
-        return tr(lang, "err.tool_rounds").to_owned();
-    }
     raw.to_owned()
 }
 
@@ -197,7 +194,6 @@ fn en(key: &'static str) -> &'static str {
         "err.no_model" => "No AI model is selected. Refresh or load a model first.",
         "err.cancelled" => "Request cancelled.",
         "err.lora_only" => "This GGUF appears to be a LoRA adapter and cannot run standalone without its base model.",
-        "err.tool_rounds" => "The agent reached the configured tool-call round limit.",
         _ => key,
     }
 }
@@ -332,7 +328,6 @@ fn pt(key: &'static str) -> Option<&'static str> {
         "err.no_model" => "Nenhum modelo de IA selecionado. Atualize ou carregue um modelo primeiro.",
         "err.cancelled" => "Solicitação cancelada.",
         "err.lora_only" => "Este GGUF parece ser um adaptador LoRA e não pode ser executado sem o modelo base.",
-        "err.tool_rounds" => "O agente atingiu o limite configurado de rodadas de ferramentas.",
         _ => return None,
     })
 }
@@ -467,7 +462,6 @@ fn es(key: &'static str) -> Option<&'static str> {
         "err.no_model" => "No hay ningún modelo de IA seleccionado. Actualiza o carga un modelo primero.",
         "err.cancelled" => "Solicitud cancelada.",
         "err.lora_only" => "Este GGUF parece ser un adaptador LoRA y no puede ejecutarse sin su modelo base.",
-        "err.tool_rounds" => "El agente alcanzó el límite configurado de rondas de herramientas.",
         _ => return None,
     })
 }
@@ -602,7 +596,6 @@ fn el(key: &'static str) -> Option<&'static str> {
         "err.no_model" => "Δεν έχει επιλεγεί μοντέλο. Ανανεώστε ή φορτώστε πρώτα ένα μοντέλο.",
         "err.cancelled" => "Η αίτηση ακυρώθηκε.",
         "err.lora_only" => "Αυτό το GGUF φαίνεται να είναι προσαρμογέας LoRA και δεν μπορεί να εκτελεστεί μόνο του.",
-        "err.tool_rounds" => "Ο πράκτορας έφτασε το όριο γύρων εργαλείων.",
         _ => return None,
     })
 }

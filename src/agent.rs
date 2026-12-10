@@ -65,8 +65,6 @@ pub enum AgentError {
     NoModel,
     #[error("{0}")]
     ModelLifecycle(String),
-    #[error("agent exceeded the configured tool-call round limit")]
-    ToolRoundLimit,
     #[error("agent request was cancelled")]
     Cancelled,
 }
@@ -76,7 +74,6 @@ pub struct AgentClient {
     provider: AiProvider,
     base_url: String,
     api_key: Option<String>,
-    tool_rounds: usize,
     temperature: f32,
     /// Extra top-level fields merged into every chat request (provider-specific sampling).
     request_overrides: serde_json::Map<String, Value>,
@@ -139,6 +136,13 @@ pub struct ChatMessage {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ConversationHistory {
     pub messages: Vec<ChatMessage>,
+    /// The exact messages of earlier requests, tool calls and results included, so a follow-up
+    /// request continues from what the model already did instead of starting over.
+    #[serde(skip)]
+    pub transcript: Vec<Value>,
+    /// How many entries of `messages` the transcript already contains.
+    #[serde(skip)]
+    pub transcript_covers: usize,
 }
 
 impl ConversationHistory {
@@ -156,6 +160,15 @@ impl ConversationHistory {
     }
     pub fn clear(&mut self) {
         self.messages.clear();
+        self.transcript.clear();
+        self.transcript_covers = 0;
+    }
+
+    /// Stores a finished or interrupted request. `request` is everything after the system prompt.
+    fn remember_request(&mut self, mut request: Vec<Value>) {
+        close_open_tool_calls(&mut request);
+        self.transcript = request;
+        self.transcript_covers = self.messages.len();
     }
 
 }
@@ -259,8 +272,7 @@ impl AgentClient {
         provider: AiProvider,
         base_url: impl Into<String>,
         api_key: Option<String>,
-        tool_rounds: usize,
-        temperature: f32,
+            temperature: f32,
     ) -> Result<Self, AgentError> {
         let client = shared_http_client(provider)?;
         let base_url = normalize_base_url(&base_url.into());
@@ -269,7 +281,6 @@ impl AgentClient {
             provider,
             base_url,
             api_key,
-            tool_rounds: tool_rounds.max(1),
             temperature: temperature.clamp(0.0, 2.0),
             request_overrides: Default::default(),
             client,
@@ -288,8 +299,7 @@ impl AgentClient {
         provider: AiProvider,
         configured_url: impl Into<String>,
         api_key: Option<String>,
-        tool_rounds: usize,
-        temperature: f32,
+            temperature: f32,
     ) -> Result<Self, AgentError> {
         let candidates = discovery_candidates(provider, &configured_url.into());
         for candidate in &candidates {
@@ -298,7 +308,6 @@ impl AgentClient {
                     provider,
                     candidate.clone(),
                     api_key.clone(),
-                    tool_rounds,
                     temperature,
                 );
             }
@@ -605,7 +614,11 @@ impl AgentClient {
             "role": "system",
             "content": self.system_prompt(code, context, tool_mode, model_supports_vision)
         })];
-        for old in &prior_messages {
+        // Earlier requests are replayed in full, with their tool calls and results. Entries the
+        // transcript does not hold yet are added as plain text.
+        messages.extend(history.transcript.iter().cloned());
+        let covered = history.transcript_covers.min(prior_messages.len());
+        for old in &prior_messages[covered..] {
             messages.push(json!({
                 "role": match old.role {
                     ChatRole::User => "user",
@@ -620,16 +633,15 @@ impl AgentClient {
         let started = Instant::now();
         emit(AgentEvent::Progress("Thinking…".to_owned()));
 
-        let final_answer = self.run_tool_loop_with_queue(
+        let outcome = self.run_tool_loop_with_queue(
             model,
             model_supports_vision,
             &mut messages,
             tools.as_ref(),
-            self.tool_rounds,
             None,
             cancel,
             Some(queued_messages),
-            Some(history),
+            Some(&mut *history),
             true,
             &mut emit,
             |call_name, call_args, emit_cb| {
@@ -644,12 +656,14 @@ impl AgentClient {
                     &mut run_computer_tool,
                 )
             },
-        )?;
-
-        let clean_answer = strip_think_blocks(&final_answer);
+        );
+        // Keep the work of this request for the next one, also when it was stopped or failed.
+        let clean_answer = outcome.as_ref().map(|answer| strip_think_blocks(answer)).unwrap_or_default();
         if !clean_answer.is_empty() {
             history.push_assistant(clean_answer);
         }
+        history.remember_request(messages.split_off(1));
+        let final_answer = outcome?;
         let _ = started;
         emit(AgentEvent::Done);
         Ok(final_answer)
@@ -664,7 +678,6 @@ impl AgentClient {
         model_supports_vision: bool,
         messages: &mut Vec<Value>,
         tools: Option<&Value>,
-        max_rounds: usize,
         compact_threshold: Option<usize>,
         cancel: &AtomicBool,
         stream_to_user: bool,
@@ -680,7 +693,6 @@ impl AgentClient {
             model_supports_vision,
             messages,
             tools,
-            max_rounds,
             compact_threshold,
             cancel,
             None,
@@ -698,7 +710,6 @@ impl AgentClient {
         model_supports_vision: bool,
         messages: &mut Vec<Value>,
         tools: Option<&Value>,
-        max_rounds: usize,
         compact_threshold: Option<usize>,
         cancel: &AtomicBool,
         queued_messages: Option<&SharedMessageQueue>,
@@ -715,20 +726,10 @@ impl AgentClient {
         let current_task = messages.len().saturating_sub(1);
         let started = Instant::now();
 
-        let base_rounds = max_rounds.max(1);
-        let mut rounds_limit = base_rounds;
+        // The request runs until the model answers without calling a tool, or is stopped.
         let mut round = 0usize;
-        while round < rounds_limit {
+        loop {
             check_cancel(cancel)?;
-            // Last round: no tools, so the model answers with what it has instead of the
-            // request ending in a round-limit error.
-            let last_round = round + 1 == rounds_limit && rounds_limit > 1;
-            if last_round && tools.is_some() {
-                messages.push(json!({
-                    "role": "user",
-                    "content": "(No more tool calls are available for this request. Answer now with what you have; if work is left, say what.)"
-                }));
-            }
             if let Some(limit) = compact_threshold {
                 compact_tool_messages(messages, limit);
             }
@@ -749,7 +750,7 @@ impl AgentClient {
             if let Some(obj) = payload.as_object_mut() {
                 obj.extend(self.request_overrides.clone());
             }
-            if let Some(defs) = tools.filter(|_| !last_round) {
+            if let Some(defs) = tools {
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert("tools".to_owned(), defs.clone());
                     obj.insert("tool_choice".to_owned(), Value::String("auto".to_owned()));
@@ -781,6 +782,10 @@ impl AgentClient {
                 // If the user queued a follow-up while the model was finishing this reply,
                 // seamlessly continue the conversation with the queued message(s).
                 let queued = drain_queued_user_messages(queued_messages);
+                let reply = strip_think_blocks(&content);
+                if !reply.is_empty() {
+                    messages.push(json!({"role": "assistant", "content": reply}));
+                }
                 if queued.is_empty() {
                     return Ok(final_answer);
                 }
@@ -790,10 +795,6 @@ impl AgentClient {
                         h.push_assistant(clean);
                     }
                 }
-                messages.push(json!({
-                    "role": "assistant",
-                    "content": if content.is_empty() { Value::Null } else { Value::String(content) },
-                }));
                 let delivered = append_queued_user_messages(
                     messages,
                     history.as_deref_mut(),
@@ -804,7 +805,6 @@ impl AgentClient {
                 emit(AgentEvent::Progress("Thinking…".to_owned()));
                 final_answer.clear();
                 round += 1;
-                rounds_limit = round + base_rounds;
                 continue;
             }
 
@@ -889,13 +889,9 @@ impl AgentClient {
                     model_supports_vision,
                 );
                 emit(AgentEvent::QueuedMessageDelivered { count: delivered });
-                if round + 3 >= rounds_limit {
-                    rounds_limit = round + 4;
-                }
             }
             round += 1;
         }
-        Err(AgentError::ToolRoundLimit)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1159,7 +1155,6 @@ impl AgentClient {
             false,
             &mut messages,
             Some(&worker_tools),
-            self.tool_rounds,
             None,
             cancel,
             false,
@@ -1229,7 +1224,6 @@ impl AgentClient {
             false,
             &mut messages,
             Some(&kb_tools),
-            self.tool_rounds.min(4),
             None,
             cancel,
             false,
@@ -1276,7 +1270,6 @@ impl AgentClient {
             false,
             &mut messages,
             None,
-            1,
             None,
             cancel,
             false,
@@ -1321,7 +1314,6 @@ impl AgentClient {
             false,
             &mut messages,
             None,
-            1,
             None,
             cancel,
             false,
@@ -1430,7 +1422,6 @@ impl AgentClient {
             false,
             &mut messages,
             (!code.is_empty()).then_some(&tools),
-            self.tool_rounds.clamp(1, 6),
             None,
             cancel,
             false,
@@ -1439,7 +1430,6 @@ impl AgentClient {
         );
         let answer = match answer {
             Ok(a) => a,
-            Err(AgentError::ToolRoundLimit) => String::new(),
             Err(e) => return Err(e),
         };
         let parsed = crate::reports::WorkflowReport::parse_answer(&strip_think_blocks(&answer));
@@ -1460,7 +1450,6 @@ impl AgentClient {
                     false,
                     &mut messages,
                     None,
-                    1,
                     None,
                     cancel,
                     false,
@@ -1523,7 +1512,6 @@ impl AgentClient {
             false,
             &mut messages,
             None,
-            1,
             None,
             cancel,
             false,
@@ -1872,7 +1860,7 @@ impl AgentClient {
         let mut p = base.to_owned();
         p.push_str("\n\nFor multi-step work you may call update_progress with a short milestone plan and update it as milestones start, finish or get blocked; it opens a live progress window. Skip it for simple answers.");
         p.push_str("\n\nFilesystem: relative paths resolve against the opened project. run_command runs in the opened project by default; other directory IDs come from list_directory or request_directory_access. Report commands and tests that failed or did not run as such.");
-        p.push_str("\n\nCode retrieval: CodeGraph tools are always available. For supported source files use codegraph_search_symbols or codegraph_open_file to get an outline and symbol IDs, then codegraph_symbol_source for the functions and types you need; opening a code file indexes it on demand. read_file with start_line/end_line reads an exact region of any text file; continue with next_start_line. After an edit, line numbers and symbol IDs of that file may have changed, so look them up again before the next edit.");
+        p.push_str("\n\nCode retrieval: CodeGraph tools are always available. For supported source files use codegraph_search_symbols or codegraph_open_file to get an outline and symbol IDs, then codegraph_symbol_source for the functions and types you need; opening a code file indexes it on demand. read_file returns the text of any file with line numbers (whole file by default, or a start_line/end_line region); when a file is small or you need most of it, read it in one call. After an edit, line numbers and symbol IDs of that file may have changed, so look them up again before the next edit.");
         if !code.is_empty() {
             let modules = code.module_names();
             p.push_str("\n\nIndexed modules (module is a CodeGraph identifier; file is the filesystem path for read_file):\n");
@@ -2030,6 +2018,23 @@ pub fn build_autocomplete_prompt(
 /// Compacts older intermediate tool-call/result turns inside `messages` once the total
 /// serialized payload exceeds `max_chars`, keeping system prompt, original question, and
 /// the most recent 2 messages intact so research workers never blow context limits.
+/// A request stopped between a tool call and its result would leave the call unanswered, which
+/// servers reject. Give every such call a short result.
+fn close_open_tool_calls(messages: &mut Vec<Value>) {
+    let Some(at) = messages.iter().rposition(|m| m.get("tool_calls").is_some()) else { return };
+    let ids: Vec<String> = messages[at]["tool_calls"].as_array().into_iter().flatten()
+        .filter_map(|call| call["id"].as_str().map(str::to_owned)).collect();
+    let mut insert_at = at + 1;
+    while insert_at < messages.len() && messages[insert_at]["role"] == "tool" { insert_at += 1; }
+    for id in ids {
+        let answered = messages[at + 1..insert_at].iter().any(|m| m["tool_call_id"] == id.as_str());
+        if !answered {
+            messages.insert(insert_at, json!({"role": "tool", "tool_call_id": id, "content": "(not run: the request was stopped)"}));
+            insert_at += 1;
+        }
+    }
+}
+
 pub fn compact_tool_messages(messages: &mut Vec<Value>, max_chars: usize) {
     if messages.len() <= 4 {
         return;
@@ -2854,7 +2859,7 @@ mod tests {
         let context = EditorAgentContext::default();
         let definitions = build_tool_definitions(&code, &context.settings, ToolExecutionMode::Off, false).unwrap();
         assert!(definitions.as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "update_progress"));
-        let client = AgentClient::new(AiProvider::Strata, "http://127.0.0.1:1", Some("test".into()), 4, 0.0).unwrap();
+        let client = AgentClient::new(AiProvider::Strata, "http://127.0.0.1:1", Some("test".into()),0.0).unwrap();
         let mut events = Vec::new();
         let result = client.dispatch_tool("test", &code, &context, "update_progress", &json!({
             "title": "Verify a change", "milestones": [
@@ -2896,7 +2901,7 @@ mod tests {
             events.push_str("data: [DONE]\n\n");
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", events.len(), events).unwrap();
         });
-        let client = AgentClient::new(AiProvider::Strata, format!("http://{address}"), Some("test".into()), 4, 0.0).unwrap();
+        let client = AgentClient::new(AiProvider::Strata, format!("http://{address}"), Some("test".into()),0.0).unwrap();
         let (_, calls) = client.send_and_stream_cancellable(&json!({"model": "test", "messages": [], "stream": true}),
             0, Instant::now(), &AtomicBool::new(false), false, &mut |_| {}).unwrap();
         server.join().unwrap();
@@ -3151,10 +3156,10 @@ mod loop_tests {
             {"index":1,"id":"b","function":{"name":"write_file","arguments":json!({"path":"created.txt","content":"done"}).to_string()}}]});
         let (url,server)=scripted_server(vec![(200,batch),(200,json!({"tool_calls":[read("c",0)]})),(200,json!({"tool_calls":[read("d",0)]})),
             (200,json!({"tool_calls":[read("e",0)]})),(200,json!({"content":"All tests passed."}))]);
-        let client=AgentClient::new(AiProvider::Strata,url,Some("test".into()),8,0.0).unwrap();
+        let client=AgentClient::new(AiProvider::Strata,url,Some("test".into()),0.0).unwrap();
         let definitions=Value::Array(tools::computer_tool_definitions(&crate::settings::ToolPermissions::default()));
         let cancel=AtomicBool::new(false);let mut events=Vec::new();
-        let answer=client.run_tool_loop("test",false,&mut vec![json!({"role":"user","content":"Create the file."})],Some(&definitions),8,None,&cancel,true,&mut |event|events.push(event),
+        let answer=client.run_tool_loop("test",false,&mut vec![json!({"role":"user","content":"Create the file."})],Some(&definitions),None,&cancel,true,&mut |event|events.push(event),
             |name,args,_|tools::execute_computer_tool(name,&parse_tool_arguments(args).unwrap(),ToolExecutionMode::Automatic,Some(dir.path()),&cancel,&mut |_|{},&mut |_,_|true,
                 &mut |request|Ok(ToolOutput::text(match request {tools::AppToolRequest::AuthorizePath{..}=>r#"{"allowed":true}"#,_=>"{}"})))).unwrap();
         let requests=server.join().unwrap();
@@ -3166,11 +3171,41 @@ mod loop_tests {
         assert!(requests[4]["messages"].as_array().unwrap().iter().all(|message|message["role"]!="user" || message["content"]=="Create the file."));
     }
     #[test]
+    fn tool_calls_and_results_are_kept_for_the_next_request() {
+        let search=|id:&str|json!({"tool_calls":[{"index":0,"id":id,"function":{"name":"search","arguments":"{\"q\":\"x\"}"}}]});
+        let (url,server)=scripted_server(vec![(200,search("a")),(200,search("b")),(200,json!({"content":"Found it."}))]);
+        let client=AgentClient::new(AiProvider::Strata,url,Some("test".into()),0.0).unwrap();
+        let mut messages=vec![json!({"role":"system","content":"s"}),json!({"role":"user","content":"Find x."})];
+        client.run_tool_loop("test",false,&mut messages,Some(&json!([])),None,&AtomicBool::new(false),false,&mut |_|{},
+            |_,_,_|ToolOutput::text("3 matches")).unwrap();
+        server.join().unwrap();
+        // Results reach the model exactly as the tool gave them, also when a call is repeated.
+        assert!(messages.iter().filter(|m|m["role"]=="tool").all(|m|m["content"]=="3 matches"));
+        assert_eq!(messages.last().unwrap(),&json!({"role":"assistant","content":"Found it."}));
+
+        let mut history=ConversationHistory::default();
+        history.push_user("Find x.");history.push_assistant("Found it.");
+        history.remember_request(messages.split_off(1));
+        assert_eq!(history.transcript.iter().filter(|m|m["role"]=="tool").count(),2);
+        assert_eq!(history.transcript_covers,2);
+        history.clear();assert!(history.transcript.is_empty());
+    }
+    #[test]
+    fn a_stopped_request_is_stored_with_every_tool_call_answered() {
+        let mut history=ConversationHistory::default();
+        history.remember_request(vec![json!({"role":"user","content":"go"}),
+            json!({"role":"assistant","content":null,"tool_calls":[{"id":"a"},{"id":"b"}]}),
+            json!({"role":"tool","tool_call_id":"a","content":"ok"})]);
+        let roles:Vec<&str>=history.transcript.iter().map(|m|m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles,["user","assistant","tool","tool"]);
+        assert_eq!(history.transcript[3]["tool_call_id"],"b");
+    }
+    #[test]
     fn strata_sampling_overrides_are_sent_with_each_chat_request() {
         let (url,server)=scripted_server(vec![(200,json!({"content":"ok"}))]);
-        let client=AgentClient::new(AiProvider::Strata,url,Some("test".into()),3,0.0).unwrap()
+        let client=AgentClient::new(AiProvider::Strata,url,Some("test".into()),0.0).unwrap()
             .with_request_overrides(crate::settings::default_strata_sampling());
-        client.run_tool_loop("test",false,&mut vec![json!({"role":"user","content":"hi"})],None,3,None,&AtomicBool::new(false),false,&mut |_|{},
+        client.run_tool_loop("test",false,&mut vec![json!({"role":"user","content":"hi"})],None,None,&AtomicBool::new(false),false,&mut |_|{},
             |_,_,_|ToolOutput::text("{}")).unwrap();
         let request=&server.join().unwrap()[0];
         assert_eq!(request["dry_allowed_length"],48);assert_eq!(request["dry_multiplier"],0.5);assert_eq!(request["temperature"],0.0);
@@ -3178,7 +3213,7 @@ mod loop_tests {
     #[test]
     fn missing_model_is_not_retried_and_reports_actionable_selection_error() {
         let (url,server)=scripted_server(vec![(409,json!({"error":"That model ID is not loaded. Choose one from /v1/models."}))]);
-        let client=AgentClient::new(AiProvider::Strata,url,Some("test".into()),3,0.0).unwrap();
+        let client=AgentClient::new(AiProvider::Strata,url,Some("test".into()),0.0).unwrap();
         let error=client.send_and_stream_cancellable(&json!({"model":"stale-model","messages":[]}),0,Instant::now(),&AtomicBool::new(false),false,&mut |_|{}).err().expect("missing model must fail");
         assert!(matches!(error,AgentError::ModelNotLoaded{..}));assert!(error.to_string().contains("stale-model"));
         assert_eq!(server.join().unwrap().len(),1);
@@ -3186,7 +3221,7 @@ mod loop_tests {
     #[test]
     fn native_strata_without_token_counter_still_gets_a_model_sized_budget() {
         let (url,server)=scripted_server(vec![(404,json!({"error":"Not Found"}))]);
-        let client=AgentClient::new(AiProvider::Strata,url,Some("test".into()),3,0.0).unwrap();
+        let client=AgentClient::new(AiProvider::Strata,url,Some("test".into()),0.0).unwrap();
         client.set_context_window(Some(262144));
         let payload=json!({"model":"model","messages":[{"role":"user","content":"x".repeat(40000)}]});
         let count=client.count_request_tokens(&payload).unwrap();assert!(count>0 && count<262144);
