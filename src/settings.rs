@@ -392,6 +392,9 @@ pub struct Settings {
     /// Which groups of AI tools are allowed at all (Preferences → Permissions).
     pub tool_permissions: ToolPermissions,
     pub ai_temperature: f32,
+    /// Qwen3/Qwen4 reasoning mode: sends `chat_template_kwargs.enable_thinking` with every
+    /// chat request. Off means the model answers without a long reasoning phase.
+    pub ai_enable_thinking: bool,
     /// Extra sampling fields sent with every Strata chat request (see `default_strata_sampling`).
     pub strata_sampling: serde_json::Map<String, serde_json::Value>,
     pub autoscroll: bool,
@@ -462,6 +465,7 @@ impl Default for Settings {
             read_file_max_lines: DEFAULT_READ_FILE_MAX_LINES,
             tool_execution_mode: ToolExecutionMode::Manual,
             ai_temperature: 0.2,
+            ai_enable_thinking: true,
             strata_sampling: default_strata_sampling(),
             autoscroll: true,
             selection_toolbar_delay_ms: 700,

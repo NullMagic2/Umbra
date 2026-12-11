@@ -581,9 +581,11 @@ impl AppModel {
             self.settings.ai_temperature,
         )?;
         Ok(if self.settings.ai_provider == AiProvider::Strata {
-            client.with_request_overrides(self.settings.strata_sampling.clone())
-        } else {
             client
+                .with_request_overrides(self.settings.strata_sampling.clone())
+                .with_enable_thinking(self.settings.ai_enable_thinking)
+        } else {
+            client.with_enable_thinking(self.settings.ai_enable_thinking)
         })
     }
 

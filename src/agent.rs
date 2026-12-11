@@ -75,6 +75,9 @@ pub struct AgentClient {
     base_url: String,
     api_key: Option<String>,
     temperature: f32,
+    /// Qwen3/Qwen4 models reason only when the chat template is told to; sent as
+    /// `chat_template_kwargs.enable_thinking` unless request overrides replace it.
+    enable_thinking: bool,
     /// Extra top-level fields merged into every chat request (provider-specific sampling).
     request_overrides: serde_json::Map<String, Value>,
     client: Client,
@@ -282,6 +285,7 @@ impl AgentClient {
             base_url,
             api_key,
             temperature: temperature.clamp(0.0, 2.0),
+            enable_thinking: true,
             request_overrides: Default::default(),
             client,
             context_window: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -292,6 +296,12 @@ impl AgentClient {
 
     pub fn with_request_overrides(mut self, overrides: serde_json::Map<String, Value>) -> Self {
         self.request_overrides = overrides;
+        self
+    }
+
+    /// Turns the Qwen3/Qwen4 reasoning mode on or off for every chat request.
+    pub fn with_enable_thinking(mut self, enabled: bool) -> Self {
+        self.enable_thinking = enabled;
         self
     }
 
@@ -746,6 +756,7 @@ impl AgentClient {
                 "temperature": self.temperature,
                 "stream": true,
                 "stream_options": {"include_usage": true},
+                "chat_template_kwargs": {"enable_thinking": self.enable_thinking},
             });
             if let Some(obj) = payload.as_object_mut() {
                 obj.extend(self.request_overrides.clone());
@@ -3209,6 +3220,26 @@ mod loop_tests {
             |_,_,_|ToolOutput::text("{}")).unwrap();
         let request=&server.join().unwrap()[0];
         assert_eq!(request["dry_allowed_length"],48);assert_eq!(request["dry_multiplier"],0.5);assert_eq!(request["temperature"],0.0);
+    }
+    #[test]
+    fn chat_requests_enable_qwen_thinking_mode() {
+        let (url,server)=scripted_server(vec![(200,json!({"content":"ok"}))]);
+        let client=AgentClient::new(AiProvider::Strata,url,Some("test".into()),0.0).unwrap();
+        client.run_tool_loop("test",false,&mut vec![json!({"role":"user","content":"hi"})],None,None,&AtomicBool::new(false),false,&mut |_|{},
+            |_,_,_|ToolOutput::text("{}")).unwrap();
+        let request=&server.join().unwrap()[0];
+        assert_eq!(request["chat_template_kwargs"]["enable_thinking"],true);
+    }
+    #[test]
+    fn thinking_can_be_disabled_and_request_overrides_still_win() {
+        let (url,server)=scripted_server(vec![(200,json!({"content":"ok"}))]);
+        let client=AgentClient::new(AiProvider::Strata,url,Some("test".into()),0.0).unwrap()
+            .with_enable_thinking(false)
+            .with_request_overrides(serde_json::json!({"chat_template_kwargs":{"enable_thinking":true}}).as_object().cloned().unwrap());
+        client.run_tool_loop("test",false,&mut vec![json!({"role":"user","content":"hi"})],None,None,&AtomicBool::new(false),false,&mut |_|{},
+            |_,_,_|ToolOutput::text("{}")).unwrap();
+        let request=&server.join().unwrap()[0];
+        assert_eq!(request["chat_template_kwargs"]["enable_thinking"],true);
     }
     #[test]
     fn missing_model_is_not_retried_and_reports_actionable_selection_error() {
