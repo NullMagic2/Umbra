@@ -8,12 +8,10 @@ for arg in "$@"; do
     case "$arg" in
         -h|--help)
             cat <<'EOF'
-Usage: ./clean_build.sh [--skip-tests]
+Usage: ./clean_build.sh
 
-Removes cached Cargo/wxWidgets build artifacts and the published Linux
-executable, then runs ./build.sh from scratch.
-
-Options are forwarded directly to ./build.sh.
+Removes the cached Cargo/wxWidgets build files and the published Linux
+executable. It does not build anything; run ./build.sh afterwards.
 EOF
             exit 0
             ;;
@@ -36,5 +34,4 @@ if [[ -d "$SCRIPT_DIR/target" ]]; then
     rm -rf "$SCRIPT_DIR/target"
 fi
 
-printf 'Starting fresh build...\n\n'
-exec "$SCRIPT_DIR/build.sh" "$@"
+printf 'Done. Run ./build.sh to build again.\n'

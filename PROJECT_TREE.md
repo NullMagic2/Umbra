@@ -9,7 +9,7 @@ Umbra/
 |-- PROJECT_TREE.md                This map.
 |-- build.sh                       Linux: runs the tests, builds the release binary, publishes ./umbra-code-editor.
 |-- build_deb.sh                   Linux: builds and packages an Ubuntu/Debian .deb.
-|-- clean_build.sh                 Linux: wipes the build cache and rebuilds.
+|-- clean_build.sh                 Linux: removes the build cache and the executable.
 |-- build.bat                      Windows: tests, release build, copies themes and resources beside the EXE.
 |
 |-- Adapters/

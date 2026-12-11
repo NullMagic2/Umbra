@@ -62,7 +62,7 @@ Then:
 ```bash
 ./build.sh              # runs the tests and builds ./umbra-code-editor
 ./build.sh --skip-tests # faster rebuild
-./clean_build.sh        # wipes the build cache and rebuilds
+./clean_build.sh        # removes the build cache and the executable
 ./umbra-code-editor
 ```
 
