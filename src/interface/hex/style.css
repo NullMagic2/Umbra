@@ -1,0 +1,68 @@
+window { background-color: #edeef0; color: #202329; font-size: 14px; }
+button, entry { color: #343639; background-color: #ffffff; border: 1px solid #c8c8c8; padding: 6px 10px; }
+button:hover { background-color: #e3eaf3; border-color: #aeb5c0; }
+button:active { background-color: #ceddf5; }
+button:focus, entry:focus { border-color: #5285db; }
+menu, menuitem { background-color: #fafafa; color: #282828; }
+menuitem { padding: 5px 10px; }
+menuitem:hover, menuitem:selected { background-color: #d8e5f8; }
+#project, #agent { background-color: #edeef0; }
+#tab, #selectedTab, #closeTab, #selectedClose { color: #24272b; background-color: #e4e6e9; border: 0; padding: 5px 7px; }
+#selectedTab, #selectedClose { background-color: #ffffff; }
+#tab:hover { background-color: #f0f2f6; }
+#section { color: #616975; font-size: 13px; }
+#treeitem { color: #212529; background-color: #ffffff; border: 0; padding: 3px 4px; }
+#treeitem:hover, #treeitem:focus { background-color: #dfebfb; }
+#choice, #icon, #compact, #clear { background-color: transparent; border: 0; padding: 0; }
+#choice { padding: 0 26px 0 10px; }
+#compact { padding: 0 1px; }
+#clear { color: #e32d28; }
+#agentTitle { font-size: 13px; font-weight: bold; }
+#autoScroll { font-size: 13px; }
+#autoScroll check, #autoScroll check:checked { background-color: transparent; border: 0; }
+#provider { font-size: 13.25px; }
+#images { font-size: 13.25px; }
+#primary { color: #ffffff; background-color: #315ea9; border-color: #315ea9; }
+#primary:hover { background-color: #21487e; }
+#heading { color: #1b3254; font-size: 19px; font-weight: bold; }
+textview, text { color: #1f314a; background-color: #ffffff; }
+textview selection, text selection { background-color: #bfd6fb; color: #10274a; }
+#source, #gutter { font-family: monospace; font-size: 15px; }
+#gutter, #gutter text { background-color: #1b1e23; color: #8295ad; }
+#transcript, #transcript text, #prompt, #prompt text { background-color: #20242a; color: #dde3ea; font-family: monospace; font-size: 15.2px; }
+check { background-color: #ffffff; border: 1px solid #8495ae; }
+check:checked { background-color: #e85c1c; border-color: #e85c1c; }
+scrolledwindow, viewport { background-color: #ffffff; }
+scrollbar { background-color: #f3f4f5; }
+#transcript scrollbar, #prompt scrollbar { background-color: #20242a; }
+scrollbar slider { background-color: #8a9099; min-width: 8px; min-height: 8px; border-radius: 4px; }
+scrollbar.vertical slider { min-height: 20px; }
+scrollbar.horizontal slider { min-width: 20px; }
+scrollbar:hover slider { background-color: #687789; }
+#divider { background-color: #c7c7c7; border: 2px solid #edeef0; padding: 0; border-radius: 0; min-width: 4px; }
+#menuTitle { background-color: #fafafa; color: #393939; border: 0; padding: 3px 7px; }
+#menuTitle:hover { background-color: #d8e5f8; }
+#closeTab, #selectedClose { font-size: 17px; font-weight: bold; padding: 0 6px; }
+#review { padding: 1px 8px; }
+#divider:hover { background-color: #82a6d8; }
+#prefTab, #currentPrefTab { color: #393939; background-color: transparent; border: 0; padding: 0 7px; }
+#prefTab:hover { background-color: #e9eaec; }
+#prefEntry { border: 0; padding: 0 3px; background-color: #ffffff; }
+#tick check, #tick check:checked { background-color: transparent; border: 0; }
+#prefButton { background-color: transparent; border: 0; padding: 0 12px; }
+#indentRadio radio, #indentRadio radio:checked { color: transparent; background-color: transparent; border: 0; }
+#criterion { color: #202329; }
+#criterion check, #criterion check:checked { background-color: transparent; border: 0; }
+#criterionRow, #criterionSelected { color: #202329; background-color: #ffffff; border: 0; padding: 0 2px; }
+#criterionRow:hover { background-color: #f1f3f6; }
+#criterionSelected { color: #ffffff; background-color: #d84e1c; }
+#prefWindow { background-color: #f5f5f5; }
+#preferences, #preferences button, #preferences label, #preferences entry, #prefText, #prefText text { font-family: 'Ubuntu Sans'; font-size: 13.4px; }
+#prefText, #prefText text { color: #080808; background-color: #ffffff; }
+#listRow, #listSelected { background-color: #ffffff; color: #111111; padding: 0 4px; border: 0; }
+#listRow:hover { background-color: #eeeeee; }
+#listSelected { background-color: #e95420; color: #ffffff; }
+#colorPicker, #comboArrow { background-color: transparent; border: 0; padding: 0; }
+#preferences #fontSample { font-family: monospace; font-size: 16px; }
+#prefButton:disabled { color: #a2a2a2; }
+#tick check:checked, #criterion check:checked { color: #ffffff; }

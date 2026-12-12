@@ -12,8 +12,9 @@ use crate::settings::{
     default_editor_font_face, AiProvider, IndentMode, KnowledgeResource, UiAppearance, UiLanguage,
     DEFAULT_SYSTEM_PROMPT,
 };
-use crate::syntax::{theme_from_config, token_kind_for_python_item, Theme, TokenKind};
-use crate::theme_store::{canonical_key_for_language, ThemeChoice, ThemeFile, ThemeItemConfig, ThemeStore};
+use crate::syntax::{theme_from_config, Theme};
+use crate::interface::theme_controls::{ensure_editable_theme_items, monospace_font_choices, parse_keywords};
+use crate::theme_store::{canonical_key_for_language, ThemeChoice, ThemeFile, ThemeStore};
 use crate::validation::ValidationCriterion;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -48,14 +49,16 @@ pub fn confirm_diff(parent: &dyn WxWidget, title: &str, diff: &str) -> bool {
 
     let root = BoxSizer::builder(Orientation::Vertical).build();
     let label = StaticText::builder(&dialog).with_label("Review proposed change:").build();
-    let preview = TextCtrl::builder(&dialog)
-        .with_style(TextCtrlStyle::MultiLine | TextCtrlStyle::ReadOnly | TextCtrlStyle::DontWrap)
-        .with_value(diff)
-        .build();
-    super::text_undo::attach(&preview);
+    let preview = super::editor::create_editor(&dialog);
+    preview.set_text(diff);
     if let Some(font) = make_font(default_editor_font_face(), 10, false, false, true) {
-        preview.set_font(&font);
+        preview.style_set_font(32, &font);
     }
+    preview.style_set_background(32, Colour::rgb(255,255,255));
+    preview.style_set_foreground(32, Colour::rgb(33,48,73));
+    preview.style_clear_all();
+    preview.set_read_only(true);
+    super::editor::model_marks(&preview, &crate::model_changes::ModelChanges::preview(diff), false, true);
 
     let buttons = BoxSizer::builder(Orientation::Horizontal).build();
     let apply_btn = Button::builder(&dialog).with_id(ID_OK).with_label("Apply").build();
@@ -389,8 +392,8 @@ pub fn show_find_replace_dialog(
     let match_case = CheckBox::builder(&dialog).with_label("Match Case").build();
     let whole_word = CheckBox::builder(&dialog).with_label("Whole Word").build();
     let wildcard = CheckBox::builder(&dialog).with_label("Wildcards").build();
-    opts.add(&match_case, 0, SizerFlag::Right, 12);
-    opts.add(&whole_word, 0, SizerFlag::Right, 12);
+    opts.add(&match_case, 0, SizerFlag::AlignCenterVertical | SizerFlag::Right, 12);
+    opts.add(&whole_word, 0, SizerFlag::AlignCenterVertical | SizerFlag::Right, 12);
     opts.add(&wildcard, 0, SizerFlag::AlignCenterVertical, 0);
 
     let btns = BoxSizer::builder(Orientation::Horizontal).build();
@@ -675,11 +678,30 @@ pub fn open_preferences_window(
     let idle_edit = TextCtrl::builder(&general_page).with_size(Size::new(64, -1)).build();
     super::text_undo::attach(&idle_edit);
     params_row.add(&StaticText::builder(&general_page).with_label("Lines per file read:").build(), 0, SizerFlag::AlignCenterVertical | SizerFlag::Right, 4);
-    params_row.add(&read_lines_edit, 0, SizerFlag::Right, 12);
+    params_row.add(&read_lines_edit, 0, SizerFlag::AlignCenterVertical | SizerFlag::Right, 12);
     params_row.add(&StaticText::builder(&general_page).with_label("Temperature:").build(), 0, SizerFlag::AlignCenterVertical | SizerFlag::Right, 4);
-    params_row.add(&temp_edit, 0, SizerFlag::Right, 12);
+    params_row.add(&temp_edit, 0, SizerFlag::AlignCenterVertical | SizerFlag::Right, 12);
     params_row.add(&StaticText::builder(&general_page).with_label("Action bar delay (s):").build(), 0, SizerFlag::AlignCenterVertical | SizerFlag::Right, 4);
     params_row.add(&idle_edit, 0, SizerFlag::AlignCenterVertical, 0);
+
+    let save_choice = Choice::builder(&general_page)
+        .with_choices(crate::settings::SaveMode::LABELS.iter().map(|s| s.to_string()).collect())
+        .with_selection(Some(initial_settings.ai_save_mode as u32))
+        .build();
+    let ai_options = BoxSizer::builder(Orientation::Horizontal).build();
+    let aligned = SizerFlag::AlignCenterVertical | SizerFlag::Right;
+    ai_options.add(&StaticText::builder(&general_page).with_label("AI edits").build(), 0, aligned, 8);
+    ai_options.add(&save_choice, 0, aligned, 16);
+    let effort_choice = initial_settings.active_model_key().filter(|name| crate::settings::is_qwen4(name)).map(|_| {
+        use crate::settings::ThinkingEffort::*;
+        let index = if !initial_settings.ai_enable_thinking { 0 } else { match initial_settings.qwen4_effort { Low => 1, High => 2, XHigh => 3 } };
+        let choice = Choice::builder(&general_page)
+            .with_choices(vec!["Off".into(), "Low".into(), "High".into(), "Extra high".into()])
+            .with_selection(Some(index)).build();
+        ai_options.add(&StaticText::builder(&general_page).with_label("Thinking effort").build(), 0, aligned, 8);
+        ai_options.add(&choice, 0, aligned, 0);
+        choice
+    });
 
     // Strata only: Umbra sends these with each request, overriding the server's own DRY values.
     let dry_row = BoxSizer::builder(Orientation::Horizontal).build();
@@ -690,9 +712,9 @@ pub fn open_preferences_window(
     let dry_free_edit = TextCtrl::builder(&general_page).with_size(Size::new(56, -1)).build();
     super::text_undo::attach(&dry_free_edit);
     dry_row.add(&StaticText::builder(&general_page).with_label("Strata anti-loop (DRY)  strength, 0 = off:").build(), 0, SizerFlag::AlignCenterVertical | SizerFlag::Right, 4);
-    dry_row.add(&dry_strength_edit, 0, SizerFlag::Right, 12);
+    dry_row.add(&dry_strength_edit, 0, SizerFlag::AlignCenterVertical | SizerFlag::Right, 12);
     dry_row.add(&StaticText::builder(&general_page).with_label("Growth:").build(), 0, SizerFlag::AlignCenterVertical | SizerFlag::Right, 4);
-    dry_row.add(&dry_growth_edit, 0, SizerFlag::Right, 12);
+    dry_row.add(&dry_growth_edit, 0, SizerFlag::AlignCenterVertical | SizerFlag::Right, 12);
     dry_row.add(&StaticText::builder(&general_page).with_label("Free tokens:").build(), 0, SizerFlag::AlignCenterVertical | SizerFlag::Right, 4);
     dry_row.add(&dry_free_edit, 0, SizerFlag::AlignCenterVertical, 0);
     let dry_hint = StaticText::builder(&general_page)
@@ -708,6 +730,7 @@ pub fn open_preferences_window(
 
     ai_box.add_sizer(&ai_grid, 0, SizerFlag::Expand | SizerFlag::All, 6);
     ai_box.add_sizer(&params_row, 0, SizerFlag::Expand | SizerFlag::Left | SizerFlag::Right | SizerFlag::Bottom, 6);
+    ai_box.add_sizer(&ai_options, 0, SizerFlag::Expand | SizerFlag::Left | SizerFlag::Right | SizerFlag::Bottom, 6);
     ai_box.add_sizer(&dry_row, 0, SizerFlag::Expand | SizerFlag::Left | SizerFlag::Right | SizerFlag::Bottom, 6);
     ai_box.add(&dry_hint, 0, SizerFlag::Expand | SizerFlag::Left | SizerFlag::Right | SizerFlag::Bottom, 6);
     ai_box.add_sizer(&session_row, 0, SizerFlag::Expand | SizerFlag::Left | SizerFlag::Right | SizerFlag::Bottom, 6);
@@ -1213,12 +1236,9 @@ pub fn open_preferences_window(
     let directories_draft = Rc::new(RefCell::new(approved_directories));
     let access_page = Panel::builder(&notebook).build();
     let access_root = BoxSizer::builder(Orientation::Vertical).build();
-    let access_hint = StaticText::builder(&access_page).with_label(
-        "Directory access for the current project only. Opened project folders and individually opened files \
-         are available automatically. Additional approved directories include their subdirectories. \
-         Remove a directory here to require approval again. Without an open project, approvals last for one task. \
-         Shell commands still follow Tools mode; directory grants are not an operating-system sandbox.").build();
-    access_hint.wrap(600);
+    let access_hint = StaticText::builder(&access_page)
+        .with_label("Grants access to given directories.")
+        .build();
     let directory_list = ListBox::builder(&access_page)
         .with_choices(directories_draft.borrow().iter().map(|p| p.display().to_string()).collect()).build();
     let directory_buttons = BoxSizer::builder(Orientation::Horizontal).build();
@@ -2040,6 +2060,15 @@ pub fn open_preferences_window(
                 }
                 m.settings.read_file_max_lines = read_lines_edit.get_value().trim().parse::<usize>()
                     .unwrap_or(crate::settings::DEFAULT_READ_FILE_MAX_LINES).max(1);
+                if let Some(i) = save_choice.get_selection() {
+                    m.settings.ai_save_mode = crate::settings::SaveMode::ALL[i as usize];
+                }
+                if let Some(choice) = effort_choice {
+                    use crate::settings::ThinkingEffort::*;
+                    let effort = choice.get_selection().unwrap_or(2);
+                    m.settings.ai_enable_thinking = effort != 0;
+                    m.settings.qwen4_effort = match effort {1 => Low, 3 => XHigh, _ => High};
+                }
                 m.settings.ai_temperature = temp_edit.get_value().parse::<f32>().unwrap_or(0.2).clamp(0.0, 2.0);
                 crate::settings::set_strata_dry(&mut m.settings.strata_sampling, &dry_strength_edit.get_value(),
                     &dry_growth_edit.get_value(), &dry_free_edit.get_value());
@@ -2171,46 +2200,6 @@ pub fn open_preferences_window(
     dialog
 }
 
-fn ensure_editable_theme_items(data: &mut ThemeFile) {
-    let resolved = theme_from_config(&data.config);
-    let existing_kinds: std::collections::HashSet<TokenKind> = data
-        .config
-        .items
-        .iter()
-        .filter_map(|(name, item)| token_kind_for_python_item(name, &item.lexer_type))
-        .collect();
-
-    let defaults: &[(&str, &str, TokenKind)] = &[
-        ("Keyword", "STC_C_WORD", TokenKind::Keyword),
-        ("Type", "STC_C_WORD2", TokenKind::Type),
-        ("String", "STC_C_STRING", TokenKind::String),
-        ("Number", "STC_C_NUMBER", TokenKind::Number),
-        ("Comment", "STC_C_COMMENTLINE", TokenKind::Comment),
-        ("Function", "STC_P_DEFNAME", TokenKind::Function),
-        ("Macro", "STC_C_PREPROCESSOR", TokenKind::Macro),
-        ("Operator", "STC_C_OPERATOR", TokenKind::Operator),
-        ("Preprocessor", "STC_C_PREPROCESSOR", TokenKind::Preprocessor),
-        ("Attribute", "STC_P_DECORATOR", TokenKind::Attribute),
-        ("Global Variable", "STC_C_GLOBALCLASS", TokenKind::GlobalVariable),
-        ("Local Variable", "STC_C_IDENTIFIER", TokenKind::LocalVariable),
-    ];
-
-    for &(label, lexer_type, kind) in defaults {
-        if existing_kinds.contains(&kind) || data.config.items.contains_key(label) {
-            continue;
-        }
-        let color = resolved.style(kind).foreground;
-        data.config.items.insert(
-            label.to_owned(),
-            ThemeItemConfig {
-                lexer_type: lexer_type.to_owned(),
-                color,
-                extra: std::collections::HashMap::new(),
-            },
-        );
-    }
-}
-
 fn build_language_choices(detected_lang: &str) -> Vec<String> {
     const BUILTIN: &[&str] = &[
         "Plain Text",
@@ -2293,56 +2282,6 @@ fn parse_seconds_to_ms(text: &str) -> Option<u64> {
     (secs.is_finite() && secs >= 0.0).then(|| (secs * 1000.0).round() as u64)
 }
 
-fn monospace_font_choices() -> Vec<String> {
-    #[cfg(target_os = "linux")]
-    {
-        let mut faces = installed_monospace_families();
-        if !faces.is_empty() {
-            faces.retain(|f| !f.eq_ignore_ascii_case("Monospace"));
-            faces.insert(0, "Monospace".to_owned());
-            return faces;
-        }
-    }
-    [
-        "Monospace", "DejaVu Sans Mono", "Liberation Mono", "Ubuntu Sans Mono", "JetBrains Mono",
-        "Fira Code", "Cascadia Mono", "Cascadia Code", "Consolas", "Courier New", "Menlo", "Monaco",
-    ]
-    .iter()
-    .map(|s| (*s).to_owned())
-    .collect()
-}
-
-#[cfg(target_os = "linux")]
-fn installed_monospace_families() -> Vec<String> {
-    let mut faces: Vec<String> = Vec::new();
-    // spacing=mono (100) covers most coding fonts; dual (90) adds ones like Noto Sans Mono CJK.
-    for spacing in ["mono", "dual"] {
-        let Ok(out) = std::process::Command::new("fc-list")
-            .arg(format!(":spacing={spacing}"))
-            .arg("family")
-            .output()
-        else {
-            continue;
-        };
-        if !out.status.success() {
-            continue;
-        }
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            // A line may list localized/style aliases: "Noto Sans Mono,Noto Sans Mono Black".
-            let Some(family) = line.split(',').next().map(str::trim) else { continue };
-            let lower = family.to_ascii_lowercase();
-            if family.is_empty() || family.starts_with('.') || lower.contains("emoji") || lower.contains("signwriting") {
-                continue;
-            }
-            if !faces.iter().any(|f| f.eq_ignore_ascii_case(family)) {
-                faces.push(family.to_owned());
-            }
-        }
-    }
-    faces.sort_by_key(|f| f.to_ascii_lowercase());
-    faces
-}
-
 fn select_listbox_text(lb: &ListBox, target: &str) -> bool {
     let count = lb.get_count();
     for i in 0..count {
@@ -2356,13 +2295,6 @@ fn select_listbox_text(lb: &ListBox, target: &str) -> bool {
 
 fn keyword_text(words: Option<&Vec<String>>) -> String {
     words.map(|v| v.join("\n")).unwrap_or_default()
-}
-
-fn parse_keywords(text: &str) -> Vec<String> {
-    let mut v: Vec<_> = text.lines().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
-    v.sort_by_key(|s| s.to_ascii_lowercase());
-    v.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-    v
 }
 
 fn wildcard_to_regex(value: &str) -> String {

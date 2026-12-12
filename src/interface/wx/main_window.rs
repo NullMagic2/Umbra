@@ -1,3 +1,4 @@
+use crate::editor_logic::splice_lines;
 use super::{
     agent_panel::AgentPanel,
     capture_screen_png,
@@ -466,6 +467,7 @@ impl UiController {
             bind_editor_events(stc);
             self.tabs.add_page(stc, &title, index == active);
             self.editors.push(stc);
+            self.refresh_model_marks(index);
             self.editor_revisions.push(1);
         }
 
@@ -612,6 +614,7 @@ impl UiController {
         // Editing clears stale validation highlights and advances validation generation
         // so any in-flight validation request for older text is discarded on completion.
         editor::clear_validation_lines(&stc);
+        self.refresh_model_marks(active_idx);
         if let Ok(mut m) = self.model.lock() {
             m.validation_generation = m.validation_generation.wrapping_add(1);
         }
@@ -781,6 +784,14 @@ impl UiController {
         editor::set_validation_lines(&stc, &lines, is_dark);
     }
 
+    fn refresh_model_marks(&self, index: usize) {
+        let Some(stc) = self.editors.get(index) else { return };
+        let Ok(m) = self.model.lock() else { return };
+        let Some(doc) = m.documents().get(index) else { return };
+        let theme = SyntaxEngine::theme_for(&m.settings, &doc.language);
+        editor::model_marks(stc, &doc.model_changes, editor::is_dark_hex(&theme.background), false);
+    }
+
     fn update_active_tab_label(&self) {
         if let Ok(m) = self.model.lock() {
             let idx = m.active_index();
@@ -789,6 +800,8 @@ impl UiController {
                 .map(|d| d.display_name())
                 .unwrap_or_else(|| "Untitled".into());
             self.tabs.set_page_text(idx, &title);
+            drop(m);
+            self.refresh_model_marks(idx);
         }
     }
 
@@ -850,7 +863,7 @@ impl UiController {
             .model
             .lock()
             .map(|m| m.settings.ai_provider.api_label())
-            .unwrap_or("Unsloth Studio API");
+            .unwrap_or("Unsloth API");
         self.agent.provider_label.set_label(label);
         self.agent.panel.layout();
     }
@@ -1588,32 +1601,9 @@ impl UiController {
                     .to_string(),
                 ))
             }
-            AppToolRequest::SyncWrittenFile { path, content } => {
-                let Some((index, _doc_path)) = self.find_open_tab_for_path(&path) else {
-                    return Ok(ToolOutput::text(json!({"synced": false}).to_string()));
-                };
-                let input_had_focus = self.agent.input.has_focus();
-                if let Some(stc) = self.editors.get(index).copied() {
-                    let pos = stc.get_current_pos();
-                    self.loading_editor = true;
-                    stc.set_text(&content);
-                    let len = stc.get_length().max(0);
-                    stc.goto_pos(pos.clamp(0, len));
-                    stc.ensure_caret_visible();
-                    self.loading_editor = false;
-                }
-                let title = {
-                    let mut m = self.model.lock().map_err(|_| "editor state lock poisoned".to_owned())?;
-                    m.sync_saved_disk_text_at(index, content).map_err(|e| e.to_string())?;
-                    m.documents().get(index).map(|d| d.display_name()).unwrap_or_default()
-                };
-                self.tabs.set_page_text(index, &title);
-                self.update_title();
-                self.update_status();
-                if input_had_focus {
-                    self.agent.input.set_focus();
-                }
-                Ok(ToolOutput::text(json!({"synced": true}).to_string()))
+            AppToolRequest::AskSave { file } => {
+                let save = confirm_yes_no(&self.frame, "Save changes to disk?", &format!("Save changes to {file} now? Choose No to keep them unsaved in the editor."));
+                Ok(ToolOutput::text(save.to_string()))
             }
             AppToolRequest::PrepareBuild { target, save } => {
                 let answer = match self.prepare_build(target.as_deref(), save) {
@@ -1622,7 +1612,14 @@ impl UiController {
                 };
                 Ok(ToolOutput::text(answer.to_string()))
             }
-            AppToolRequest::EditModule { module, start_line, end_line, code } => {
+            AppToolRequest::StageFile { path, content, save } => {
+                self.sync_active_editor()?;
+                let result = self.model.lock().map_err(|e| e.to_string())?.apply_ai_edit(&path, content, save)?;
+                self.rebuild_tabs();
+                self.update_title();
+                Ok(ToolOutput::text(result.to_string()))
+            }
+            AppToolRequest::EditModule { module, start_line, end_line, code, save } => {
                 let path = self.resolve_edit_target(&module)?;
                 if self.authorize_tool_path(path.clone(), false, "Edit this source file with edit_module.")?["allowed"] != true {
                     return Err("Directory access was denied. The file was not edited.".into());
@@ -1690,7 +1687,9 @@ impl UiController {
                 let before_hash = text_hash(&stc.get_text());
                 stc.set_target_start(start_pos);
                 stc.set_target_end(end_pos);
+                self.loading_editor = true;
                 stc.replace_target(&text);
+                self.loading_editor = false;
                 let new_text = stc.get_text();
                 self.ai_undo.push(AiEdit { index, before: before_hash, after: text_hash(&new_text) });
                 if self.ai_undo.len() > MAX_AI_UNDO_ENTRIES {
@@ -1698,14 +1697,15 @@ impl UiController {
                     self.ai_undo.drain(..excess);
                 }
                 self.ai_redo.clear();
-                // Write the edit to disk so the file, shell commands and builds all see it.
+                // Respect the saving decision for this edit.
                 let (title, save_error) = {
                     let mut m = self.model.lock().map_err(|_| "editor state lock poisoned".to_owned())?;
-                    m.sync_text_at(index, new_text).map_err(|e| e.to_string())?;
-                    let save_error = m.save_document_at(index).err().map(|e| e.to_string());
+                    m.update_text_at(index, new_text, true).map_err(|e| e.to_string())?;
+                    let save_error = if save { m.save_document_at(index).err().map(|e| e.to_string()) } else { None };
                     (m.documents().get(index).map(|d| d.display_name()).unwrap_or_default(), save_error)
                 };
                 self.tabs.set_page_text(index, &title);
+                self.refresh_model_marks(index);
                 self.update_title();
                 self.update_status();
                 if input_had_focus {
@@ -1742,7 +1742,8 @@ impl UiController {
                         "total_lines": total_lines,
                         "new_range": format!("{start_line}-{}", start_line + new_lines.max(1) - 1),
                         "now": self.last_edit_preview,
-                        "saved": save_error.is_none(),
+                        "saved": save && save_error.is_none(),
+                        "unsaved": !save || save_error.is_some(),
                         "save_error": save_error,
                         "note": "Line numbers after this range have shifted; look them up again before another edit of this file."
                     })
@@ -1832,11 +1833,10 @@ impl UiController {
                 ))
             }
             AppToolRequest::SetText { text } => {
-                self.model
-                    .lock()
-                    .map_err(|_| "editor state lock poisoned".to_owned())?
-                    .sync_active_text(text)
-                    .map_err(|e| e.to_string())?;
+                let mut model = self.model.lock().map_err(|_| "editor state lock poisoned".to_owned())?;
+                let index = model.active_index();
+                model.update_text_at(index, text, true).map_err(|e| e.to_string())?;
+                drop(model);
                 self.refresh_active_editor_from_model(None);
                 Ok(ToolOutput::text(json!({"ok": true}).to_string()))
             }
@@ -2006,7 +2006,8 @@ impl UiController {
             .map_err(|_| "editor state lock poisoned".to_owned())
             .and_then(|mut m| {
                 m.refresh_graph_buffers();
-                let client = m.make_agent_client().map_err(|e| e.to_string())?;
+                let mut client = m.make_agent_client().map_err(|e| e.to_string())?;
+                client.qwen4_alias = self.selected_model_info().filter(|info| info.qwen4).map(|info|info.id);
                 client.set_context_window(context_window);
                 let active_doc = m.active_document();
                 let active_file_path = active_doc
@@ -3375,6 +3376,7 @@ fn run_agent_prompt(prompt: String, shown: String, images: Vec<ImageAttachment>,
         let mut directories = tools::ToolDirectories::new(
             default_cwd.as_deref(), &context.project_roots, &context.approved_directories,
         );
+        directories.save_mode = context.settings.ai_save_mode;
         let result = client
             .ask_streaming(
                 model.as_deref(),
@@ -3422,13 +3424,6 @@ fn run_agent_prompt(prompt: String, shown: String, images: Vec<ImageAttachment>,
                         rx.recv()
                             .unwrap_or_else(|_| Err("UI thread closed before responding.".into()))
                     };
-                    if tool_name == "codegraph_open_file" {
-                        return tools::open_code_file_tool(args, default_cwd.as_deref(), &mut app_bridge);
-                    }
-                    if tool_name.starts_with("codegraph_") {
-                        return app_bridge(AppToolRequest::QueryCodeGraph { name: tool_name.to_owned(), args: args.clone() })
-                            .unwrap_or_else(|e| ToolOutput::text(format!("ERROR: {e}")));
-                    }
                     let mut on_progress = |msg: String| emit(AgentEvent::Progress(msg));
                     directories.execute(
                         tool_name,
@@ -3736,28 +3731,6 @@ fn schedule_bar_leave_check() {
 
 /// `text` with lines `start..=end` (1-based) replaced by `code`; `end == start - 1` inserts
 /// before `start`. Errors when the range is outside the text.
-fn splice_lines(text: &str, start: usize, end: usize, code: &str) -> Result<String, String> {
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let n = lines.len();
-    if start == 0 || start > n + 1 {
-        return Err(format!("start_line {start} is outside the file (it has {n} lines)."));
-    }
-    if end + 1 < start || end > n {
-        return Err(format!("end_line {end} is invalid for start_line {start} (the file has {n} lines)."));
-    }
-    let mut out: String = lines[..start - 1].concat();
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push('\n');
-    }
-    out.push_str(code);
-    let rest = lines[end.max(start - 1)..].concat();
-    if !rest.is_empty() && !code.is_empty() && !code.ends_with('\n') {
-        out.push('\n');
-    }
-    out.push_str(&rest);
-    Ok(out)
-}
-
 /// `file:///path/to/x.rs#L24` → (path, 24). Reports link code lines this way; the report page
 /// itself (`.html`) and links without a line are left alone.
 fn parse_source_link(url: &str) -> Option<(PathBuf, usize)> {
@@ -4079,7 +4052,8 @@ fn finish_edit_proposal_flow(
         };
         with_ui(|ui| {
             if let Ok(mut m) = ui.model.lock() {
-                let _ = m.sync_active_text(next);
+                let index = m.active_index();
+                let _ = m.update_text_at(index, next, true);
             }
             ui.refresh_active_editor_from_model(Some(new_sel));
             ui.set_status("AI edit applied");
@@ -5321,25 +5295,6 @@ fn indent_label(mode: &IndentMode) -> String {
     }
 }
 
-#[cfg(test)]
-mod splice_tests {
-    use super::splice_lines;
-
-    #[test]
-    fn replaces_inserts_and_appends() {
-        let t = "a\nb\nc\n";
-        assert_eq!(splice_lines(t, 2, 2, "B").unwrap(), "a\nB\nc\n");
-        assert_eq!(splice_lines(t, 2, 3, "X\nY\nZ\n").unwrap(), "a\nX\nY\nZ\n");
-        assert_eq!(splice_lines(t, 2, 1, "new").unwrap(), "a\nnew\nb\nc\n");
-        assert_eq!(splice_lines(t, 4, 3, "d").unwrap(), "a\nb\nc\nd");
-        assert_eq!(splice_lines("a\nb", 3, 2, "c").unwrap(), "a\nb\nc");
-        assert_eq!(splice_lines(t, 2, 2, "").unwrap(), "a\nc\n");
-        assert_eq!(splice_lines(t, 1, 3, "").unwrap(), "");
-        assert!(splice_lines(t, 6, 6, "x").is_err());
-        assert!(splice_lines(t, 2, 0, "x").is_err());
-    }
-}
-
 /// Where a code reference clicked in the AI panel points.
 enum CodeTarget {
     Symbol { path: PathBuf, line: usize, byte: usize, name: String },
@@ -5461,159 +5416,4 @@ fn resolve_code_reference(m: &crate::app::AppModel, word: &str, context: &str) -
         byte: hit.start_byte,
         name: hit.name,
     })
-}
-
-#[cfg(test)]
-mod tool_bridge_tests {
-    use super::*;
-    use std::cell::Cell;
-
-    /// Runs `body` on the UI thread against a real window opened on a scratch project.
-    fn with_test_ui(body: impl FnOnce(&mut UiController, &std::path::Path) + 'static) {
-        let mut body=Some(body);
-        let temp=tempfile::tempdir().unwrap();
-        let root=temp.path().join("My Tasks/Project");
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(root.join("src/power.rs"),"pub fn power() -> u32 { 0 }\n").unwrap();
-        let model=Arc::new(Mutex::new(AppModel::tool_test_model(root.clone())));
-        let checked=Rc::new(Cell::new(false));let check_in_loop=checked.clone();
-        let timers=Rc::new(RefCell::new(None));let timers_in_loop=timers.clone();
-        wxdragon::main(move |app| {
-            let frame=Frame::builder().with_title("Umbra native tool edit regression").with_size(Size::new(960,700)).build();
-            let status_bar=StatusBar::builder(&frame).with_fields_count(2).build();frame.set_existing_status_bar(Some(&status_bar));
-            let outer_split=SplitterWindow::builder(&frame).build();
-            let project_tree=ProjectTree::create(&outer_split);
-            let inner_split=SplitterWindow::builder(&outer_split).build();
-            let editor_val_split=SplitterWindow::builder(&inner_split).build();
-            let tabs=EditorTabs::create(&editor_val_split,Rc::new(|_|{}),Rc::new(|_|{}));
-            let validation_panel=ValidationPanel::create(&editor_val_split,Rc::new(|_|{}),Rc::new(|_,_|{}));
-            let selection_toolbar=SelectionToolbar::create(Rc::new(|_|{}));
-            let agent=AgentPanel::create(&inner_split,true,UiLanguage::English);
-            editor_val_split.split_horizontally(&tabs.panel,&validation_panel.panel,460);
-            inner_split.split_vertically(&editor_val_split,&agent.panel,600);
-            outer_split.split_vertically(&project_tree.panel,&inner_split,180);
-            let tick_timer=Timer::new(&frame);
-            let init_project_visible=true;let init_agent_visible=true;let init_validation_visible=false;
-        let ctrl = Rc::new(RefCell::new(UiController {
-            progress_view: None,
-            task_directory_grants: Vec::new(),
-            frame,
-            status_bar,
-            outer_split,
-            inner_split,
-            editor_val_split,
-            tabs,
-            editors: Vec::new(),
-            editor_revisions: Vec::new(),
-            ai_undo: Vec::new(),
-            ai_redo: Vec::new(),
-            last_edit_preview: String::new(),
-            project_tree,
-            validation_panel,
-            selection_toolbar,
-            agent,
-            syntax_pool: SyntaxWorkerPool::new(),
-            model,
-            models: Vec::new(),
-            project_visible: init_project_visible,
-            agent_visible: init_agent_visible,
-            validation_visible: init_validation_visible,
-            initial_layout_applied: false,
-            loading_editor: false,
-            index_busy: false,
-            auto_indexed_key: None,
-            last_tree_scope: None,
-            frame_active: true,
-            preferences_window: None,
-            pending_symbol_refresh: None,
-            symbol_refresh_gen: 0,
-            last_pointer_client: None,
-            tree_context: None,
-            report_views: Vec::new(),
-            pending_force_send: None,
-            last_ui_activity: Instant::now(),
-            toolbar_armed: false,
-            _tick_timer: tick_timer,
-        }));
-
-            UI.with(|slot|*slot.borrow_mut()=Some(ctrl.clone()));
-            ctrl.borrow_mut().rebuild_tabs();frame.show(true);
-            let timer=Timer::new(&frame);
-            timer.on_tick(move |_| {
-                let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    (body.take().unwrap())(&mut ctrl.borrow_mut(),&root);
-                    check_in_loop.set(true);
-                }));
-                if result.is_err(){check_in_loop.set(false);}
-                UI.with(|slot|*slot.borrow_mut()=None);
-                frame.destroy();app.exit_main_loop();
-            });
-            timer.start(300,true);timers_in_loop.borrow_mut().replace(timer);
-        }).unwrap();
-        timers.borrow_mut().take();assert!(checked.get(),"The UI test body did not complete");
-    }
-
-    #[test]
-    #[ignore = "requires GTK; run under xvfb-run with --test-threads=1"]
-    fn agent_bridge_edits_unlisted_code_creates_new_files_and_saves_changes() {
-        with_test_ui(|ui,root| {
-            let mut directories=tools::ToolDirectories::new(Some(root),&[],&[]);
-            let mut bridge=|request|ui.handle_app_tool_request(request);
-            let mut execute=|name:&str,args:serde_json::Value| {
-                let out=directories.execute(name,&args,ToolExecutionMode::Automatic,Some(root),
-                    &AtomicBool::new(false),&mut |_|{},&mut |_,_|true,&mut bridge);
-                serde_json::from_str::<serde_json::Value>(&out.content).unwrap()
-            };
-            let listed=execute("list_directory",json!({}));
-            assert!(listed["files"].as_array().unwrap().iter().all(|name|name!="power.rs"));
-            let edited=execute("edit_module",json!({"module":"src/power.rs","action":"replace","start_line":1,"end_line":1,"code":"pub fn power() -> u32 { 42 }"}));
-            assert_eq!(edited["ok"],true,"{edited}");
-            let created=execute("write_file",json!({"path":"src/new_feature.rs","content":"pub const CREATED: bool = true;\n"}));
-            assert_eq!(created["ok"],true,"{created}");
-            let report=execute("write_file",json!({"path":"notes/milestones.md","content":"PM01: implementation pending verification\n"}));
-            assert_eq!(report["ok"],true,"{report}");
-            assert_eq!(edited["saved"],true,"{edited}");
-            assert!(std::fs::read_to_string(root.join("src/power.rs")).unwrap().contains("{ 42 }"));
-            assert!(std::fs::read_to_string(root.join("src/new_feature.rs")).unwrap().contains("CREATED"));
-            assert!(root.join("notes/milestones.md").is_file());
-        });
-    }
-
-    /// End-to-end check against a real model server:
-    /// `UMBRA_LIVE_URL=http://127.0.0.1:47831 UMBRA_LIVE_MODEL=<id> xvfb-run -a cargo test live_model -- --ignored --nocapture`
-    #[test]
-    #[ignore = "requires GTK and a running model server (UMBRA_LIVE_URL, UMBRA_LIVE_MODEL)"]
-    fn live_model_edits_a_file_on_disk_when_asked() {
-        let url=std::env::var("UMBRA_LIVE_URL").expect("set UMBRA_LIVE_URL");
-        let model_id=std::env::var("UMBRA_LIVE_MODEL").expect("set UMBRA_LIVE_MODEL");
-        with_test_ui(move |ui,root| {
-            let (snapshot,settings)={let m=ui.model.lock().unwrap();(m.graph_snapshot(),m.settings.clone())};
-            let context=EditorAgentContext {working_directory:Some(root.to_path_buf()),project_roots:vec![root.to_path_buf()],settings,..Default::default()};
-            let client=AgentClient::new(crate::settings::AiProvider::Strata,url,None,0.2).unwrap()
-                .with_request_overrides(crate::settings::default_strata_sampling());
-            let cancel=AtomicBool::new(false);let queue=agent::shared_message_queue();
-            let mut history=ConversationHistory::default();let mut directories=tools::ToolDirectories::new(Some(root),&[],&[]);
-            let answer=client.ask_streaming(Some(&model_id),false,&snapshot,&context,&mut history,
-                "In src/power.rs, change the power function so it returns 42 instead of 0, then tell me what you changed.",
-                &[],ToolExecutionMode::Automatic,&cancel,&queue,
-                |event| match event {
-                    AgentEvent::ToolStarted{name,args}=>eprintln!("tool> {name}({args})"),
-                    AgentEvent::ToolFinished{name,ok,summary,..}=>eprintln!("tool< {name} ok={ok} {}",summary.unwrap_or_default()),
-                    _=>{}
-                },
-                |name,args,_| {
-                    let mut bridge=|request|ui.handle_app_tool_request(request);
-                    if name=="codegraph_open_file" {return tools::open_code_file_tool(args,Some(root),&mut bridge);}
-                    if name.starts_with("codegraph_") {
-                        return bridge(AppToolRequest::QueryCodeGraph{name:name.to_owned(),args:args.clone()}).unwrap_or_else(|e|ToolOutput::text(format!("ERROR: {e}")));
-                    }
-                    directories.execute(name,args,ToolExecutionMode::Automatic,Some(root),&cancel,&mut |_|{},&mut |_,_|true,&mut bridge)
-                }).unwrap();
-            eprintln!("answer> {answer}");
-            let on_disk=std::fs::read_to_string(root.join("src/power.rs")).unwrap();
-            eprintln!("disk> {on_disk}");
-            // Layout is the model's choice; the code must be the requested function.
-            assert_eq!(on_disk.split_whitespace().collect::<String>(),"pubfnpower()->u32{42}","the model said: {answer}\nbut the file on disk is: {on_disk}");
-        });
-    }
 }

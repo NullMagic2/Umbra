@@ -43,12 +43,13 @@ Offered only when the tool mode is not Off and the matching permission is on.
 | Internet | `web_search`, `fetch_url` |
 | GUI control | `gui_app` |
 
-Independent of those: `update_progress` (the milestone window), `validate_tool` (project validation criteria), `generate_report` (a workflow report), and, when enabled in Preferences, `project_semantic_search`, `project_exact_search` and the `knowledge_*` documentation lookups.
+Independent tools include `update_progress` (milestone status), `validate_tool` (project validation criteria), `generate_report` (a workflow report), and, when enabled in Preferences, `project_semantic_search`, `project_exact_search` and the `knowledge_*` documentation lookups.
 
 ## Rules the tools follow
 
-- **Reading.** `read_file` returns a text file with line numbers, up to 1500 lines or 120 KB per call; `start_line` and `end_line` select a part. Outlines come from the CodeGraph tools.
-- **Editing.** `edit_module` inserts, replaces or deletes whole lines by number, applies the change in the editor and saves it. The result shows the edited lines and whether the save succeeded.
+- **Reading.** Without a line range, `read_file` returns a CodeGraph outline when supported symbols are available. Use `codegraph_symbol_source` for one function or `start_line` and `end_line` for specific lines. Unsupported and symbol-free files fall back to bounded text.
+- **Editing.** `edit_module` changes a line range and `write_file` replaces a document. Both update the editor and index. Check `saved` and `unsaved` before relying on the disk version. The saving preference applies to every model. Manual saving is the default. Ask before saving lets the user decide on each edit.
+- **Builds.** When saving is manual or requires a prompt, builds leave pending tabs alone. Commands and build tools see only the disk version.
 - **Commands.** `run_command` runs in the open project by default. Other folders are chosen by an ID returned from `list_directory` or `request_directory_access`.
 - **Folders outside the project.** Changing files there needs `request_directory_access`, which asks the user. A refusal must be respected.
 - **Manual mode.** Every tool call is shown for approval first; edits are shown as a diff.

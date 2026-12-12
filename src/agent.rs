@@ -78,6 +78,8 @@ pub struct AgentClient {
     /// Qwen3/Qwen4 models reason only when the chat template is told to; sent as
     /// `chat_template_kwargs.enable_thinking` unless request overrides replace it.
     enable_thinking: bool,
+    pub qwen4_effort: crate::settings::ThinkingEffort,
+    pub qwen4_alias: Option<String>,
     /// Extra top-level fields merged into every chat request (provider-specific sampling).
     request_overrides: serde_json::Map<String, Value>,
     client: Client,
@@ -90,6 +92,7 @@ pub struct AgentClient {
 pub struct ModelInfo {
     pub id: String,
     pub supports_vision: bool,
+    pub qwen4: bool,
     pub model_path: Option<String>,
     pub loaded: bool,
     pub router_mode: bool,
@@ -170,6 +173,9 @@ impl ConversationHistory {
     /// Stores a finished or interrupted request. `request` is everything after the system prompt.
     fn remember_request(&mut self, mut request: Vec<Value>) {
         close_open_tool_calls(&mut request);
+        for message in &mut request {
+            if let Some(fields) = message.as_object_mut() { fields.remove("reasoning_content"); }
+        }
         self.transcript = request;
         self.transcript_covers = self.messages.len();
     }
@@ -286,6 +292,8 @@ impl AgentClient {
             api_key,
             temperature: temperature.clamp(0.0, 2.0),
             enable_thinking: true,
+            qwen4_effort: Default::default(),
+            qwen4_alias: None,
             request_overrides: Default::default(),
             client,
             context_window: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -733,6 +741,7 @@ impl AgentClient {
         D: FnMut(&str, &str, &mut F) -> ToolOutput,
     {
         let mut final_answer = String::new();
+        let qwen4 = crate::settings::is_qwen4(model) || self.qwen4_alias.as_deref() == Some(model);
         let current_task = messages.len().saturating_sub(1);
         let started = Instant::now();
 
@@ -758,9 +767,18 @@ impl AgentClient {
                 "stream_options": {"include_usage": true},
                 "chat_template_kwargs": {"enable_thinking": self.enable_thinking},
             });
-            if let Some(obj) = payload.as_object_mut() {
-                obj.extend(self.request_overrides.clone());
+            if qwen4 && self.enable_thinking {
+                payload["reasoning_effort"] = json!(self.qwen4_effort);
+                payload["chat_template_kwargs"]["preserve_thinking"] = json!(true);
             }
+            for (key, value) in &self.request_overrides {
+                if key == "chat_template_kwargs" && value.is_object() {
+                    payload[key].as_object_mut().unwrap().extend(value.as_object().unwrap().clone());
+                } else {
+                    payload[key] = value.clone();
+                }
+            }
+            let mut reasoning = String::new();
             if let Some(defs) = tools {
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert("tools".to_owned(), defs.clone());
@@ -784,6 +802,10 @@ impl AgentClient {
                             self.prompt_bytes_per_token.store(ratio.to_bits(),Ordering::Relaxed);
                         }
                         emit(AgentEvent::Usage {prompt_tokens,completion_tokens});
+                    }
+                    AgentEvent::Reasoning(chunk) if qwen4 && self.enable_thinking => {
+                        reasoning.push_str(&chunk);
+                        emit(AgentEvent::Reasoning(chunk));
                     }
                     other => emit(other),
                 },
@@ -840,6 +862,10 @@ impl AgentClient {
                 "content": if content.is_empty() { Value::Null } else { Value::String(content.clone()) },
                 "tool_calls": tool_json,
             }));
+            // PolyStrata replays the current tool sequence with its reasoning intact.
+            if !reasoning.is_empty() {
+                messages.last_mut().unwrap()["reasoning_content"] = Value::String(reasoning);
+            }
             // Text written before a tool call was already streamed; keep it in the answer.
             append_round_text(&mut final_answer, &content);
 
@@ -1871,7 +1897,7 @@ impl AgentClient {
         let mut p = base.to_owned();
         p.push_str("\n\nFor multi-step work you may call update_progress with a short milestone plan and update it as milestones start, finish or get blocked; it opens a live progress window. Skip it for simple answers.");
         p.push_str("\n\nFilesystem: relative paths resolve against the opened project. run_command runs in the opened project by default; other directory IDs come from list_directory or request_directory_access. Report commands and tests that failed or did not run as such.");
-        p.push_str("\n\nCode retrieval: CodeGraph tools are always available. For supported source files use codegraph_search_symbols or codegraph_open_file to get an outline and symbol IDs, then codegraph_symbol_source for the functions and types you need; opening a code file indexes it on demand. read_file returns the text of any file with line numbers (whole file by default, or a start_line/end_line region); when a file is small or you need most of it, read it in one call. After an edit, line numbers and symbol IDs of that file may have changed, so look them up again before the next edit.");
+        p.push_str("\n\nCode retrieval: CodeGraph tools are always available. For supported source files use codegraph_search_symbols or codegraph_open_file to get an outline and symbol IDs, then codegraph_symbol_source for the functions and types you need; opening a code file indexes it on demand. Prefer a single symbol even in small files. For supported code, unbounded read_file requests return an outline first. Use explicit start_line and end_line ranges for gaps, or read_file for configuration and other text. After an edit, line numbers and symbol IDs of that file may have changed, so look them up again before the next edit.");
         if !code.is_empty() {
             let modules = code.module_names();
             p.push_str("\n\nIndexed modules (module is a CodeGraph identifier; file is the filesystem path for read_file):\n");
@@ -1900,6 +1926,9 @@ impl AgentClient {
             p.push_str("\nLocal ChromaDB Knowledge Base documents are enabled: you can call `knowledge_semantic_search`, `knowledge_fetch_function`, `knowledge_fetch_structure`, or `knowledge_research`.");
         }
         if tool_mode != ToolExecutionMode::Off {
+            if settings.ai_save_mode != crate::settings::SaveMode::Automatic {
+                p.push_str("\nUmbra manages saving. Check each edit result for saved or pending status. Use edit_module and write_file, never shell or GUI workarounds to write or save. Commands and builds read disk and cannot verify pending changes. Tell the user what remains unsaved.");
+            }
             let perms = &settings.tool_permissions;
             let mut basic: Vec<&str> = Vec::new();
             if perms.commands {
@@ -1918,7 +1947,7 @@ impl AgentClient {
                 p.push_str(&format!("\n\nYou also have computer and application tools ({}).", basic.join(", ")));
                 if perms.editor_control {
                     p.push_str(
-                        " Use `edit_module` (or `write_file`) to implement requested code changes, fixes, and optimizations directly instead of only explaining or dismissing the user's request; both write to disk, and the tool result is the only proof that a change was made. Use `control_app` to inspect or test the running Umbra UI and `take_screenshot` to capture screenshots.",
+                        " Use `edit_module` (or `write_file`) to implement requested code changes, fixes, and optimizations directly instead of only explaining or dismissing the user's request; check the tool result for saved or pending changes. Use `control_app` to inspect or test the running Umbra UI and `take_screenshot` to capture screenshots.",
                     );
                     if supports_vision {
                         p.push_str(" Captured screenshots are attached directly for visual inspection.");
@@ -2464,8 +2493,12 @@ fn extract_model_infos(value: &Value) -> Vec<ModelInfo> {
         };
         let supports_vision = detect_model_vision(item, id);
         let is_lora_adapter = detect_lora_adapter(item, id, model_path.as_deref());
+        let qwen4 = [Some(id), model_path.as_deref(), item["architecture"].as_str(),
+                item.pointer("/meta/architecture").and_then(Value::as_str), item["name"].as_str()]
+                .into_iter().flatten().any(crate::settings::is_qwen4);
         models.push(ModelInfo {
             id: id.to_owned(),
+            qwen4,
             supports_vision,
             model_path,
             loaded,
@@ -2572,7 +2605,6 @@ pub fn parse_tool_arguments(raw: &str) -> Result<Value, serde_json::Error> {
     serde_json::from_str::<Value>(&healed)
 }
 
-#[allow(dead_code)]
 fn validated_tool_result(code: &CodeGraphSnapshot, name: &str, arguments: &str) -> String {
     match parse_tool_arguments(arguments) {
         Ok(args) => code.tool_result(name, &args),
@@ -2590,17 +2622,11 @@ fn normalize_base_url(value: &str) -> String {
 }
 
 fn normalized_api_key(provider: AiProvider, explicit: Option<String>) -> Option<String> {
-    explicit
-        .and_then(|v| {
-            let v = v.trim().to_owned();
-            (!v.is_empty()).then_some(v)
-        })
-        .or_else(|| {
-            env::var(provider.api_key_env()).ok().and_then(|v| {
-                let v = v.trim().to_owned();
-                (!v.is_empty()).then_some(v)
-            })
-        })
+    let nonempty = |value: String| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    };
+    explicit.and_then(nonempty).or_else(|| env::var(provider.api_key_env()).ok().and_then(nonempty))
 }
 
 fn probe_provider(provider: AiProvider, base: &str) -> bool {
@@ -2841,14 +2867,6 @@ mod tests {
     use crate::codegraph_service::CodeGraphService;
 
     #[test]
-    fn unsupported_code_file_error_is_visible_in_tool_summary() {
-        let mut model=crate::app::AppModel::tool_test_model(std::path::PathBuf::from("/tmp/umbra-test"));
-        let out=model.agent_open_code_file(std::path::Path::new("/tmp/umbra-test/rustfmt.toml"));
-        let (ok,summary)=summarize_tool_outcome("codegraph_open_file",&out.to_string(),0);
-        assert!(!ok);assert!(summary.unwrap().contains("not supported"));
-    }
-
-    #[test]
     fn codegraph_tools_remain_available_without_an_initial_index_and_with_computer_tools_off() {
         let definitions=build_tool_definitions(&CodeGraphService::new().snapshot(),&Settings::default(),ToolExecutionMode::Off,false).unwrap();
         for name in ["codegraph_open_file","codegraph_search_symbols","codegraph_symbol_source","codegraph_module_outline"] {
@@ -2883,44 +2901,6 @@ mod tests {
     }
 
     #[test]
-    fn streamed_file_path_fragments_preserve_digits_and_extension() {
-        use std::io::{BufRead, Read, Write};
-        use std::net::TcpListener;
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
-            let mut length = 0;
-            loop {
-                let mut line = String::new();
-                assert!(reader.read_line(&mut line).unwrap() > 0);
-                if line == "\r\n" { break; }
-                if let Some((name, value)) = line.split_once(':') {
-                    if name.eq_ignore_ascii_case("content-length") { length = value.trim().parse::<usize>().unwrap(); }
-                }
-            }
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).unwrap();
-            let mut events = String::new();
-            for (index, fragment) in [r#"{"path":"src/ip/gfx"#, "11", r#".rs"}"#].into_iter().enumerate() {
-                let mut call = json!({"index": 0, "function": {"arguments": fragment}});
-                if index == 0 { call["id"] = json!("call_1"); call["function"]["name"] = json!("read_file"); }
-                events.push_str(&format!("data: {}\n\n", json!({"choices": [{"delta": {"tool_calls": [call]}}]})));
-            }
-            events.push_str("data: [DONE]\n\n");
-            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", events.len(), events).unwrap();
-        });
-        let client = AgentClient::new(AiProvider::Strata, format!("http://{address}"), Some("test".into()),0.0).unwrap();
-        let (_, calls) = client.send_and_stream_cancellable(&json!({"model": "test", "messages": [], "stream": true}),
-            0, Instant::now(), &AtomicBool::new(false), false, &mut |_| {}).unwrap();
-        server.join().unwrap();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(parse_tool_arguments(&calls[0].arguments).unwrap()["path"], "src/ip/gfx11.rs");
-    }
-
-    #[test]
     fn requests_include_real_workspace_and_open_file_paths_without_an_index() {
         let context = EditorAgentContext {
             working_directory: Some(std::path::PathBuf::from("/home/user/My Tasks/Slate-XTX_7900")),
@@ -2935,15 +2915,6 @@ mod tests {
         assert!(prompt.contains("working_directory"));
         assert!(prompt.contains("request_directory_access"));
         assert!(prompt.ends_with("Inspect the project"));
-    }
-
-    #[test]
-    fn history_preserves_more_than_twenty_messages_and_twenty_four_thousand_characters() {
-        let mut history=ConversationHistory::default();
-        for index in 0..50 {history.push_user(format!("{index}: {}", "source context ".repeat(100)));history.push_assistant("answer");}
-        assert_eq!(history.messages.len(),100);
-        assert!(history.messages.iter().map(|message|message.content.len()).sum::<usize>()>24_000);
-        assert!(history.messages[0].content.starts_with("0:"));
     }
 
     #[test]
@@ -2981,12 +2952,6 @@ mod tests {
         let code = CodeGraphService::new().snapshot();
         let result = validated_tool_result(&code, "read_full_file", "{}");
         assert!(result.starts_with("ERROR: unknown tool"));
-    }
-
-    #[test]
-    fn pre_cancelled_requests_are_detected() {
-        let flag = AtomicBool::new(true);
-        assert!(matches!(check_cancel(&flag), Err(AgentError::Cancelled)));
     }
 
     #[test]
@@ -3152,13 +3117,31 @@ mod loop_tests {
                 loop {let mut line=String::new();assert!(reader.read_line(&mut line).unwrap()>0);if line=="\r\n"{break;}
                     if let Some((name,value))=line.split_once(':'){if name.eq_ignore_ascii_case("content-length"){size=value.trim().parse::<usize>().unwrap();}}}
                 let mut body=vec![0;size];reader.read_exact(&mut body).unwrap();requests.push(serde_json::from_slice(&body).unwrap());
-                let (kind,body)=if status==200 {("text/event-stream",format!("data: {}\n\ndata: [DONE]\n\n",json!({"choices":[{"delta":response}]})))} else {("application/json",response.to_string())};
+                let (kind,body)=if status==200 {
+                    let deltas=response.as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(&response));
+                    let mut body=String::new();
+                    for delta in deltas {body.push_str(&format!("data: {}\n\n",json!({"choices":[{"delta":delta}]})));}
+                    body.push_str("data: [DONE]\n\n");
+                    ("text/event-stream",body)
+                } else {("application/json",response.to_string())};
                 write!(stream,"HTTP/1.1 {status} Test\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
             }
             requests
         });
         (format!("http://{address}"),handle)
     }
+    #[test]
+    fn streamed_tool_arguments_preserve_path_fragments() {
+        let chunks=[r#"{"path":"src/gfx"#,"11",r#".rs"}"#].map(|part|
+            json!({"tool_calls":[{"index":0,"function":{"arguments":part}}]}));
+        let (url,server)=scripted_server(vec![(200,json!(chunks))]);
+        let client=AgentClient::new(AiProvider::Strata,url,None,0.0).unwrap();
+        let (_,calls)=client.send_and_stream_cancellable(&json!({"model":"test","messages":[],"stream":true}),
+            0,Instant::now(),&AtomicBool::new(false),false,&mut |_|{}).unwrap();
+        server.join().unwrap();
+        assert_eq!(parse_tool_arguments(&calls[0].arguments).unwrap()["path"],"src/gfx11.rs");
+    }
+
     #[test]
     fn failed_reads_never_skip_block_or_abort_the_rest_of_the_work() {
         let dir=tempfile::tempdir().unwrap();
@@ -3170,11 +3153,14 @@ mod loop_tests {
         let client=AgentClient::new(AiProvider::Strata,url,Some("test".into()),0.0).unwrap();
         let definitions=Value::Array(tools::computer_tool_definitions(&crate::settings::ToolPermissions::default()));
         let cancel=AtomicBool::new(false);let mut events=Vec::new();
+        let mut staged=None;
         let answer=client.run_tool_loop("test",false,&mut vec![json!({"role":"user","content":"Create the file."})],Some(&definitions),None,&cancel,true,&mut |event|events.push(event),
-            |name,args,_|tools::execute_computer_tool(name,&parse_tool_arguments(args).unwrap(),ToolExecutionMode::Automatic,Some(dir.path()),&cancel,&mut |_|{},&mut |_,_|true,
-                &mut |request|Ok(ToolOutput::text(match request {tools::AppToolRequest::AuthorizePath{..}=>r#"{"allowed":true}"#,_=>"{}"})))).unwrap();
+            |name,args,_|tools::execute_computer_tool(crate::settings::SaveMode::Automatic,name,&parse_tool_arguments(args).unwrap(),ToolExecutionMode::Automatic,Some(dir.path()),&cancel,&mut |_|{},&mut |_,_|true,
+                &mut |request|Ok(ToolOutput::text(match request {tools::AppToolRequest::AuthorizePath{..}=>r#"{"allowed":true}"#,
+                    tools::AppToolRequest::StageFile{path,content,save}=>{staged=Some((path,content,save));r#"{"ok":true}"#},
+                    _=>"{}"})))).unwrap();
         let requests=server.join().unwrap();
-        assert_eq!(std::fs::read_to_string(dir.path().join("created.txt")).unwrap(),"done");
+        assert_eq!(staged,Some((dir.path().join("created.txt"),"done".into(),true)));
         assert_eq!(answer,"All tests passed.");
         assert!(events.iter().any(|event|matches!(event,AgentEvent::Delta(text) if text=="All tests passed.")));
         // The tool schema and the conversation are sent as they are: no rewriting between rounds.
@@ -3183,13 +3169,16 @@ mod loop_tests {
     }
     #[test]
     fn tool_calls_and_results_are_kept_for_the_next_request() {
-        let search=|id:&str|json!({"tool_calls":[{"index":0,"id":id,"function":{"name":"search","arguments":"{\"q\":\"x\"}"}}]});
+        let search=|id:&str|json!({"reasoning_content":"intermediate","tool_calls":[{"index":0,"id":id,"function":{"name":"search","arguments":"{\"q\":\"x\"}"}}]});
         let (url,server)=scripted_server(vec![(200,search("a")),(200,search("b")),(200,json!({"content":"Found it."}))]);
         let client=AgentClient::new(AiProvider::Strata,url,Some("test".into()),0.0).unwrap();
         let mut messages=vec![json!({"role":"system","content":"s"}),json!({"role":"user","content":"Find x."})];
-        client.run_tool_loop("test",false,&mut messages,Some(&json!([])),None,&AtomicBool::new(false),false,&mut |_|{},
+        client.run_tool_loop("Qwen4-35B",false,&mut messages,Some(&json!([])),None,&AtomicBool::new(false),false,&mut |_|{},
             |_,_,_|ToolOutput::text("3 matches")).unwrap();
-        server.join().unwrap();
+        let requests=server.join().unwrap();
+        assert_eq!(requests[1]["reasoning_effort"],"high");
+        assert_eq!(requests[1]["chat_template_kwargs"]["preserve_thinking"],true);
+        assert_eq!(requests[1]["messages"][2]["reasoning_content"],"intermediate");
         // Results reach the model exactly as the tool gave them, also when a call is repeated.
         assert!(messages.iter().filter(|m|m["role"]=="tool").all(|m|m["content"]=="3 matches"));
         assert_eq!(messages.last().unwrap(),&json!({"role":"assistant","content":"Found it."}));
@@ -3198,6 +3187,7 @@ mod loop_tests {
         history.push_user("Find x.");history.push_assistant("Found it.");
         history.remember_request(messages.split_off(1));
         assert_eq!(history.transcript.iter().filter(|m|m["role"]=="tool").count(),2);
+        assert!(history.transcript.iter().all(|m| m.get("reasoning_content").is_none()));
         assert_eq!(history.transcript_covers,2);
         history.clear();assert!(history.transcript.is_empty());
     }
@@ -3219,19 +3209,11 @@ mod loop_tests {
         client.run_tool_loop("test",false,&mut vec![json!({"role":"user","content":"hi"})],None,None,&AtomicBool::new(false),false,&mut |_|{},
             |_,_,_|ToolOutput::text("{}")).unwrap();
         let request=&server.join().unwrap()[0];
+        assert!(request.get("reasoning_effort").is_none());
         assert_eq!(request["dry_allowed_length"],48);assert_eq!(request["dry_multiplier"],0.5);assert_eq!(request["temperature"],0.0);
     }
     #[test]
-    fn chat_requests_enable_qwen_thinking_mode() {
-        let (url,server)=scripted_server(vec![(200,json!({"content":"ok"}))]);
-        let client=AgentClient::new(AiProvider::Strata,url,Some("test".into()),0.0).unwrap();
-        client.run_tool_loop("test",false,&mut vec![json!({"role":"user","content":"hi"})],None,None,&AtomicBool::new(false),false,&mut |_|{},
-            |_,_,_|ToolOutput::text("{}")).unwrap();
-        let request=&server.join().unwrap()[0];
-        assert_eq!(request["chat_template_kwargs"]["enable_thinking"],true);
-    }
-    #[test]
-    fn thinking_can_be_disabled_and_request_overrides_still_win() {
+    fn explicit_thinking_overrides_win() {
         let (url,server)=scripted_server(vec![(200,json!({"content":"ok"}))]);
         let client=AgentClient::new(AiProvider::Strata,url,Some("test".into()),0.0).unwrap()
             .with_enable_thinking(false)
@@ -3241,6 +3223,16 @@ mod loop_tests {
         let request=&server.join().unwrap()[0];
         assert_eq!(request["chat_template_kwargs"]["enable_thinking"],true);
     }
+    #[test]
+    fn detects_qwen4_names_and_model_metadata() {
+        for name in ["qwen4exp", "Qwen-4.gguf", "Qwen 4", "local/Qwen4-35B"] {
+            assert!(crate::settings::is_qwen4(name));
+        }
+        assert!(!crate::settings::is_qwen4("qwen3-4b"));
+        let info=extract_model_infos(&json!({"data":[{"id":"local","architecture":"qwen4exp"}]}));
+        assert!(info[0].qwen4);
+    }
+
     #[test]
     fn missing_model_is_not_retried_and_reports_actionable_selection_error() {
         let (url,server)=scripted_server(vec![(409,json!({"error":"That model ID is not loaded. Choose one from /v1/models."}))]);

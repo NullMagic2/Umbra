@@ -7,7 +7,6 @@ use crate::settings::{AiProvider, Settings};
 use crate::validation::ValidationFinding;
 use regex::RegexBuilder;
 use serde_json::json;
-use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -54,18 +53,6 @@ pub struct AppModel {
 }
 
 impl AppModel {
-    #[cfg(test)]
-    pub(crate) fn tool_test_model(root: PathBuf) -> Self {
-        let mut settings=Settings::default();
-        settings.project_root=Some(root.clone());
-        settings.project=ProjectConfig::from_root(root.clone());
-        settings.autosave_recovery=false;
-        settings.reopen_session=false;
-        Self { settings, settings_path:root.join("test-settings.json"), documents:vec![EditorDocument::untitled(1)],
-            active:0,next_document_id:2,graph:CodeGraphService::new(),conversation:ConversationHistory::default(),
-            validation_findings:Vec::new(),validation_generation:0 }
-    }
-
     pub fn load() -> Result<Self, AppError> {
         let (mut settings, path) = Settings::load_or_migrate()?;
         settings.prune_missing_recent_files();
@@ -83,12 +70,11 @@ impl AppModel {
             validation_generation: 0,
         };
 
-        let mut restored_recovery_ids = HashSet::new();
         if model.settings.reopen_session {
-            let _ = model.restore_session(&mut restored_recovery_ids);
+            let _ = model.restore_session();
         }
         if model.settings.autosave_recovery {
-            let _ = model.restore_recovery(&restored_recovery_ids);
+            let _ = model.restore_recovery();
         }
         if model.documents.is_empty() {
             let id = model.next_id();
@@ -172,44 +158,69 @@ impl AppModel {
 
     /// Updates the text of document `index` (which need not be the active one).
     pub fn sync_text_at(&mut self, index: usize, text: String) -> Result<(), AppError> {
+        self.update_text_at(index, text, false)
+    }
+
+    pub fn update_text_at(&mut self, index: usize, text: String, from_model: bool) -> Result<(), AppError> {
         let recovery = self.settings.autosave_recovery;
         let doc = self.documents.get_mut(index).ok_or(AppError::InvalidDocument(index))?;
-        doc.set_text(text);
+        doc.update_text(text, from_model);
         if recovery {
             let _ = session::write_recovery(doc);
         }
         Ok(())
     }
 
-    /// Updates an open tab after `write_file` wrote directly to disk so the editor buffer,
-    /// dirty flag, disk timestamp, and CodeGraph stay in sync with disk.
-    pub fn sync_saved_disk_text_at(&mut self, index: usize, text: String) -> Result<(), AppError> {
-        let (path, source, id) = {
-            let doc = self.documents.get_mut(index).ok_or(AppError::InvalidDocument(index))?;
-            doc.text = text.replace("\r\n", "\n").replace('\r', "\n");
-            doc.dirty = false;
-            doc.last_disk_modified = doc
-                .path
-                .as_ref()
-                .and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
-            (doc.path.clone(), doc.text.clone(), doc.id)
+    pub fn open_index(&self, path: &Path) -> Option<usize> {
+        let normalized = crate::directory_access::normalize(path).ok();
+        self.documents.iter().position(|d| d.path.as_deref().is_some_and(|p| {
+            same_path(p, path) || normalized.as_ref().is_some_and(|n|
+                crate::directory_access::normalize(p).is_ok_and(|candidate| candidate == *n))
+        }))
+    }
+
+    /// Both edit tools use the editor’s encoding, line endings, recovery and save behavior.
+    pub fn apply_ai_edit(&mut self, path: &Path, content: String, save: bool) -> Result<serde_json::Value, String> {
+        let path = crate::directory_access::normalize(path).map_err(|e| e.to_string())?;
+        let index = match self.open_index(&path) {
+            Some(index) => index,
+            None => {
+                let id = self.next_id();
+                let doc = match EditorDocument::open(id, &path) {
+                    Ok(doc) => doc,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        let mut doc = EditorDocument::untitled(id);
+                        doc.path = Some(path.clone());
+                        doc.language = crate::document::language_for_path(&path).to_owned();
+                        doc.dirty = true;
+                        doc
+                    }
+                    Err(e) => return Err(e.to_string()),
+                };
+                self.documents.push(doc);
+                self.documents.len() - 1
+            }
         };
-        if let Some(p) = path {
-            let _ = self.graph.index_source(&p, source);
+        self.update_text_at(index, content, true).map_err(|e| e.to_string())?;
+        let error = if save { self.save_document_at(index).err().map(|e| e.to_string()) } else { None };
+        let doc = &self.documents[index];
+        if doc.dirty {
+            let _ = self.graph.index_source_if_changed(&path, &doc.text);
+            let _ = self.persist_session();
         }
-        let _ = session::clear_recovery(id);
-        let _ = self.persist_session();
-        Ok(())
+        let summary = match &error {
+            Some(e) => format!("Save failed. Changes are still in the editor. {e}"),
+            None if save => "Saved".into(),
+            None if doc.dirty => "Pending in Umbra. The user can save the tab.".into(),
+            None => "No change.".into(),
+        };
+        Ok(json!({"ok": error.is_none(), "path": path, "saved": save && error.is_none(),
+            "unsaved": doc.dirty, "save_error": error, "editor_tab_synced": true,
+            "bytes": doc.text.len(), "total_lines": doc.text.lines().count(), "summary": summary}))
     }
 
     pub fn sync_active_text(&mut self, text: String) -> Result<(), AppError> {
-        let recovery = self.settings.autosave_recovery;
-        let doc = self.active_document_mut().ok_or(AppError::NoActiveDocument)?;
-        doc.set_text(text);
-        if recovery {
-            let _ = session::write_recovery(doc);
-        }
-        Ok(())
+        self.sync_text_at(self.active, text)
     }
 
     pub fn refresh_graph_buffers(&mut self) {
@@ -221,19 +232,10 @@ impl AppModel {
     }
 
     pub fn save_active(&mut self) -> Result<(), AppError> {
-        let (path, source, id) = {
-            let doc = self.active_document_mut().ok_or(AppError::NoActiveDocument)?;
-            doc.save()?;
-            (doc.path.clone(), doc.text.clone(), doc.id)
-        };
-        if let Some(path) = path {
-            self.settings.remember_file(path.clone());
-            let _ = self.graph.index_source(&path, source);
-            self.save_settings()?;
-        }
-        let _ = session::clear_recovery(id);
-        let _ = self.persist_session();
-        Ok(())
+        let path = self.save_document_at(self.active)?;
+        self.documents[self.active].model_changes = Default::default();
+        self.settings.remember_file(path);
+        self.save_settings()
     }
 
     /// Saves the document at `index` (which must have a path), like `save_active`.
@@ -256,6 +258,7 @@ impl AppModel {
         let (source, id) = {
             let doc = self.active_document_mut().ok_or(AppError::NoActiveDocument)?;
             doc.save_as(&path)?;
+            doc.model_changes = Default::default();
             (doc.text.clone(), doc.id)
         };
         if let Some(old) = old {
@@ -280,7 +283,13 @@ impl AppModel {
             return Ok(());
         }
         let id = self.documents[index].id;
-        self.documents.remove(index);
+        let closed = self.documents.remove(index);
+        if closed.dirty {
+            if let Some(path) = closed.path {
+                self.graph.remove_path(&path);
+                if path.is_file() { let _ = self.agent_open_code_file(&path); }
+            }
+        }
         let _ = session::clear_recovery(id);
         if self.documents.is_empty() {
             let id = self.next_id();
@@ -483,9 +492,8 @@ impl AppModel {
             return json!({"ok": false, "status": "unsupported_language", "path": path,
                 "error": "CodeGraph supports C, C++, Rust, Pascal and Python source files. This file is not supported; use read_file with a line range for text/configuration files."});
         }
-        let text = if let Some(doc) = self.documents.iter().find(|d| d.path.as_deref()
-            .is_some_and(|p| crate::document::same_path(p, path))) {
-            Ok(doc.text.clone())
+        let text = if let Some(i) = self.open_index(path) {
+            Ok(self.documents[i].text.clone())
         } else {
             std::fs::metadata(path).and_then(|meta| {
                 if meta.len() > 4 * 1024 * 1024 {
@@ -574,19 +582,17 @@ impl AppModel {
 
     pub fn make_agent_client(&self) -> Result<AgentClient, AgentError> {
         crate::tools::set_read_file_max_lines(self.settings.read_file_max_lines);
-        let client = AgentClient::new(
+        let mut client = AgentClient::new(
             self.settings.ai_provider,
             self.settings.active_ai_url().to_owned(),
             Some(self.settings.active_ai_api_key().to_owned()),
             self.settings.ai_temperature,
         )?;
-        Ok(if self.settings.ai_provider == AiProvider::Strata {
-            client
-                .with_request_overrides(self.settings.strata_sampling.clone())
-                .with_enable_thinking(self.settings.ai_enable_thinking)
-        } else {
-            client.with_enable_thinking(self.settings.ai_enable_thinking)
-        })
+        client.qwen4_effort = self.settings.qwen4_effort;
+        if self.settings.ai_provider == AiProvider::Strata {
+            client = client.with_request_overrides(self.settings.strata_sampling.clone());
+        }
+        Ok(client.with_enable_thinking(self.settings.ai_enable_thinking))
     }
 
     pub fn find_all(&self, needle: &str, options: FindOptions) -> Result<Vec<TextMatch>, AppError> {
@@ -691,7 +697,7 @@ impl AppModel {
         self.conversation.clear();
     }
 
-    fn restore_session(&mut self, restored_recovery_ids: &mut HashSet<u64>) -> Result<(), AppError> {
+    fn restore_session(&mut self) -> Result<(), AppError> {
         let state = session::load_session()?;
         if !state.tabs.is_empty() {
             for tab in state.tabs {
@@ -703,7 +709,6 @@ impl AppModel {
                     if let Ok(mut doc) = EditorDocument::open(id, &path) {
                         if let Some(rec_id) = tab.recovery_id {
                             if let Some((_, _, body)) = session::read_recovery_by_id(rec_id) {
-                                restored_recovery_ids.insert(rec_id);
                                 if doc.text != body {
                                     doc.set_text(body);
                                 }
@@ -726,7 +731,6 @@ impl AppModel {
                     }
                     if let Some(rec_id) = tab.recovery_id {
                         if let Some((_, rec_lang, body)) = session::read_recovery_by_id(rec_id) {
-                            restored_recovery_ids.insert(rec_id);
                             doc.set_text(body);
                             if tab.manual_language && !rec_lang.is_empty() {
                                 doc.set_manual_language(rec_lang);
@@ -763,8 +767,7 @@ impl AppModel {
         Ok(())
     }
 
-    fn restore_recovery(&mut self, restored_recovery_ids: &HashSet<u64>) -> Result<(), AppError> {
-        let _ = restored_recovery_ids;
+    fn restore_recovery(&mut self) -> Result<(), AppError> {
         for (path, text) in session::scan_recovery()? {
             if let Some(path) = path {
                 if let Some(index) = self
@@ -853,7 +856,52 @@ mod tests {
         let symbol = refreshed["symbols"].as_array().unwrap().iter().find(|symbol| symbol["name"] == "needed").unwrap();
         let source = m.agent_codegraph_query("codegraph_symbol_source", &json!({"module":refreshed["module"],"symbol_id":symbol["id"]}));
         assert!(source.contains("{ 8 }"));
-        assert_eq!(m.agent_open_code_file(&dir.path().join("report.html"))["status"], "unsupported_language");
+        let unsupported = m.agent_open_code_file(&dir.path().join("report.html"));
+        assert_eq!(unsupported["status"], "unsupported_language");
+        let (ok, summary) = crate::agent::summarize_tool_outcome("codegraph_open_file", &unsupported.to_string(), 0);
+        assert!(!ok && summary.unwrap().contains("not supported"));
+    }
+
+    #[test]
+    fn pending_code_is_indexed_from_the_tab_until_explicit_save() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("new/module.rs");
+        let mut app = model();
+        app.settings_path = dir.path().join("settings.json");
+        let mut tools = crate::tools::ToolDirectories::new(Some(dir.path()), &[], &[]);
+        tools.save_mode = app.settings.ai_save_mode;
+        let mut call = |name, args| {
+            use crate::tools::{AppToolRequest::*, ToolOutput};
+            let out = tools.execute(name, &args, crate::settings::ToolExecutionMode::Automatic,
+                Some(dir.path()), &std::sync::atomic::AtomicBool::new(false), &mut |_| {}, &mut |_,_| true,
+                &mut |request| Ok(ToolOutput::text(match request {
+                    AuthorizePath { .. } => json!({"allowed":true}),
+                    StageFile { path, content, save } => app.apply_ai_edit(&path, content, save)?,
+                    OpenCodeFile { path } => app.agent_open_code_file(&path),
+                    PrepareBuild { save, .. } => {assert!(!save); json!({"error":"test stop"})}
+                    _ => panic!("unexpected request {request:?}"),
+                }.to_string())));
+            serde_json::from_str::<serde_json::Value>(&out.content).unwrap()
+        };
+        let code = "pub fn value() -> i32 { 73 }\n";
+        let write = call("write_file",json!({"path":file,"content":code}));
+        assert_eq!(write["unsaved"],true);
+        let outline = call("read_file",json!({"path":file}));
+        assert_eq!(outline["status"],"codegraph_outline");
+        assert!(outline.get("content").is_none());
+        assert_eq!(call("control_app",json!({"action":"save_file"}))["saved"],false);
+        call("compile",json!({"save_unsaved":true}));
+        assert!(!file.parent().unwrap().exists());
+        assert_eq!(app.active_index(),0);
+        let index=app.open_index(&file).unwrap();
+        let source=app.agent_codegraph_query("codegraph_symbol_source",
+            &json!({"module":outline["module"],"symbol_id":outline["symbols"][0]["id"]}));
+        assert!(source.contains("73"));
+        app.save_document_at(index).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(),code);
+        app.apply_ai_edit(&file,"fn changed() {}".into(),false).unwrap();
+        assert!(app.documents()[index].dirty);
+        assert_eq!(fs::read_to_string(&file).unwrap(),code);
     }
 
     #[test]
@@ -963,16 +1011,6 @@ mod tests {
     }
 
     #[test]
-    fn save_as_updates_path() {
-        let dir = tempdir().unwrap();
-        let p = dir.path().join("a.rs");
-        let mut m = model();
-        m.sync_active_text("fn a(){}".into()).unwrap();
-        m.save_active_as(&p).unwrap();
-        assert_eq!(m.active_document().unwrap().path.as_deref(), Some(p.as_path()));
-    }
-
-    #[test]
     fn failed_save_as_does_not_change_document_path() {
         let dir = tempdir().unwrap();
         let mut m = model();
@@ -999,6 +1037,7 @@ mod tests {
         m.sync_active_text("fn a(){}".into()).unwrap();
         m.save_active_as(&first).unwrap();
         m.save_active_as(&second).unwrap();
+        assert_eq!(m.active_document().unwrap().path.as_ref(), Some(&second));
         let snap = m.graph.snapshot();
         let names = snap.module_names();
         assert_eq!(names.len(), 1);

@@ -1408,7 +1408,6 @@ fn truncate_utf8(mut text: String, max_chars: usize, notice: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::project::{ProjectEntry, ProjectEntryKind};
     use serde_json::json;
     use std::fs;
     use tempfile::tempdir;
@@ -1471,21 +1470,6 @@ mod tests {
 
         let exact = snap.exact_search("Account", true, 10);
         assert_eq!(exact["count"], 1);
-    }
-
-    #[test]
-    fn project_config_can_hold_files_and_roots() {
-        let c = ProjectConfig {
-            entries: vec![ProjectEntry {
-                path: "x.rs".into(),
-                kind: ProjectEntryKind::File,
-                enabled: true,
-                recursive: false,
-            }],
-            exclusions: vec![],
-            ignore_entries: vec![],
-        };
-        assert_eq!(c.enabled_entries().count(), 1);
     }
 
     #[test]

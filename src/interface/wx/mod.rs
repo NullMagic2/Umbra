@@ -89,8 +89,8 @@ impl UiPalette {
     }
 }
 
-pub fn run(model: Arc<Mutex<AppModel>>) -> Result<(), Box<dyn std::error::Error>> {
-    main_window::run(model)
+pub fn run(model: AppModel) -> Result<(), Box<dyn std::error::Error>> {
+    main_window::run(Arc::new(Mutex::new(model)))
 }
 
 /// Enumerates installed monospace fonts using fontconfig (`fc-list :mono family`) on Linux,

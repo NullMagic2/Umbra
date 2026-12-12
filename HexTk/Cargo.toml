@@ -1,0 +1,44 @@
+# Module: hex_toolkit.package
+# Purpose: Build the pure Rust GTK3 behavior reimplementation.
+# Created: 2026-10-05
+# Architecture: Safe toolkit modules use Rust std; an isolated Rust Vulkan
+# driver boundary loads the system graphics runtime. No native GTK dependency.
+[package]
+name = "hex-toolkit"
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+build = false
+version = "0.5.0"
+edition = "2024"
+rust-version = "1.85"
+license = "LGPL-2.0-or-later"
+description = "Hex Toolkit: an incomplete pure Rust reimplementation of GTK3 behavior"
+
+[lib]
+name = "hex_toolkit"
+path = "src/lib.rs"
+# Essential tests live under tests/ rather than in implementation modules.
+test = false
+doctest = false
+
+[features]
+# Conservative spacing fallback for unpositioned Latin pairs in proportional text.
+optical-kerning = []
+
+[dependencies]
+ab_glyph_rasterizer = "=0.1.10"
+ash = { version = "=0.37.3", default-features = false, features = ["debug"] }
+libloading = "=0.8.9"
+serde_json = "1.0"
+naga = { version = "=0.12.3", default-features = false, features = ["wgsl-in", "spv-out"] }
+
+harfrust = { version = "=0.14.0", default-features = false, features = ["std"] }
+read-fonts = { version = "=0.45.0", default-features = false, features = ["std"] }
+
+[lints.rust]
+unsafe_code = { level = "deny", priority = -1 }
+
+[lints.clippy]
+all = "warn"

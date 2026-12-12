@@ -72,7 +72,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "compile",
-                "description": "Compile code with any installed system toolchain (not only the language of the user's file) and return the compiler's errors and warnings as a list (file, line, column, message). Automatically detects and builds projects (Cargo.toml, CMakeLists.txt, meson.build, build.zig, go.mod, Makefile, build.ninja, pom.xml, build.gradle, *.csproj/*.sln, tsconfig.json, package.json, pyproject.toml/setup.py, or build.sh) or a single .c/.cpp/.rs/.go/.java/.py/.ts/.js/.zig file. Open editor tabs with unsaved changes under the target are saved first (like an IDE build) unless save_unsaved is false. Single files build into a cache folder, never into the project. Pass `code` + `language` to build and run a throwaway test program.",
+                "description": "Compile code with any installed system toolchain (not only the language of the user's file) and return the compiler's errors and warnings as a list (file, line, column, message). Automatically detects and builds projects (Cargo.toml, CMakeLists.txt, meson.build, build.zig, go.mod, Makefile, build.ninja, pom.xml, build.gradle, *.csproj/*.sln, tsconfig.json, package.json, pyproject.toml/setup.py, or build.sh) or a single .c/.cpp/.rs/.go/.java/.py/.ts/.js/.zig file. Only saves open tabs first if automatic saving is enabled and save_unsaved is true. Single files build into a cache folder, never into the project. Pass `code` + `language` to build and run a throwaway test program.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -84,7 +84,7 @@ pub fn tool_definitions() -> Vec<Value> {
                         "flags": { "type": "array", "items": { "type": "string" }, "description": "Extra compiler/build flags." },
                         "program_args": { "type": "array", "items": { "type": "string" }, "description": "Arguments for the program (run mode)." },
                         "stdin": { "type": "string", "description": "Text piped to the program's standard input (run mode)." },
-                        "save_unsaved": { "type": "boolean", "description": "Save open tabs with unsaved changes under the target first. Default true." },
+                        "save_unsaved": { "type": "boolean", "description": "Save dirty tabs under the target first if automatic saving is enabled. Defaults to true." },
                         "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (no timeout by default)." }
                     },
                     "additionalProperties": false
@@ -110,7 +110,7 @@ pub fn tool_definitions() -> Vec<Value> {
                         "stdin": { "type": "string", "description": "Text piped to the program's standard input." },
                         "max_stops": { "type": "integer", "description": "Stop after this many breakpoint hits (default 25)." },
                         "debugger": { "type": "string", "enum": ["gdb", "lldb"], "description": "Defaults to gdb when installed." },
-                        "save_unsaved": { "type": "boolean", "description": "Save open tabs with unsaved changes under the target first. Default true." },
+                        "save_unsaved": { "type": "boolean", "description": "Save dirty tabs under the target first if automatic saving is enabled. Defaults to true." },
                         "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (no timeout by default)." }
                     },
                     "additionalProperties": false
@@ -135,7 +135,7 @@ pub fn tool_definitions() -> Vec<Value> {
                         "stdin": { "type": "string", "description": "Text piped to the program's standard input." },
                         "runs": { "type": "integer", "description": "Timed runs (default 3, max 20)." },
                         "top": { "type": "integer", "description": "Hot functions to list (default 25)." },
-                        "save_unsaved": { "type": "boolean", "description": "Save open tabs with unsaved changes under the target first. Default true." },
+                        "save_unsaved": { "type": "boolean", "description": "Save dirty tabs under the target first if automatic saving is enabled. Defaults to true." },
                         "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds for the whole call (no timeout by default)." }
                     },
                     "additionalProperties": false
@@ -1426,7 +1426,8 @@ fn signal_name(sig: i32) -> String {
     if name.is_empty() { format!("signal {sig}") } else { name.to_owned() }
 }
 
-pub fn compile(args: &Value, resolved: &Resolved) -> Value {
+#[cfg(test)]
+fn compile(args: &Value, resolved: &Resolved) -> Value {
     let never = AtomicBool::new(false);
     compile_with_progress(args, resolved, &never, &mut |_| {})
 }
@@ -1642,12 +1643,6 @@ pub fn lldb_script(breakpoints: &[String], commands: &[String], max_stops: u64, 
     let _ = max_stops;
     s.push_str("run\n");
     s
-}
-
-#[allow(dead_code)]
-pub fn debug(args: &Value, resolved: &Resolved) -> Value {
-    let never = AtomicBool::new(false);
-    debug_with_progress(args, resolved, &never, &mut |_| {})
 }
 
 pub fn debug_with_progress(
@@ -2071,12 +2066,6 @@ fn stats(v: &[f64]) -> Value {
     s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let r3 = |x: f64| (x * 1000.0).round() / 1000.0;
     json!({"min": r3(s[0]), "median": r3(s[s.len() / 2]), "max": r3(s[s.len() - 1])})
-}
-
-#[allow(dead_code)]
-pub fn profile(args: &Value, resolved: &Resolved) -> Value {
-    let never = AtomicBool::new(false);
-    profile_with_progress(args, resolved, &never, &mut |_| {})
 }
 
 pub fn profile_with_progress(

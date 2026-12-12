@@ -3,7 +3,7 @@
 ```text
 Umbra/
 |
-|-- Cargo.toml                     Package manifest: wxDragon, reqwest, CodeGraph (path dependency).
+|-- Cargo.toml                     Package manifest for both platforms and local crates.
 |-- LICENSE                        MIT license.
 |-- README.md                      What Umbra is, how to build it and how to connect a model.
 |-- PROJECT_TREE.md                This map.
@@ -15,6 +15,9 @@ Umbra/
 |-- Adapters/
 |   `-- Qwen4/                     Optional LoRA adapter for Qwen4-35B-A3B (GGUF).
 |
+|-- HexTk/                         Bundled Linux toolkit and relinking notes in UMBRA.md.
+|-- HarfRust/                      Patched text shaping library supplied with HexTk.
+|-- bitflags/                      Local version used by HarfRust.
 |-- CodeGraph/                     Structural source indexer, an independent crate (MIT).
 |   |-- src/                       Parsers, outlines, symbols, dependency and project graph.
 |   |-- src/languages/             Rust, Python, C, C++ and Pascal front ends.
@@ -77,7 +80,8 @@ Umbra/
     |
     `-- interface/
         |-- mod.rs                 Front end entry point.
-        `-- wx/                    wxDragon (wxWidgets) user interface.
+        |-- hex/                   Linux HexTk window, editor, assistant and dialogs.
+        `-- wx/                    Windows wxDragon interface.
             |-- mod.rs             Shared palette, helpers, window capture.
             |-- main_window.rs     Main frame, layout, command routing, bridge between agent tools and the UI.
             |-- editor.rs          Scintilla editor setup, styling, selection helpers.

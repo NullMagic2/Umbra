@@ -1,0 +1,34 @@
+# Module: hex_toolkit.vendor.harfrust.package
+# Purpose: Admit reviewed std-only Rust runtime with exact audited dependencies.
+# Created: 2026-10-06
+# Architecture: Local MIT HarfRust specialization; no build/dev/native targets.
+[package]
+name = "harfrust"
+version = "0.14.0+hex.1"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/harfbuzz/harfrust"
+description = "Reviewed std-only Rust shaping runtime with tracked buffer failures."
+build = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+
+[lib]
+name = "harfrust"
+path = "src/lib.rs"
+test = false
+doctest = false
+bench = false
+
+[features]
+default = ["std"]
+std = ["read-fonts/std"]
+
+[dependencies]
+bitflags = { path = "../bitflags", version = "=2.13.0" }
+bytemuck = { version = "=1.25.0", features = ["extern_crate_alloc"] }
+read-fonts = { version = "=0.45.0", default-features = false }
+smallvec = "=1.15.2"

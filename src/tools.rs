@@ -1,5 +1,7 @@
 use crate::session;
-use crate::settings::ToolExecutionMode;
+use crate::settings::{SaveMode, ToolExecutionMode};
+use base64::prelude::{BASE64_STANDARD, Engine};
+use image::{ImageEncoder, ImageFormat};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
@@ -33,7 +35,7 @@ impl ImageAttachment {
                 MAX_IMAGE_BYTES / (1024 * 1024)
             ));
         }
-        let encoded = base64_encode(bytes);
+        let encoded = BASE64_STANDARD.encode(bytes);
         Ok(Self {
             label: label.into(),
             mime: mime.to_owned(),
@@ -43,7 +45,10 @@ impl ImageAttachment {
 
     pub fn from_file(path: &Path) -> Result<Self, String> {
         let bytes = fs::read(path).map_err(|e| format!("Failed to read image: {e}"))?;
-        let mime = detect_image_mime(path, &bytes)
+        let mime = image::guess_format(&bytes).ok()
+            .filter(supported_image)
+            .or_else(|| image_format(path))
+            .map(|format| format.to_mime_type())
             .ok_or_else(|| "Unsupported image format (use PNG, JPEG, WebP, GIF, or BMP).".to_owned())?;
         let label = path
             .file_name()
@@ -61,52 +66,15 @@ impl ImageAttachment {
 }
 
 pub fn is_image_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"))
-        .unwrap_or(false)
+    image_format(path).is_some()
 }
 
-fn detect_image_mime(path: &Path, bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Some("image/png");
-    }
-    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return Some("image/jpeg");
-    }
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return Some("image/gif");
-    }
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return Some("image/webp");
-    }
-    if bytes.starts_with(b"BM") {
-        return Some("image/bmp");
-    }
-    match path.extension().and_then(|e| e.to_str())?.to_ascii_lowercase().as_str() {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "webp" => Some("image/webp"),
-        "gif" => Some("image/gif"),
-        "bmp" => Some("image/bmp"),
-        _ => None,
-    }
+fn image_format(path: &Path) -> Option<ImageFormat> {
+    ImageFormat::from_extension(path.extension()?).filter(supported_image)
 }
 
-pub fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        out.push(if chunk.len() > 1 { TABLE[((triple >> 6) & 0x3F) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[(triple & 0x3F) as usize] as char } else { '=' });
-    }
-    out
+fn supported_image(format: &ImageFormat) -> bool {
+    matches!(format, ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Gif | ImageFormat::Bmp)
 }
 
 fn downscale_if_large(rgba: &[u8], width: u32, height: u32, max_width: u32) -> (Vec<u8>, u32, u32) {
@@ -129,81 +97,17 @@ fn downscale_if_large(rgba: &[u8], width: u32, height: u32, max_width: u32) -> (
     (out, new_w, new_h)
 }
 
-/// Encodes raw RGBA pixels into a valid PNG byte stream with zero external dependencies.
 pub fn encode_rgba_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
     let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
     if width == 0 || height == 0 || rgba.len() < expected {
         return Err("Invalid RGBA dimensions for PNG encoding.".into());
     }
 
-    let row_bytes = (width as usize) * 4;
-    let mut raw = Vec::with_capacity((row_bytes + 1) * (height as usize));
-    for y in 0..height as usize {
-        raw.push(0u8); // Filter type 0 (None)
-        let start = y * row_bytes;
-        raw.extend_from_slice(&rgba[start..start + row_bytes]);
-    }
-
-    // Wrap raw scanlines in valid uncompressed zlib (DEFLATE stored blocks).
-    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
-    zlib.push(0x78);
-    zlib.push(0x01);
-    let mut offset = 0usize;
-    while offset < raw.len() {
-        let len = (raw.len() - offset).min(65535);
-        let is_last = offset + len >= raw.len();
-        zlib.push(if is_last { 0x01 } else { 0x00 });
-        let len16 = len as u16;
-        let nlen16 = !len16;
-        zlib.extend_from_slice(&len16.to_le_bytes());
-        zlib.extend_from_slice(&nlen16.to_le_bytes());
-        zlib.extend_from_slice(&raw[offset..offset + len]);
-        offset += len;
-    }
-    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
-
-    let mut png = Vec::with_capacity(zlib.len() + 64);
-    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-
-    let mut ihdr = [0u8; 13];
-    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
-    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
-    ihdr[8] = 8; // 8-bit depth
-    ihdr[9] = 6; // RGBA color type
-    write_png_chunk(&mut png, b"IHDR", &ihdr);
-    write_png_chunk(&mut png, b"IDAT", &zlib);
-    write_png_chunk(&mut png, b"IEND", &[]);
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(&rgba[..expected], width, height, image::ExtendedColorType::Rgba8)
+        .map_err(|error| error.to_string())?;
     Ok(png)
-}
-
-fn write_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(kind);
-    out.extend_from_slice(data);
-    let crc = crc32(kind, data);
-    out.extend_from_slice(&crc.to_be_bytes());
-}
-
-fn adler32(data: &[u8]) -> u32 {
-    const MOD: u32 = 65521;
-    let mut s1 = 1u32;
-    let mut s2 = 0u32;
-    for &b in data {
-        s1 = (s1 + b as u32) % MOD;
-        s2 = (s2 + s1) % MOD;
-    }
-    (s2 << 16) | s1
-}
-
-fn crc32(prefix: &[u8], data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in prefix.iter().chain(data.iter()) {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
-        }
-    }
-    !crc
 }
 
 #[derive(Debug, Clone)]
@@ -228,7 +132,9 @@ pub enum AppToolRequest {
     ScreenshotScreen { save_path: PathBuf },
     /// Replace lines `start_line..=end_line` of a module/file in the editor with `code`
     /// (`end_line == start_line - 1` inserts before `start_line`).
-    EditModule { module: String, start_line: usize, end_line: usize, code: String },
+    EditModule { module: String, start_line: usize, end_line: usize, code: String, save: bool },
+    AskSave { file: String },
+    StageFile { path: PathBuf, content: String, save: bool },
     /// Resolve a build target (module name, path, or the project when empty) and, when `save`,
     /// save open tabs with unsaved changes under it. Answers JSON
     /// `{"target": path, "project_root": path|null, "saved": [paths]}`.
@@ -236,9 +142,7 @@ pub enum AppToolRequest {
     /// Return the live editor buffer if `path` is currently open in a tab. Answers JSON
     /// `{"open": true, "path": path, "unsaved": bool, "content": text}` or `{"open": false}`.
     ReadOpenFile { path: String },
-    /// Sync any matching open editor tab with `content` that was just written to `path` on disk.
-    /// Answers JSON `{"synced": bool}`.
-    SyncWrittenFile { path: String, content: String },
+
 }
 
 /// Arguments of an `edit_module` call, checked and turned into a line splice:
@@ -299,12 +203,13 @@ pub struct ToolOutput {
 /// Per-request directory handles. The model selects an observed directory instead of
 /// reproducing a filesystem path (which is especially error-prone with spaces/accents).
 pub struct ToolDirectories {
+    pub save_mode: SaveMode,
     paths: Vec<PathBuf>,
 }
 
 impl ToolDirectories {
     pub fn new(default_cwd: Option<&Path>, roots: &[PathBuf], approved: &[PathBuf]) -> Self {
-        let mut directories = Self { paths: Vec::new() };
+        let mut directories = Self { paths: Vec::new(), save_mode: SaveMode::default() };
         if let Some(root) = default_cwd.map(Path::to_path_buf).or_else(|| std::env::current_dir().ok()) {
             directories.register(&root);
         }
@@ -394,15 +299,22 @@ impl ToolDirectories {
         cancel: &AtomicBool, on_progress: &mut dyn FnMut(String), approve: &mut dyn FnMut(&str, &Value) -> bool,
         app_bridge: &mut dyn FnMut(AppToolRequest) -> Result<ToolOutput, String>,
     ) -> ToolOutput {
+        if name == "codegraph_open_file" {
+            return open_code_file_tool(args, default_cwd, app_bridge);
+        }
+        if name.starts_with("codegraph_") {
+            return app_bridge(AppToolRequest::QueryCodeGraph { name: name.to_owned(), args: args.clone() })
+                .unwrap_or_else(|e| ToolOutput::text(format!("ERROR: {e}")));
+        }
         if cancel.load(Ordering::Relaxed) || mode == ToolExecutionMode::Off {
-            return execute_computer_tool(name, args, mode, default_cwd, cancel, on_progress, approve, app_bridge);
+            return execute_computer_tool(self.save_mode, name, args, mode, default_cwd, cancel, on_progress, approve, app_bridge);
         }
         let prepared = if name == "run_command" {
             match self.command_args(args, default_cwd) { Ok(args) => args, Err(out) => return out }
         } else if name == "list_directory" || (matches!(name, "create_archive" | "delete_path") && args.get("directory_id").is_some()) {
             match self.listing_args(args) { Ok(args) => args, Err(out) => return out }
         } else { args.clone() };
-        let mut out = execute_computer_tool(name, &prepared, mode, default_cwd, cancel, on_progress, approve, app_bridge);
+        let mut out = execute_computer_tool(self.save_mode, name, &prepared, mode, default_cwd, cancel, on_progress, approve, app_bridge);
         if let Ok(mut value) = serde_json::from_str::<Value>(&out.content) {
             if name == "run_command" {
                 if let Some(cwd) = value.get("cwd").and_then(Value::as_str).map(PathBuf::from) {
@@ -501,7 +413,7 @@ fn base_computer_tool_definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": format!("Read a text file. Without a range it returns the file from line 1; start_line and end_line (1-based, inclusive) select a part. One call returns up to {} lines, with line numbers; if truncated is true, continue from next_start_line. Archives use inspect_archive.", read_file_max_lines()),
+                "description": format!("For code use codegraph_symbol_source first. Without a range, supported code returns a CodeGraph outline when available. Use start_line and end_line (1-based, inclusive) for specific lines. Other text starts at line 1. One call returns up to {} lines, with line numbers; if truncated is true, continue from next_start_line. Archives use inspect_archive.", read_file_max_lines()),
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -518,7 +430,7 @@ fn base_computer_tool_definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "write_file",
-                "description": "Write or overwrite a text file on the user's computer.",
+                "description": "Create or replace a text file. Check saved before assuming it is on disk.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -569,7 +481,7 @@ fn base_computer_tool_definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "edit_module",
-                "description": "Change code in a project file. The edit is applied in Umbra's editor and saved to disk; the result reports `saved`. \
+                "description": "Change code in a project file. The edit is applied in Umbra's editor. Check `saved` before assuming it is on disk. \
 action \"insert\": put `code` before start_line (use the last line + 1 to append). \
 action \"replace\": replace lines start_line..end_line (1-based, inclusive) with `code`. \
 action \"delete\": remove lines start_line..end_line. \
@@ -626,6 +538,7 @@ The result shows the edited lines. Live CodeGraph queries refresh edited files; 
 
 #[allow(clippy::too_many_arguments)]
 pub fn execute_computer_tool(
+    save_mode: SaveMode,
     name: &str,
     args: &Value,
     mode: ToolExecutionMode,
@@ -659,6 +572,10 @@ pub fn execute_computer_tool(
         );
     }
 
+    let pending_edits = save_mode != SaveMode::Automatic;
+    if pending_edits && name == "control_app" && args["action"] == "save_file" {
+        return ToolOutput::text(json!({"ok":false,"saved":false,"error":"Only the user can save pending edits."}).to_string());
+    }
     match name {
         "request_directory_access" => {
             let Some(path) = args.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
@@ -677,17 +594,18 @@ pub fn execute_computer_tool(
         "run_command" => run_command_tool(args, default_cwd, cancel, on_progress, app_bridge),
         "read_file" => read_file_tool(args, default_cwd, app_bridge),
         "inspect_archive" | "extract_archive" | "create_archive" | "delete_path" => crate::archive_tools::execute(name, args, default_cwd, cancel, app_bridge),
-        "write_file" => write_file_tool(args, default_cwd, app_bridge),
+        "write_file" => write_file_tool(args, default_cwd, save_mode, app_bridge),
         "list_directory" => list_directory_tool(args, default_cwd),
         "take_screenshot" => take_screenshot_tool(args, app_bridge),
         "control_app" => control_app_tool(args, app_bridge),
         "gui_app" => crate::gui_app::execute(args, default_cwd, cancel, on_progress, app_bridge),
         "toolchains" => ToolOutput::text(crate::devtools::toolchains().to_string()),
         "web_search" | "fetch_url" => ToolOutput::text(crate::web::execute(name, args).to_string()),
-        "compile" | "debug" | "profile" => devtool_call(name, args, default_cwd, cancel, on_progress, app_bridge),
+        "compile" | "debug" | "profile" => devtool_call(name, args, pending_edits, default_cwd, cancel, on_progress, app_bridge),
         "edit_module" => match edit_module_args(args) {
             Ok((module, start_line, end_line, code)) => {
-                match app_bridge(AppToolRequest::EditModule { module, start_line, end_line, code }) {
+                let save = should_save(save_mode, &module, app_bridge);
+                match app_bridge(AppToolRequest::EditModule { module, start_line, end_line, code, save }) {
                     Ok(out) => out,
                     Err(e) => ToolOutput::text(json!({"ok": false, "error": e}).to_string()),
                 }
@@ -703,6 +621,7 @@ pub fn execute_computer_tool(
 fn devtool_call(
     name: &str,
     args: &Value,
+    pending_edits: bool,
     default_cwd: Option<&Path>,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(String),
@@ -723,10 +642,10 @@ fn devtool_call(
         }
     } else {
         let target = crate::devtools::normalize_build_target(args.get("target").and_then(Value::as_str)).map(str::to_owned);
-        let save = args.get("save_unsaved").and_then(Value::as_bool).unwrap_or(true);
+        let save = !pending_edits && args.get("save_unsaved").and_then(Value::as_bool).unwrap_or(true);
         let answer = match app_bridge(AppToolRequest::PrepareBuild { target: target.clone(), save }) {
             Ok(out) => serde_json::from_str::<Value>(&out.content).ok(),
-            Err(_) => None,
+            Err(e) => return err(e),
         };
         match answer {
             Some(v) if v.get("target").and_then(Value::as_str).is_some() => crate::devtools::Resolved {
@@ -912,7 +831,6 @@ pub fn open_code_file_tool(args: &Value, default_cwd: Option<&Path>,
         return ToolOutput::text(json!({"ok": false, "error": "codegraph_open_file requires 'path'."}).to_string());
     };
     let path = resolve_tool_path(raw, default_cwd);
-    if let Err(e) = fs::metadata(&path) { return failed_file_read(&path, default_cwd, &e); }
     app_bridge(AppToolRequest::OpenCodeFile { path }).unwrap_or_else(|error|
         ToolOutput::text(json!({"ok": false, "error": error}).to_string()))
 }
@@ -930,6 +848,17 @@ pub fn read_file_tool(
     if crate::archive_tools::is_archive_path(&resolved) && resolved.is_file() {
         return ToolOutput::text(json!({"ok": false, "status": "archive_requires_tool", "path": resolved,
             "error": "This is an archive, not a UTF-8 text file. Use inspect_archive to list or preview its contents; extract_archive to unpack it."}).to_string());
+    }
+    if crate::codegraph_service::CodeGraphService::supports_path(&resolved)
+        && args["start_line"].as_u64().is_none() && args["end_line"].as_u64().is_none()
+    {
+        if let Ok(out) = app_bridge(AppToolRequest::OpenCodeFile { path: resolved.clone() }) {
+            if serde_json::from_str::<Value>(&out.content).is_ok_and(|v| {
+                v["ok"] == true && v["symbols"].as_array().is_some_and(|symbols| !symbols.is_empty())
+            }) {
+                return out;
+            }
+        }
     }
     // Prefer the live editor buffer if this file is currently open in Umbra so `read_file`
     // and `edit_module` never disagree.
@@ -1043,9 +972,23 @@ fn failed_file_read(path: &Path, default_cwd: Option<&Path>, error: &std::io::Er
     }).to_string())
 }
 
+fn should_save(
+    mode: SaveMode,
+    file: &str,
+    app_bridge: &mut dyn FnMut(AppToolRequest) -> Result<ToolOutput, String>,
+) -> bool {
+    match mode {
+        SaveMode::Automatic => true,
+        SaveMode::Manual => false,
+        SaveMode::Ask => app_bridge(AppToolRequest::AskSave { file: file.to_owned() })
+            .is_ok_and(|answer| answer.content == "true"),
+    }
+}
+
 fn write_file_tool(
     args: &Value,
     default_cwd: Option<&Path>,
+    mode: SaveMode,
     app_bridge: &mut dyn FnMut(AppToolRequest) -> Result<ToolOutput, String>,
 ) -> ToolOutput {
     let Some(path_str) = args.get("path").and_then(Value::as_str) else {
@@ -1058,34 +1001,9 @@ fn write_file_tool(
     if let Err(out) = authorize_path(path.clone(), false, "Write this file using the AI file tool.", app_bridge) {
         return out;
     }
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            if let Err(e) = fs::create_dir_all(parent) {
-                return ToolOutput::text(json!({"ok": false, "error": e.to_string()}).to_string());
-            }
-        }
-    }
-    if let Err(e) = fs::write(&path, content) {
-        return ToolOutput::text(json!({"ok": false, "error": e.to_string()}).to_string());
-    }
-    let synced = app_bridge(AppToolRequest::SyncWrittenFile {
-        path: path.display().to_string(),
-        content: content.to_owned(),
-    })
-    .ok()
-    .and_then(|out| serde_json::from_str::<Value>(&out.content).ok())
-    .and_then(|v| v.get("synced").and_then(Value::as_bool))
-    .unwrap_or(false);
-    ToolOutput::text(
-        json!({
-            "ok": true,
-            "path": path.display().to_string(),
-            "bytes": content.len(),
-            "total_lines": content.lines().count(),
-            "editor_tab_synced": synced,
-        })
-        .to_string(),
-    )
+    let save = should_save(mode, &path.to_string_lossy(), app_bridge);
+    app_bridge(AppToolRequest::StageFile { path, content: content.to_owned(), save })
+        .unwrap_or_else(|e| ToolOutput::text(json!({"ok": false, "saved": false, "error": e}).to_string()))
 }
 
 fn list_directory_tool(args: &Value, default_cwd: Option<&Path>) -> ToolOutput {
@@ -1257,7 +1175,7 @@ fn truncate_text(text: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
     fn tool_result(name: &str, args: Value, base: &Path, allowed: bool) -> Value {
-        let out = execute_computer_tool(name, &args, ToolExecutionMode::Automatic, Some(base),
+        let out = execute_computer_tool(SaveMode::Automatic,name, &args, ToolExecutionMode::Automatic, Some(base),
             &AtomicBool::new(false), &mut |_| {}, &mut |_, _| true,
             &mut |request| Ok(ToolOutput::text(match request {
                 AppToolRequest::AuthorizePath { .. } => json!({"ok": allowed, "allowed": allowed}),
@@ -1306,7 +1224,7 @@ mod tests {
     }
 
     #[test]
-    fn code_without_a_range_returns_the_source_itself() {
+    fn code_without_a_usable_index_falls_back_to_text() {
         let dir=tempfile::tempdir().unwrap();fs::write(dir.path().join("new.rs"),"fn needed() { }\n").unwrap();
         let whole=read_file_tool(&json!({"path":"new.rs"}),Some(dir.path()),&mut |_| Ok(ToolOutput::text("{}")));
         let whole:Value=serde_json::from_str(&whole.content).unwrap();
@@ -1419,12 +1337,11 @@ mod tests {
     }
 
     #[test]
-    fn all_file_tools_use_the_open_project_directory() {
+    fn directory_and_file_reads_use_the_open_project() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("My Tasks/Slate-XTX_7900/Imagens e Músicas");
         fs::create_dir_all(&project).unwrap();
-        let written = tool_result("write_file", json!({"path": "note.txt", "content": "project marker"}), &project, true);
-        assert_eq!(written["ok"], true);
+        fs::write(project.join("note.txt"), "project marker").unwrap();
         let listed = tool_result("list_directory", json!({"path": "."}), &project, true);
         assert_eq!(listed["ok"], true);
         assert_eq!(listed["path"], project.display().to_string());
@@ -1482,7 +1399,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let mut asked = Vec::new();
-        let out = execute_computer_tool("run_command", &json!({
+        let out = execute_computer_tool(SaveMode::Automatic,"run_command", &json!({
             "command": "echo should-not-run", "write_directories": [outside.path()],
         }), ToolExecutionMode::Automatic, Some(dir.path()), &AtomicBool::new(false), &mut |_| {}, &mut |_, _| true,
         &mut |req| match req {
@@ -1503,7 +1420,7 @@ mod tests {
     fn access_request_uses_the_project_base_and_only_one_permission_prompt() {
         let dir = tempfile::tempdir().unwrap();
         let mut requested = false;
-        let out = execute_computer_tool("request_directory_access",
+        let out = execute_computer_tool(SaveMode::Automatic,"request_directory_access",
             &json!({"path": "../external", "reason": "Update shared assets"}), ToolExecutionMode::Manual,
             Some(dir.path()), &AtomicBool::new(false), &mut |_| {}, &mut |_, _| panic!("must not prompt twice"),
             &mut |req| match req {
@@ -1522,27 +1439,33 @@ mod tests {
 
 
     #[test]
-    fn base64_encodes_standard_vectors() {
-        assert_eq!(base64_encode(b""), "");
-        assert_eq!(base64_encode(b"f"), "Zg==");
-        assert_eq!(base64_encode(b"fo"), "Zm8=");
-        assert_eq!(base64_encode(b"foo"), "Zm9v");
-        assert_eq!(base64_encode(b"Umbra"), "VW1icmE=");
+    fn attachment_png_round_trips_pixels_and_base64() {
+        let rgba = [255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 255, 255, 255, 255, 0];
+        let attachment = ImageAttachment::from_rgba("test", &rgba, 2, 2).unwrap();
+        let data = attachment.data_url.strip_prefix("data:image/png;base64,").unwrap();
+        let png = BASE64_STANDARD.decode(data).unwrap();
+        let image = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(image.dimensions(), (2, 2));
+        assert_eq!(image.into_raw(), rgba);
+        assert!(encode_rgba_png(&rgba, 2, 3).is_err());
+        assert!(encode_rgba_png(&[], 0, 0).is_err());
     }
 
     #[test]
-    fn encodes_valid_png_header_and_iend() {
-        let rgba = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255];
-        let png = encode_rgba_png(&rgba, 2, 2).unwrap();
-        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
-        assert!(png.ends_with(b"IEND\xae\x42\x60\x82"));
+    fn attachment_checks_signature_before_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.JPG");
+        assert!(is_image_path(&path));
+        assert!(!is_image_path(Path::new("preview.tiff")));
+        fs::write(&path, b"GIF89a").unwrap();
+        assert_eq!(ImageAttachment::from_file(&path).unwrap().mime, "image/gif");
     }
 
     #[test]
     fn manual_mode_denies_when_user_refuses() {
         let mut asked = false;
         let cancel = AtomicBool::new(false);
-        let out = execute_computer_tool(
+        let out = execute_computer_tool(SaveMode::Automatic,
             "run_command",
             &json!({"command": "echo hi"}),
             ToolExecutionMode::Manual,
@@ -1562,7 +1485,7 @@ mod tests {
     #[test]
     fn off_mode_blocks_computer_tools() {
         let cancel = AtomicBool::new(false);
-        let out = execute_computer_tool(
+        let out = execute_computer_tool(SaveMode::Automatic,
             "run_command",
             &json!({"command": "echo hi"}),
             ToolExecutionMode::Off,
@@ -1578,7 +1501,7 @@ mod tests {
     #[test]
     fn read_file_prefers_open_editor_buffer_and_marks_unsaved() {
         let cancel = AtomicBool::new(false);
-        let out = execute_computer_tool(
+        let out = execute_computer_tool(SaveMode::Automatic,
             "read_file",
             &json!({"path": "src/color.rs"}),
             ToolExecutionMode::Automatic,
@@ -1607,36 +1530,7 @@ mod tests {
         assert!(v["content"].as_str().unwrap().contains("2: line two edited"));
     }
 
-    #[test]
-    fn write_file_syncs_matching_open_editor_tab() {
-        let dir = std::env::temp_dir().join(format!("umbra-write-sync-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("sample.rs");
-        let cancel = AtomicBool::new(false);
-        let mut synced_content = String::new();
-        let out = execute_computer_tool(
-            "write_file",
-            &json!({"path": file.display().to_string(), "content": "fn main() {}\n"}),
-            ToolExecutionMode::Automatic,
-            None,
-            &cancel,
-            &mut |_| {},
-            &mut |_, _| true,
-            &mut |req| match req {
-                AppToolRequest::AuthorizePath { .. } => Ok(ToolOutput::text(json!({"allowed": true}).to_string())),
-                AppToolRequest::SyncWrittenFile { content, .. } => {
-                    synced_content = content;
-                    Ok(ToolOutput::text(json!({"synced": true}).to_string()))
-                }
-                _ => Ok(ToolOutput::text("{}")),
-            },
-        );
-        let v: Value = serde_json::from_str(&out.content).unwrap();
-        assert_eq!(v["ok"], true);
-        assert_eq!(v["editor_tab_synced"], true);
-        assert_eq!(synced_content, "fn main() {}\n");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+
 }
 
 #[cfg(test)]

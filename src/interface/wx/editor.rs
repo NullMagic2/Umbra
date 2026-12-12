@@ -95,6 +95,26 @@ pub fn clear_validation_lines(stc: &StyledTextCtrl) {
     stc.marker_delete_all(MARKER_VALIDATION_LINE);
 }
 
+pub fn model_marks(stc: &StyledTextCtrl, marks: &crate::model_changes::ModelChanges, dark: bool, preview: bool) {
+    const ADDED: i32 = 5;
+    const REMOVED: i32 = 6;
+    stc.marker_delete_all(ADDED);
+    stc.marker_delete_all(REMOVED);
+    if marks.is_empty() { return; }
+    let green = if dark { Colour::rgb(32, 61, 47) } else { Colour::rgb(231, 246, 235) };
+    let red = if dark { Colour::rgb(116, 56, 60) } else { Colour::rgb(255, 229, 231) };
+    stc.marker_define_symbol(ADDED, MarkerSymbol::Background, green, green);
+    let symbol = if preview { MarkerSymbol::Background } else { MarkerSymbol::Underline };
+    stc.marker_define_symbol(REMOVED, symbol, red, red);
+    for &i in &marks.added { stc.marker_add(i as i32, ADDED); }
+    for &i in marks.removed.keys() {
+        if preview || !marks.added.contains(&i) {
+            let row = if preview { i } else { i.saturating_sub(1) };
+            stc.marker_add(row as i32, REMOVED);
+        }
+    }
+}
+
 pub fn selection(stc: &StyledTextCtrl) -> Selection {
     let (a, b) = stc.get_selection();
     let start = a.min(b).max(0) as usize;

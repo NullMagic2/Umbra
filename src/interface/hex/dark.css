@@ -1,0 +1,10 @@
+window, #project, #agent { background-color: #272a30; color: #eceff4; }
+#section { color: #b5bdc9; }
+#treeitem { background-color: #22252b; color: #eceff4; }
+#treeitem:hover, #treeitem:focus { background-color: #394961; }
+#tick, #indentRadio, #autoScroll { color: #eceff4; }
+#status { color: #343639; }
+#project scrolledwindow, #project viewport { background-color: #22252b; }
+
+#divider { background-color: #50545b; border-color: #272a30; }
+#divider:hover { background-color: #82a6d8; }

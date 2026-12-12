@@ -110,38 +110,10 @@ pub fn offset_for_line(text: &str, target_line: usize) -> usize {
 }
 
 pub fn unified_diff(original: &str, replacement: &str) -> String {
-    let old: Vec<_> = original.lines().collect();
-    let new: Vec<_> = replacement.lines().collect();
-    let mut out = String::from("--- selection\n+++ proposed\n");
-    for i in 0..old.len().max(new.len()) {
-        match (old.get(i), new.get(i)) {
-            (Some(a), Some(b)) if a == b => {
-                out.push(' ');
-                out.push_str(a);
-                out.push('\n');
-            }
-            (Some(a), Some(b)) => {
-                out.push('-');
-                out.push_str(a);
-                out.push('\n');
-                out.push('+');
-                out.push_str(b);
-                out.push('\n');
-            }
-            (Some(a), None) => {
-                out.push('-');
-                out.push_str(a);
-                out.push('\n');
-            }
-            (None, Some(b)) => {
-                out.push('+');
-                out.push_str(b);
-                out.push('\n');
-            }
-            _ => {}
-        }
-    }
-    out
+    similar::TextDiff::from_lines(original, replacement)
+        .unified_diff()
+        .header("selection", "proposed")
+        .to_string()
 }
 
 fn replace_range(text: &str, selection: Selection, insertion: &str, caret_advance: usize) -> EditResult {
@@ -180,5 +152,46 @@ mod tests {
     fn shift_tab_removes_only_one_indent_level() {
         let r = tab("    one\n  two", Selection { start: 0, end: 13 }, &IndentMode::Spaces(4), true);
         assert_eq!(r.text, "one\ntwo");
+    }
+}
+
+pub fn splice_lines(text: &str, start: usize, end: usize, code: &str) -> Result<String, String> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let n = lines.len();
+    if start == 0 || start > n + 1 {
+        return Err(format!("start_line {start} is outside the file (it has {n} lines)."));
+    }
+    if end < start - 1 || end > n {
+        return Err(format!("end_line {end} is invalid for start_line {start} (the file has {n} lines)."));
+    }
+    let mut out: String = lines[..start - 1].concat();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(code);
+    let rest = lines[end.max(start - 1)..].concat();
+    if (!rest.is_empty() || (end >= start && text.ends_with('\n'))) && !code.is_empty() && !code.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&rest);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod splice_tests {
+    use super::splice_lines;
+
+    #[test]
+    fn replaces_inserts_and_appends() {
+        let t = "a\nb\nc\n";
+        assert_eq!(splice_lines(t, 2, 2, "B").unwrap(), "a\nB\nc\n");
+        assert_eq!(splice_lines(t, 2, 3, "X\nY\nZ\n").unwrap(), "a\nX\nY\nZ\n");
+        assert_eq!(splice_lines(t, 2, 1, "new").unwrap(), "a\nnew\nb\nc\n");
+        assert_eq!(splice_lines(t, 4, 3, "d").unwrap(), "a\nb\nc\nd");
+        assert_eq!(splice_lines("a\nb", 3, 2, "c").unwrap(), "a\nb\nc");
+        assert_eq!(splice_lines(t, 2, 2, "").unwrap(), "a\nc\n");
+        assert_eq!(splice_lines(t, 1, 3, "").unwrap(), "");
+        assert!(splice_lines(t, 6, 6, "x").is_err());
+        assert!(splice_lines(t, 2, 0, "x").is_err());
     }
 }

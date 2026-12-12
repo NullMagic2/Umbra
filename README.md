@@ -2,35 +2,35 @@
 
 Umbra is a native code editor written entirely in Rust, built as a lighter alternative to large IDEs. It starts fast, runs as a single executable, and comes with a coding assistant that talks to models running on your own machine.
 
-![Umbra Code Editor: project tree, editor and AI agent panel](docs/umbra-interface.png)
+## Linux desktop
 
-## What it does
+The Linux build uses the bundled HexTk library. It runs on X11 or XWayland and needs no separate HexTk, GTK or wxWidgets installation. Windows still uses wxDragon.
 
-**Editing**
+The HexTk interface has a project and symbol tree on the left, a tabbed editor in the center and Umbra Agent on the right. It includes closable tabs, line numbers, syntax highlighting, undo and redo, find and replace, folder navigation, session recovery and a streaming assistant. Use **Ctrl+,** for Preferences and **Ctrl+Enter** to send a message. Some features are still specific to the wx interface, including the floating selection toolbar, dedicated validation and report viewers, and advanced project and theme dialogs.
 
-- Tabbed Scintilla-based editor with line numbers, smart indentation, bracket matching, go to line, and find/replace with regex support.
-- Syntax highlighting for Rust, Python, C, C++, C#, Java, JavaScript, TypeScript, JSON, TOML, YAML, HTML, CSS, Markdown and Pascal.
-- Themes are plain JSON files you can edit, copy and override per language.
-- Reads and writes UTF-8, UTF-8 with BOM, UTF-16 and Windows-1252, and keeps each file's line endings.
-- Reopens your last session, keeps recovery snapshots, and notices when a file changes on disk.
-- Interface available in English, Portuguese, Spanish and Greek.
+## Reviewing model edits
 
-**Understanding a project**
+A soft green tint marks lines the model added or changed. A red marker shows the gap where it deleted lines. Select **View → Model changes** or use the status bar button to see the previous lines in red alongside their replacements in green. The review is read-only. Typing by hand adds no tints.
 
-- A project tree that lists folders, files and the symbols inside each source file.
-- CodeGraph, a bundled structural indexer, parses Rust, Python, C, C++ and Pascal so the editor and the assistant can look up functions, types and who calls what without reading whole files.
-- Workflow reports that explain a file or a function: its role, variables, flow, callers and callees.
+The marks stay visible after an automatic save. Explicitly saving or closing the tab clears them.
 
-**AI assistant**
+## Saving assistant edits
 
-- Works with local model servers: Strata, Unsloth Studio and llama.cpp, through their OpenAI-compatible API. Nothing is sent to a cloud service unless you point it at one.
-- Explain, refactor, fix, document or validate the selected code from a floating action bar.
-- An agent that can read and edit your project, run commands, compile, debug and profile, search the web, and control the editor itself. Edits are saved to disk and can be undone.
-- You decide how much it may do: tools can be off, ask before every action, or run automatically, and each group of tools (files, commands, editing, build tools, internet, GUI control) has its own switch.
-- Access to folders outside the open project is asked for explicitly and can be remembered per project.
-- Validation criteria you define per project, with findings listed in their own panel.
-- Optional project embeddings and a local ChromaDB knowledge base for documentation lookups.
-- Image attachments for models that support vision.
+Choose **Tools → Preferences → General settings → AI edits**. One choice applies to all models, independently of permission to run a tool.
+
+| Choice | What happens when the assistant edits a file |
+|---|---|
+| Save automatically | Umbra saves the edited document immediately. |
+| Manual saving (default) | The tab shows an asterisk. Review the changes and press **Ctrl+S** to save. |
+| Ask before saving | Choose **Save now** or **Keep unsaved** for each edit. Closing the prompt keeps the edit pending. |
+
+These controls apply to `edit_module` and `write_file`. In manual and ask modes, assistant builds use the current files on disk and the assistant cannot force a pending tab to save. External commands and programs can still write files. Recovery snapshots are separate from saving the original file.
+
+## CodeGraph and Qwen 4
+
+CodeGraph indexes Rust, Python, C, C++ and Pascal. When a usable outline is available, even a small file read without a line range returns symbols first. The assistant can fetch just a function with `codegraph_symbol_source` or request specific lines. Pending edits are included in the index.
+
+When Umbra recognizes Qwen 4 by model name or server metadata, **Thinking effort** offers **Off**, **Low**, **High** and **Extra high**. For thinking requests Umbra sends the effort and carries the reasoning through tool calls in that turn.
 
 ## Installing on Debian, Ubuntu or Linux Mint
 
@@ -47,15 +47,7 @@ To build the package yourself, run `./build_deb.sh`. A package only installs on 
 
 ### Linux
 
-Install Rust, CMake, a C++ compiler and the GTK3 development libraries:
-
-```bash
-sudo apt install build-essential cmake pkg-config libclang-dev libssl-dev dpkg-dev \
-    libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev \
-    libgl1-mesa-dev libegl1-mesa-dev libglu1-mesa-dev \
-    libxkbcommon-dev libwayland-dev libx11-dev libxtst-dev libsm-dev libice-dev \
-    libpng-dev libjpeg-dev libexpat1-dev libtiff-dev zlib1g-dev
-```
+Install a current stable Rust toolchain with Cargo and a system linker. For Debian packaging, install `dpkg-dev`. HexTk builds from the included sources.
 
 Then:
 
@@ -66,7 +58,7 @@ Then:
 ./umbra-code-editor
 ```
 
-Build files are kept under `~/.cache/umbra-code-editor/cargo-target` (override with `CARGO_TARGET_DIR`). The first build compiles wxWidgets and takes a while.
+Build files are kept under `~/.cache/umbra-code-editor/cargo-target` (override with `CARGO_TARGET_DIR`). The first build compiles HexTk and takes a while.
 
 ### Windows
 
@@ -88,7 +80,7 @@ Open **Tools → Preferences → General settings** and choose a provider. Umbra
 
 Each provider keeps its own address and optional API key.
 
-The same page has the assistant's temperature and the number of lines one file read returns. A request has no limit on tool calls: it runs until the model answers or you press Cancel. For Strata it also has three anti-loop (DRY) values that Umbra sends with each request: strength, growth and free tokens. A strong anti-repetition penalty stops a model from copying paths, numbers and code out of the conversation, so the defaults are gentle; set strength to 0 to switch it off.
+Under **Local AI and session**, set the temperature and line limit for file reads. Selecting Strata also shows its repetition controls. When Umbra detects Qwen 4, **Thinking effort** appears beside **AI edits**.
 
 ## Model adapters
 
@@ -98,11 +90,11 @@ The same page has the assistant's temperature and the number of lines one file r
 
 Settings, sessions and recovery files live in `~/.config/umbra` on Linux (or `$XDG_CONFIG_HOME/umbra`) and in `%APPDATA%\Umbra` on Windows.
 
-Themes are read from the `syntax_highlight_modules` folder next to the executable. Edit them in **Preferences → Syntax highlighting** or directly as JSON; see [docs/THEME_ARCHITECTURE.md](docs/THEME_ARCHITECTURE.md).
+Themes are read from the `syntax_highlight_modules` folder next to the executable. Use **Preferences → Syntax highlighting** to choose a theme by language. Select a syntax element to change its color. Edit the primary and secondary keyword lists one word per line. Click **OK** to apply the theme or **Save as theme…** to create a named copy. See [docs/THEME_ARCHITECTURE.md](docs/THEME_ARCHITECTURE.md).
 
 ## Source layout
 
-- `src/` holds the editor core, the agent and its tools; `src/interface/wx/` is the user interface, built with [wxDragon](https://crates.io/crates/wxdragon) (wxWidgets).
+- `src/` holds the editor core, assistant and tools. The Linux interface is in `src/interface/hex/` and the Windows interface is in `src/interface/wx/`.
 - `CodeGraph/` is the structural indexer, a separate crate.
 - `syntax_highlight_modules/` holds the language definitions and themes.
 - `Adapters/` holds optional model adapters.
@@ -114,12 +106,10 @@ Themes are read from the `syntax_highlight_modules` folder next to the executabl
 cargo test
 ```
 
-Tests that need a window or a running model server are skipped by default. To run the window test with a virtual display:
-
-```bash
-xvfb-run -a cargo test agent_bridge -- --ignored --test-threads=1
-```
+The assistant tests use loopback servers and need no running model.
 
 ## License
 
 Umbra Code Editor is released under the [MIT License](LICENSE).
+
+The Linux executable statically links [HexTk](HexTk/UMBRA.md), distributed under LGPL-2.0-or-later. See [COPYING](HexTk/COPYING) for the license and [the integration notes](HexTk/UMBRA.md) for rebuilding.

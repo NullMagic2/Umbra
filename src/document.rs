@@ -45,6 +45,7 @@ pub struct EditorDocument {
     pub language: String,
     pub manual_language: bool,
     pub dirty: bool,
+    pub model_changes: std::sync::Arc<crate::model_changes::ModelChanges>,
     pub line_ending: LineEnding,
     pub encoding: TextEncoding,
     pub last_disk_modified: Option<SystemTime>,
@@ -59,6 +60,7 @@ impl EditorDocument {
             language: "Plain Text".into(),
             manual_language: false,
             dirty: false,
+            model_changes: Default::default(),
             line_ending: LineEnding::Lf,
             encoding: TextEncoding::Utf8,
             last_disk_modified: None,
@@ -80,6 +82,7 @@ impl EditorDocument {
             language,
             manual_language: false,
             dirty: false,
+            model_changes: Default::default(),
             line_ending,
             encoding,
             last_disk_modified: modified,
@@ -92,8 +95,17 @@ impl EditorDocument {
     }
 
     pub fn set_text(&mut self, text: String) {
+        self.update_text(text, false);
+    }
+
+    pub fn update_text(&mut self, text: String, from_model: bool) {
         let text = normalize_line_endings(text);
         if self.text != text {
+            if from_model {
+                self.model_changes = self.model_changes.model_edit(&self.text, &text).into();
+            } else if !self.model_changes.is_empty() {
+                self.model_changes = self.model_changes.user_edit(&self.text, &text).into();
+            }
             self.text = text;
             if !self.manual_language {
                 self.language = detect_language(self.path.as_deref(), &self.text).to_owned();

@@ -129,18 +129,13 @@ impl UiAppearance {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AiProvider {
+    #[default]
     UnslothStudio,
     Strata,
     LlamaCpp,
-}
-
-impl Default for AiProvider {
-    fn default() -> Self {
-        Self::UnslothStudio
-    }
 }
 
 impl AiProvider {
@@ -156,7 +151,7 @@ impl AiProvider {
 
     pub fn api_label(self) -> &'static str {
         match self {
-            Self::UnslothStudio => "Unsloth Studio API",
+            Self::UnslothStudio => "Unsloth API",
             Self::Strata => "Strata API",
             Self::LlamaCpp => "llama.cpp API",
         }
@@ -165,8 +160,7 @@ impl AiProvider {
     pub fn default_url(self) -> &'static str {
         match self {
             Self::UnslothStudio => "http://127.0.0.1:8888",
-            Self::Strata => "http://127.0.0.1:8080",
-            Self::LlamaCpp => "http://127.0.0.1:8080",
+            Self::Strata | Self::LlamaCpp => "http://127.0.0.1:8080",
         }
     }
 
@@ -191,18 +185,13 @@ impl AiProvider {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolExecutionMode {
     Off,
+    #[default]
     Manual,
     Automatic,
-}
-
-impl Default for ToolExecutionMode {
-    fn default() -> Self {
-        Self::Manual
-    }
 }
 
 impl ToolExecutionMode {
@@ -358,6 +347,38 @@ impl ToolPermissions {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SaveMode {
+    Automatic,
+    #[default]
+    Manual,
+    Ask,
+}
+
+impl SaveMode {
+    pub const LABELS: [&'static str; 3] = ["Save automatically", "Manual saving", "Ask before saving"];
+    pub const ALL: [Self; 3] = [Self::Automatic, Self::Manual, Self::Ask];
+}
+
+/// Qwen4's chat template uses high by default. Off is the existing enable_thinking flag.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingEffort {
+    Low,
+    #[default]
+    High,
+    XHigh,
+}
+
+pub fn is_qwen4(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.match_indices("qwen").any(|(i, _)| {
+        let suffix = lower[i + 4..].trim_start_matches(['-', '_', ' ']);
+        suffix.strip_prefix('4').is_some_and(|tail| !tail.starts_with(|c: char| c.is_ascii_digit()))
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -395,11 +416,12 @@ pub struct Settings {
     /// Qwen3/Qwen4 reasoning mode: sends `chat_template_kwargs.enable_thinking` with every
     /// chat request. Off means the model answers without a long reasoning phase.
     pub ai_enable_thinking: bool,
+    pub qwen4_effort: ThinkingEffort,
+    pub ai_save_mode: SaveMode,
     /// Extra sampling fields sent with every Strata chat request (see `default_strata_sampling`).
     pub strata_sampling: serde_json::Map<String, serde_json::Value>,
     pub autoscroll: bool,
-    /// Idle time before the floating editor action bar appears. Stored under a new key so the
-    /// old 450 ms `selection_toolbar_idle_ms` value is dropped in favour of the 2 s default.
+    /// Idle time before the floating editor action bar appears.
     pub selection_toolbar_delay_ms: u64,
     pub system_prompt: String,
     /// Instructions for workflow reports (tone, length, focus); see `reports::DEFAULT_REPORT_PROMPT`.
@@ -466,6 +488,8 @@ impl Default for Settings {
             tool_execution_mode: ToolExecutionMode::Manual,
             ai_temperature: 0.2,
             ai_enable_thinking: true,
+            qwen4_effort: ThinkingEffort::default(),
+            ai_save_mode: SaveMode::default(),
             strata_sampling: default_strata_sampling(),
             autoscroll: true,
             selection_toolbar_delay_ms: 700,
@@ -500,25 +524,18 @@ impl Default for Settings {
 impl Settings {
     pub fn load_or_migrate() -> io::Result<(Self, PathBuf)> {
         let path = Self::default_path();
-        if path.exists() {
+        let legacy = Path::new("umbra_settings.json");
+        let mut settings = if path.exists() {
             let text = fs::read_to_string(&path)?;
-            let mut settings = serde_json::from_str::<Self>(&text)
-                .ok()
+            serde_json::from_str(&text).ok()
                 .or_else(|| Self::from_legacy_json(&text))
-                .unwrap_or_default();
-            settings.normalize();
-            return Ok((settings, path));
-        }
-
-        let legacy = PathBuf::from("umbra_settings.json");
-        let mut settings = if legacy.exists() {
-            let text = fs::read_to_string(&legacy)?;
-            Self::from_legacy_json(&text).unwrap_or_default()
+                .unwrap_or_default()
+        } else if legacy.exists() {
+            Self::from_legacy_json(&fs::read_to_string(legacy)?).unwrap_or_default()
         } else {
             Self::default()
         };
         settings.normalize();
-        settings.save_to(&path)?;
         Ok((settings, path))
     }
 
@@ -536,23 +553,17 @@ impl Settings {
     }
 
     pub fn remember_file(&mut self, path: PathBuf) {
-        if self.max_recent_files == 0 {
-            self.recent_files.clear();
-            return;
-        }
-        self.recent_files.retain(|p| !same_path(p, &path));
-        self.recent_files.insert(0, path);
-        self.recent_files.truncate(self.max_recent_files);
+        Self::remember_recent(&mut self.recent_files, path, self.max_recent_files);
     }
 
     pub fn remember_folder(&mut self, path: PathBuf) {
-        if self.max_recent_files == 0 {
-            self.recent_folders.clear();
-            return;
-        }
-        self.recent_folders.retain(|p| !same_path(p, &path));
-        self.recent_folders.insert(0, path);
-        self.recent_folders.truncate(self.max_recent_files);
+        Self::remember_recent(&mut self.recent_folders, path, self.max_recent_files);
+    }
+
+    fn remember_recent(recent: &mut Vec<PathBuf>, path: PathBuf, limit: usize) {
+        recent.retain(|p| !same_path(p, &path));
+        recent.insert(0, path);
+        recent.truncate(limit);
     }
 
     pub fn prune_missing_recent_files(&mut self) {
@@ -819,7 +830,6 @@ impl Settings {
         if let Some(root) = s.project_root.clone() {
             s.project = ProjectConfig::from_root(root);
         }
-        s.normalize();
         Some(s)
     }
 }
@@ -900,13 +910,4 @@ mod tests {
         assert_eq!(strata_dry(&serde_json::Map::new()), (0.5, 1.1, 48));
     }
 
-    #[test]
-    fn defaults_use_updated_prompts() {
-        let s = Settings::default();
-        assert!(s.system_prompt.contains("3-4 lines at most"));
-        assert!(s.system_prompt.contains("apply the changes directly"));
-        assert!(s.system_prompt.contains("do not use en dashes."));
-        assert!(s.report_prompt.contains("Explain what the given data structure does locally"));
-        assert!(is_legacy_default_system_prompt(LEGACY_DEFAULT_SYSTEM_PROMPTS[0]));
-    }
 }

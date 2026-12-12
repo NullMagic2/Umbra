@@ -26,6 +26,8 @@ Options:
   --skip-tests   Skip running `cargo test` during the build.
   --skip-build   Package an already-built ./umbra-code-editor without rebuilding.
   -h, --help     Show this help message.
+
+Set DEB_VERSION to override the package version from Cargo.toml.
 EOF
             exit 0
             ;;
@@ -58,11 +60,13 @@ fi
 
 PKG_NAME="umbra-code-editor"
 VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$SCRIPT_DIR/Cargo.toml" | head -n 1)"
+VERSION="${DEB_VERSION:-$VERSION}"
 if [[ -z "$VERSION" ]]; then
     echo "Error: Could not determine version from Cargo.toml." >&2
     exit 1
 fi
 
+dpkg --validate-version "$VERSION"
 ARCH="$(dpkg --print-architecture)"
 OUT_DEB="$SCRIPT_DIR/${PKG_NAME}_${VERSION}_${ARCH}.deb"
 
@@ -92,6 +96,13 @@ install -m 0644 "$SCRIPT_DIR/resources/windows/umbra-icon.png" \
 install -m 0644 "$SCRIPT_DIR/README.md" \
     "$STAGE_DIR/usr/share/doc/${PKG_NAME}/README.md"
 
+install -m 0644 "$SCRIPT_DIR/LICENSE" "$STAGE_DIR/usr/share/doc/${PKG_NAME}/copyright"
+install -m 0644 "$SCRIPT_DIR/HexTk/COPYING" "$STAGE_DIR/usr/share/doc/${PKG_NAME}/HexTk-LGPL"
+install -m 0644 "$SCRIPT_DIR/HarfRust/LICENSE" "$STAGE_DIR/usr/share/doc/${PKG_NAME}/HarfRust-LICENSE"
+# Ship the exact sources so a user can modify HexTk and relink the static binary.
+tar --exclude=target --exclude=.git --exclude=HexTk/src/bin -czf "$STAGE_DIR/usr/share/doc/${PKG_NAME}/source.tar.gz" \
+    Cargo.toml Cargo.lock LICENSE src CodeGraph HexTk HarfRust bitflags build.sh build_deb.sh clean_build.sh resources README.md syntax_highlight_modules
+
 # Detect exact Ubuntu/Debian runtime shared-library dependencies from the compiled ELF binary.
 DEPENDS=""
 if command -v dpkg-shlibdeps >/dev/null 2>&1; then
@@ -108,7 +119,7 @@ EOF
 fi
 
 if [[ -z "$DEPENDS" ]]; then
-    DEPENDS="libgtk-3-0t64 | libgtk-3-0, libxkbcommon0, libwayland-client0, libx11-6, libxtst6, libsm6, libice6, libpng16-16t64 | libpng16-16, libjpeg8 | libjpeg62-turbo, libexpat1, libtiff6 | libtiff5, zlib1g, libstdc++6"
+    DEPENDS="libc6, libgcc-s1"
 fi
 
 INSTALLED_SIZE="$(du -sk "$STAGE_DIR/usr" | awk '{print $1}')"
@@ -120,11 +131,12 @@ Section: editors
 Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE}
-Depends: ${DEPENDS}, python3, libglib2.0-bin
+Depends: ${DEPENDS}, python3, libglib2.0-bin, fonts-dejavu-core
+Suggests: ffmpeg, xwayland
 Maintainer: Umbra Code Editor Maintainers <umbra@localhost>
-Description: Native Rust code editor with wxDragon UI and CodeGraph AI context
+Description: Native Rust code editor with HexTk UI and CodeGraph AI context
  Umbra Code Editor is a native desktop code editor written in Rust using
- wxDragon (wxWidgets + GTK3), CodeGraph structural indexing, Python-compatible
+ bundled HexTk (X11 and XWayland), CodeGraph structural indexing, Python-compatible
  syntax themes, and local AI coding assistant support for Unsloth Studio and
  Strata.
 EOF

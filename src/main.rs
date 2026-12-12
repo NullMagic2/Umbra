@@ -8,6 +8,7 @@ mod devtools;
 mod document;
 mod directory_access;
 mod editor_logic;
+mod model_changes;
 mod embeddings;
 mod gui_app;
 mod i18n;
@@ -28,7 +29,6 @@ mod web;
 use app::AppModel;
 use std::env;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 
 fn main() {
     let mut model = match AppModel::load() {
@@ -48,7 +48,7 @@ fn main() {
         }
     }
 
-    if let Err(e) = interface::run(Arc::new(Mutex::new(model))) {
+    if let Err(e) = interface::run(model) {
         eprintln!("Umbra interface failed: {e}");
     }
 }

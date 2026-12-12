@@ -1,0 +1,367 @@
+use super::*;
+use crate::settings;
+mod preferences;
+use tk::CheckButton;
+
+fn field(group: &WidgetBox, name: &str) -> Result<WidgetBox> {
+    let line = row();
+    label(&line, name, false)?
+        .widget()
+        .set_size_request(184, 32)?;
+    add(group, line.clone(), false)?;
+    Ok(line)
+}
+fn check(group: &WidgetBox, title: &str, on: bool) -> Result<CheckButton> {
+    let c = CheckButton::new(title);
+    c.button().set_xalign(0.)?;
+    c.set_active(on)?;
+    add(group, c.clone(), false)?;
+    Ok(c)
+}
+impl Ui {
+    fn entry(&self, line: &WidgetBox, value: &str) -> Result<Entry> {
+        let input = Entry::new(value)?;
+        input.set_clipboard_services(Some(tk::entry::EntryClipboardServices {
+            clipboard: self.clipboard.clipboard.clone(),
+            context: self.runtime.context(),
+        }))?;
+        add(line, input.clone(), true)?;
+        Ok(input)
+    }
+    pub(super) fn dialog(&mut self, title: &str, w: i32, h: i32) -> Result<(Window, WidgetBox)> {
+        let (dialog, root) = self.dialog_shell(title, w, h)?;
+        pad(&root, 18)?;
+        label(&root, title, false)?
+            .widget()
+            .set_name(Some("heading"))?;
+        Ok((dialog, root))
+    }
+    fn dialog_shell(&mut self, title: &str, w: i32, h: i32) -> Result<(Window, WidgetBox)> {
+        let dialog = Window::with_environment(&self.runtime.window_environment())?;
+        dialog.set_title(Some(title))?;
+        dialog.set_transient_for(Some(&self.window))?;
+        dialog.set_destroy_with_parent(true);
+        dialog.set_modal(true)?;
+        dialog.set_default_size(w, h)?;
+        let root = column();
+        dialog.set_child(Some(&OwnedWidget::new(root.clone())))?;
+        self.dialogs.push(dialog.clone());
+        Ok((dialog, root))
+    }
+    fn footer(
+        &self,
+        dialog: &Window,
+        root: &WidgetBox,
+        ok: &str,
+        apply: impl Fn() -> Result<Job> + 'static,
+    ) -> Result {
+        self.dialog_buttons(dialog, root, "Cancel", ok, apply)
+    }
+    fn dialog_buttons(
+        &self,
+        dialog: &Window,
+        root: &WidgetBox,
+        cancel: &str,
+        ok: &str,
+        apply: impl Fn() -> Result<Job> + 'static,
+    ) -> Result {
+        let line = row();
+        let error = label(&line, "", true)?;
+        let close = dialog.downgrade();
+        let cancel = button(&line, cancel, move || {
+            if let Some(w) = close.upgrade() {
+                w.widget().destroy();
+            }
+        })?;
+        let close = dialog.downgrade();
+        let tx = self.tx.clone();
+        let accept = button(&line, ok, move || match apply() {
+            Ok(job) => {
+                if let Some(w) = close.upgrade() {
+                    w.widget().destroy();
+                }
+                let _ = tx.send(job);
+            }
+            Err(e) => {
+                let _ = error.set_text(e.to_string());
+            }
+        })?;
+        if root.widget().name().as_deref() == Some("preferences") {
+            line.set_spacing(8)?;
+            line.widget()
+                .set_margins(tk::widget_layout::WidgetMargins {
+                    left: 2,
+                    right: 2,
+                    ..Default::default()
+                })?;
+            for b in [accept, cancel] {
+                panel::control(b, "compact", 85, None)?
+                    .widget()
+                    .set_size_request(85, 34)?;
+            }
+            if let Some(ok) = line.snapshot().children.last() {
+                line.reorder_child(ok.id, 1)?;
+            }
+        } else {
+            accept.widget().set_name(Some("primary"))?;
+        }
+        add(root, line, false)?;
+        dialog.widget().show_all()?;
+        dialog.widget().queue_draw()?;
+        if let Some(e) = dialog.take_native_error() {
+            return Err(Box::new(e));
+        }
+        Ok(())
+    }
+    pub(super) fn ask_save(
+        &mut self,
+        file: &str,
+        yes: impl FnOnce(&mut Ui) -> Result + Send + 'static,
+    ) -> Result {
+        self.confirm_with(
+            "Save changes to disk?",
+            self.message_view(&format!(
+                "{file}\nSaving includes any unsaved changes in this file."
+            ))?,
+            "Keep unsaved",
+            "Save now",
+            190,
+            yes,
+        )
+    }
+    pub(super) fn confirm(
+        &mut self,
+        title: &str,
+        text: &str,
+        yes: impl FnOnce(&mut Ui) -> Result + Send + 'static,
+    ) -> Result {
+        self.confirm_with(
+            title,
+            self.message_view(text)?,
+            "Cancel",
+            "Continue",
+            360,
+            yes,
+        )
+    }
+    fn message_view(&self, text: &str) -> Result<TextView> {
+        let view = text_view(&self.clipboard, false, false)?;
+        view.get_buffer().set_text(text)?;
+        Ok(view)
+    }
+    pub(super) fn confirm_with(
+        &mut self,
+        title: &str,
+        view: TextView,
+        cancel: &str,
+        ok: &str,
+        height: i32,
+        yes: impl FnOnce(&mut Ui) -> Result + Send + 'static,
+    ) -> Result {
+        let (w, root) = self.dialog(title, if view.get_monospace() { 790 } else { 620 }, height)?;
+        add(&root, scrolled(view)?, true)?;
+        let job = std::cell::RefCell::new(Some(Box::new(yes) as Job));
+        self.dialog_buttons(&w, &root, cancel, ok, move || {
+            job.borrow_mut()
+                .take()
+                .ok_or_else(|| "Already handled".into())
+        })
+    }
+    pub(super) fn path_dialog(&mut self, title: &'static str) -> Result {
+        let (w, root) = self.dialog(title, 670, 174)?;
+        let path = self.folder.join("");
+        let entry = self.entry(&root, &path.to_string_lossy())?;
+        let focus = entry.clone();
+        label(
+            &root,
+            "Enter a path relative to the current folder, or an absolute path.",
+            true,
+        )?;
+        self.footer(
+            &w,
+            &root,
+            if title.starts_with("Save") {
+                "Save"
+            } else {
+                "Open"
+            },
+            move || {
+                let input = entry.get_text()?;
+                if input.trim().is_empty() {
+                    return Err("Enter a path".into());
+                }
+                Ok(Box::new(move |ui| {
+                    let path = ui.folder.join(input.trim());
+                    match title {
+                        "Open project" if !path.extension().is_some_and(|s| s == "umbra") => {
+                            Err("Choose an .umbra project".into())
+                        }
+                        "Save project as" => {
+                            let path = path.with_extension("umbra");
+                            if path.exists() {
+                                ui.confirm(
+                                    "Replace project?",
+                                    &path.display().to_string(),
+                                    move |ui| Ok(ui.model.save_umbra_project(&path)?),
+                                )
+                            } else {
+                                Ok(ui.model.save_umbra_project(&path)?)
+                            }
+                        }
+                        "Save as" if path.exists() => {
+                            ui.confirm("Replace file?", &path.display().to_string(), move |ui| {
+                                ui.save_as(path)
+                            })
+                        }
+                        "Save as" => ui.save_as(path),
+                        "Attach image" => {
+                            ui.images.push(ImageAttachment::from_file(&path)?);
+                            ui.update_model()?;
+                            Ok(())
+                        }
+                        "Open folder" if !path.is_dir() => Err("Choose a folder".into()),
+                        _ => ui.open(&path),
+                    }
+                }))
+            },
+        )?;
+        w.set_focus(Some(&OwnedWidget::new(focus)))?;
+        Ok(())
+    }
+    fn save_as(&mut self, path: PathBuf) -> Result {
+        self.model.save_active_as(path)?;
+        self.clear_saved_marks()?;
+        self.refresh_files()?;
+        self.load_tab()
+    }
+    pub(super) fn goto_line(&mut self) -> Result {
+        let (w, root) = self.dialog("Go to line", 400, 160)?;
+        let input = self.entry(&field(&root, "Line number")?, "")?;
+        let focus = input.clone();
+        self.footer(&w, &root, "Go", move || {
+            let number = input.get_text()?.trim().parse::<usize>()?;
+            Ok(Box::new(move |ui| {
+                let buf = ui.editor.get_buffer();
+                if number == 0 || number > buf.line_count() {
+                    return Err("Line outside document".into());
+                }
+                let pos = buf.iter_at_line(number - 1);
+                buf.place_cursor(pos)?;
+                ui.editor.scroll_to_iter(pos, 0.05, true, 0., 0.4)?;
+                Ok(())
+            }))
+        })?;
+        w.set_focus(Some(&OwnedWidget::new(focus)))?;
+        Ok(())
+    }
+    pub(super) fn find_dialog(&mut self) -> Result {
+        let (w, root) = self.dialog("Find and replace", 580, 272)?;
+        let needle = self.entry(
+            &field(&root, "Find")?,
+            &self.selection().unwrap_or_default(),
+        )?;
+        let replacement = self.entry(&field(&root, "Replace with")?, "")?;
+        let tx = self.tx.clone();
+        let flags = row();
+        let case = check(&flags, "Match case", false)?;
+        let word = check(&flags, "Whole word", false)?;
+        let regex = check(&flags, "Regex", false)?;
+        add(&root, flags, false)?;
+        let options = move || crate::app::FindOptions {
+            case_sensitive: case.is_active(),
+            regex: regex.is_active(),
+            whole_word: word.is_active(),
+        };
+        let find_options = options.clone();
+        let search = needle.clone();
+        button(&root, "Find next", move || {
+            let n = search.get_text().unwrap_or_default();
+            let opts = find_options();
+            let _ = tx.send(Box::new(move |ui| ui.find(&n, opts)));
+        })?;
+        self.footer(&w, &root, "Replace all", move || {
+            let n = needle.get_text()?;
+            let r = replacement.get_text()?;
+            let opts = options();
+            if n.is_empty() {
+                return Err("Enter text to find".into());
+            }
+            Ok(Box::new(move |ui| {
+                let doc = ui.model.active_document().unwrap();
+                ui.history
+                    .entry(doc.id)
+                    .or_default()
+                    .push(doc.text.clone(), doc.model_changes.clone());
+                let count = ui.model.replace_all(&n, &r, opts)?;
+                ui.load_tab()?;
+                ui.status(format!("Replaced {count} matches"));
+                Ok(())
+            }))
+        })
+    }
+    pub(super) fn documents_dialog(&mut self) -> Result {
+        let (w, root) = self.dialog("Documents", 700, 420)?;
+        let kb = &self.model.settings.knowledge_base;
+        let url = self.entry(&field(&root, "Chroma URL")?, &kb.chroma_url)?;
+        let collection = self.entry(&field(&root, "Collection")?, &kb.collection_name)?;
+        let embeddings = self.entry(&field(&root, "Embedding URL")?, &kb.embedding_url)?;
+        let model = self.entry(&field(&root, "Embedding model")?, &kb.embedding_model)?;
+        let key = self.entry(&field(&root, "Embedding API key")?, &kb.embedding_api_key)?;
+        key.set_visibility(false);
+        let sources = text_view(&self.clipboard, false, true)?;
+        label(
+            &root,
+            "Document files and folders, one path per line",
+            false,
+        )?;
+        let buf = sources.get_buffer();
+        buf.set_text(
+            &kb.resources
+                .iter()
+                .map(|r| r.path.display().to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+        add(&root, scrolled(sources)?, true)?;
+        self.footer(&w, &root, "Save", move || {
+            let paths = buf
+                .text()
+                .lines()
+                .filter(|p| !p.trim().is_empty())
+                .map(PathBuf::from)
+                .collect::<Vec<_>>();
+            let (url, collection, embeddings, model, key) = (
+                url.get_text()?,
+                collection.get_text()?,
+                embeddings.get_text()?,
+                model.get_text()?,
+                key.get_text()?,
+            );
+            Ok(Box::new(move |ui| {
+                let kb = &mut ui.model.settings.knowledge_base;
+                kb.chroma_url = url;
+                kb.collection_name = collection;
+                kb.embedding_url = embeddings;
+                kb.embedding_model = model;
+                kb.embedding_api_key = key;
+                kb.resources = paths
+                    .into_iter()
+                    .map(|path| {
+                        kb.resources
+                            .iter()
+                            .find(|r| r.path == path)
+                            .cloned()
+                            .unwrap_or_else(|| settings::KnowledgeResource {
+                                is_folder: path.is_dir(),
+                                path,
+                                ..Default::default()
+                            })
+                    })
+                    .collect();
+                Ok(ui.model.save_settings()?)
+            }))
+        })?;
+        w.widget().show_all()?;
+        Ok(())
+    }
+}

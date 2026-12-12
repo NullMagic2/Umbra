@@ -1,15 +1,17 @@
 [package]
 name = "umbra-code-editor"
-version = "0.7.6"
+version = "0.7.7"
 edition = "2024"
-description = "Native Rust port of Umbra Code Editor with wxDragon UI and CodeGraph-powered agent context"
+description = "Native Rust port of Umbra Code Editor with HexTk UI and CodeGraph-powered agent context"
 license = "MIT"
 
 [dependencies]
 codegraph = { path = "CodeGraph" }
-wxdragon = { version = "0.9.25", default-features = false, features = ["stc", "richtext", "webview"] }
+
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 regex = "1"
+similar = "2.7"
+base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -17,10 +19,19 @@ encoding_rs = "0.8"
 # Decodes attached PNG/JPEG images for the AI panel thumbnails.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+hex-toolkit = { path = "HexTk" }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+wxdragon = { version = "0.9.25", default-features = false, features = ["stc", "richtext", "webview"] }
+
 [profile.release]
-lto = "thin"
-codegen-units = 1
+lto = false
+codegen-units = 16
 strip = "symbols"
 
 [dev-dependencies]
 tempfile = "3"
+
+[patch.crates-io]
+harfrust = { path = "HarfRust" }

@@ -104,7 +104,7 @@ fn en(key: &'static str) -> &'static str {
         "agent.refresh" => "&Refresh AI Models\tF5",
         "agent.load_model" => "&Load Model",
         "agent.stop_model" => "&Stop Model",
-        "agent.clear" => "Clear &Conversation",
+        "agent.clear" => "Clear",
         "agent.explain" => "Explain",
         "tree.explain" => "Explain",
         "tree.refactor" => "Refactor",

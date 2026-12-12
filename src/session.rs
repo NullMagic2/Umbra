@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
 use std::{env, fs, io, thread};
 
@@ -21,8 +21,10 @@ pub struct SessionTab {
 pub struct SessionState {
     pub tabs: Vec<SessionTab>,
     pub active_index: usize,
-    // Legacy fields preserved for smooth upgrade from 0.4.x sessions.
+    // Read older sessions, but only write the ordered tab list.
+    #[serde(skip_serializing)]
     pub open_files: Vec<PathBuf>,
+    #[serde(skip_serializing)]
     pub active_file: Option<PathBuf>,
 }
 
@@ -86,8 +88,7 @@ pub fn save_session(documents: &[EditorDocument], active: usize) -> io::Result<(
     let state = SessionState {
         tabs,
         active_index: active.min(documents.len().saturating_sub(1)),
-        open_files: documents.iter().filter_map(|d| d.path.clone()).collect(),
-        active_file: documents.get(active).and_then(|d| d.path.clone()),
+        ..SessionState::default()
     };
     let path = session_path();
     if let Some(parent) = path.parent() {
@@ -120,8 +121,8 @@ enum RecoveryCmd {
     Flush(Sender<()>),
 }
 
-fn recovery_sender() -> &'static Mutex<Sender<RecoveryCmd>> {
-    static WRITER: OnceLock<Mutex<Sender<RecoveryCmd>>> = OnceLock::new();
+fn recovery_sender() -> &'static Sender<RecoveryCmd> {
+    static WRITER: OnceLock<Sender<RecoveryCmd>> = OnceLock::new();
     WRITER.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<RecoveryCmd>();
         let _ = thread::Builder::new().name("umbra-recovery".into()).spawn(move || {
@@ -161,7 +162,7 @@ fn recovery_sender() -> &'static Mutex<Sender<RecoveryCmd>> {
                 }
             }
         });
-        Mutex::new(tx)
+        tx
     })
 }
 
@@ -197,41 +198,34 @@ pub fn write_recovery(document: &EditorDocument) -> io::Result<()> {
     if !document.dirty {
         return Ok(());
     }
-    if let Ok(tx) = recovery_sender().lock() {
-        let _ = tx.send(RecoveryCmd::Write {
-            dir: recovery_dir(),
-            id: document.id,
-            path: document.path.clone(),
-            language: document.language.clone(),
-            text: document.text.clone(),
-        });
-    }
-    Ok(())
+    recovery_sender().send(RecoveryCmd::Write {
+        dir: recovery_dir(),
+        id: document.id,
+        path: document.path.clone(),
+        language: document.language.clone(),
+        text: document.text.clone(),
+    }).map_err(io::Error::other)
 }
 
 pub fn clear_recovery(id: u64) -> io::Result<()> {
-    if let Ok(tx) = recovery_sender().lock() {
-        let _ = tx.send(RecoveryCmd::Clear {
-            dir: recovery_dir(),
-            id,
-        });
-    }
-    Ok(())
+    recovery_sender().send(RecoveryCmd::Clear { dir: recovery_dir(), id })
+        .map_err(io::Error::other)
 }
 
 pub fn flush_recovery() {
-    if let Ok(tx) = recovery_sender().lock() {
-        let (ack_tx, ack_rx) = mpsc::channel();
-        if tx.send(RecoveryCmd::Flush(ack_tx)).is_ok() {
-            let _ = ack_rx.recv_timeout(Duration::from_secs(2));
-        }
+    let (ack_tx, ack_rx) = mpsc::channel();
+    if recovery_sender().send(RecoveryCmd::Flush(ack_tx)).is_ok() {
+        let _ = ack_rx.recv_timeout(Duration::from_secs(2));
     }
 }
 
 pub fn read_recovery_by_id(id: u64) -> Option<(Option<PathBuf>, String, String)> {
     let path = recovery_dir().join(format!("{id}.recovery"));
-    let raw = fs::read_to_string(path).ok()?;
-    let (header, body) = raw.split_once('\n').unwrap_or(("{}", raw.as_str()));
+    Some(parse_recovery(&fs::read_to_string(path).ok()?))
+}
+
+fn parse_recovery(raw: &str) -> (Option<PathBuf>, String, String) {
+    let (header, body) = raw.split_once('\n').unwrap_or(("{}", raw));
     let val = serde_json::from_str::<serde_json::Value>(header).ok();
     let doc_path = val
         .as_ref()
@@ -241,7 +235,7 @@ pub fn read_recovery_by_id(id: u64) -> Option<(Option<PathBuf>, String, String)>
         .and_then(|v| v.get("language").and_then(|l| l.as_str()))
         .unwrap_or("Plain Text")
         .to_owned();
-    Some((doc_path, language, body.to_owned()))
+    (doc_path, language, body.to_owned())
 }
 
 pub fn scan_recovery() -> io::Result<Vec<(Option<PathBuf>, String)>> {
@@ -256,12 +250,8 @@ pub fn scan_recovery() -> io::Result<Vec<(Option<PathBuf>, String)>> {
         if !entry.file_type()?.is_file() {
             continue;
         }
-        let raw = fs::read_to_string(entry.path())?;
-        let (header, body) = raw.split_once('\n').unwrap_or(("{}", raw.as_str()));
-        let path = serde_json::from_str::<serde_json::Value>(header)
-            .ok()
-            .and_then(|v| v.get("path").and_then(|p| p.as_str()).map(PathBuf::from));
-        out.push((path, body.to_owned()));
+        let (path, _, body) = parse_recovery(&fs::read_to_string(entry.path())?);
+        out.push((path, body));
     }
     Ok(out)
 }
@@ -278,6 +268,13 @@ mod tests {
     }
 
     #[test]
+    fn old_sessions_still_open() {
+        let state: SessionState = serde_json::from_str(r#"{"open_files":["notes.rs"],"active_file":"notes.rs"}"#).unwrap();
+        assert_eq!(state.open_files, [PathBuf::from("notes.rs")]);
+        assert_eq!(state.active_file.as_deref(), Some(Path::new("notes.rs")));
+    }
+
+    #[test]
     fn session_restores_ordered_untitled_and_saved_tabs() {
         let mut d1 = EditorDocument::untitled(101);
         d1.set_manual_language("Rust".into());
@@ -288,6 +285,9 @@ mod tests {
         flush_recovery();
 
         let loaded = load_session().unwrap();
+        let saved = serde_json::to_value(&loaded).unwrap();
+        assert!(saved.get("open_files").is_none());
+        assert!(saved.get("active_file").is_none());
         assert_eq!(loaded.tabs.len(), 2);
         assert_eq!(loaded.active_index, 1);
         assert_eq!(loaded.tabs[0].language, "Rust");
