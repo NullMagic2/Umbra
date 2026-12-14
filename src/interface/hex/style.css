@@ -84,6 +84,7 @@ scrollbar:hover slider { background-color: #687789; }
 #selectionBar button:active { background-color: #315894; }
 treeview { background-color: #ffffff; color: #212529; }
 treeview:selected { background-color: #bfd6fb; color: #10274a; }
+placessidebar scrolledwindow, placessidebar viewport, #pathBar, #pathBar viewport { background-color: transparent; }
 placessidebar button { background-color: transparent; border: 0; padding: 6px 10px; }
 placessidebar button:hover { background-color: #dfebfb; }
 placessidebar button:selected { background-color: #bfd6fb; }

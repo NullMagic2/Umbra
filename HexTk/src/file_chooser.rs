@@ -853,7 +853,9 @@ struct ChooserInner {
     rows: WidgetBox,
     view: FileListView,
     menu: FileContextMenu,
+    path_scroll: crate::scrolled_window::ScrolledWindow,
     path_box: WidgetBox,
+    path_scroll_to_end: Cell<bool>,
     choices_box: WidgetBox,
     preview_box: WidgetBox,
     preview_body: WidgetBox,
@@ -1072,6 +1074,8 @@ impl FileListView {
         tree.set_enable_search(false);
         tree.widget().set_visible(true)?;
         let scrolled = crate::scrolled_window::ScrolledWindow::new().map_err(component)?;
+        scrolled.set_min_content_width(360).map_err(component)?;
+        scrolled.set_min_content_height(220).map_err(component)?;
         scrolled
             .set_child(Some(OwnedWidget::new(tree.clone())))
             .map_err(component)?;
@@ -1138,11 +1142,27 @@ impl FileChooser {
         let filter_combo = crate::combo_box::ComboBoxText::new().map_err(component)?;
         let sidebar =
             crate::places_sidebar::PlacesSidebar::new(Default::default()).map_err(component)?;
+        let path_scroll = crate::scrolled_window::ScrolledWindow::new().map_err(component)?;
+        path_scroll
+            .set_policies(crate::scrolled_window::ScrolledWindowPolicies {
+                horizontal: crate::scrolled_window::ScrolledWindowPolicy::External,
+                vertical: crate::scrolled_window::ScrolledWindowPolicy::Never,
+            })
+            .map_err(component)?;
+        path_scroll.set_min_content_width(120).map_err(component)?;
+        path_scroll
+            .set_propagate_natural_height(true)
+            .map_err(component)?;
+        let _ = path_scroll.widget().set_name(Some("pathBar"));
+        path_box.widget().set_visible(true)?;
+        path_scroll
+            .set_child(Some(OwnedWidget::new(path_box.clone())))
+            .map_err(component)?;
         let paned = crate::paned::Paned::new(crate::widget_layout::WidgetLayoutAxis::Horizontal);
         pack_visible(
             &header,
             &[
-                (OwnedWidget::new(path_box.clone()), true),
+                (OwnedWidget::new(path_scroll.clone()), true),
                 (OwnedWidget::new(location_entry.clone()), true),
                 (OwnedWidget::new(search_entry.clone()), true),
                 (OwnedWidget::new(new_folder.body.clone()), false),
@@ -1249,7 +1269,9 @@ impl FileChooser {
             rows,
             view,
             menu,
+            path_scroll: path_scroll.clone(),
             path_box,
+            path_scroll_to_end: Cell::new(false),
             choices_box,
             preview_box,
             preview_body,
@@ -1313,6 +1335,17 @@ impl FileChooser {
         chooser.install_context_menu()?;
         chooser.install_sidebar()?;
         chooser.watch_places()?;
+        let weak_path = chooser.downgrade();
+        let hadj = chooser.0.path_scroll.hadjustment();
+        hadj.connect_changed(move |snap| {
+            let Some(chooser) = weak_path.upgrade() else {
+                return;
+            };
+            if chooser.0.path_scroll_to_end.replace(false) {
+                let end = (snap.upper - snap.page_size).max(snap.lower);
+                let _ = chooser.0.path_scroll.hadjustment().set_value(end);
+            }
+        });
         let weak = chooser.downgrade();
         let id = chooser.0.filter_combo.connect_changed(move |_| {
             let Some(chooser) = weak.upgrade().filter(|c| !c.0.syncing_filter.get()) else {
@@ -3107,10 +3140,9 @@ impl FileChooser {
             .search_entry
             .widget()
             .set_visible(mode == FileChooserOperationMode::Search)?;
-        self.0
-            .path_box
-            .widget()
-            .set_visible(browse && (!location_visible || saving))?;
+        let show_path = browse && (!location_visible || saving);
+        self.0.path_scroll.widget().set_visible(show_path)?;
+        self.0.path_box.widget().set_visible(show_path)?;
         self.0
             .location_entry
             .widget()
@@ -3568,6 +3600,12 @@ impl FileChooser {
             })?;
             self.0.path_buttons.borrow_mut().push(entry);
         }
+        // Keep the deepest (current) folder segments visible when a path overflows horizontally.
+        self.0.path_scroll_to_end.set(true);
+        let hadj = self.0.path_scroll.hadjustment();
+        let snap = hadj.snapshot();
+        let end = (snap.upper - snap.page_size).max(snap.lower);
+        let _ = hadj.set_value(end);
         Ok(())
     }
 }
@@ -4982,6 +5020,10 @@ impl FileChooserDialog {
             .window()
             .widget()
             .set_constructed_type("GtkFileChooserDialog", "window");
+        dialog
+            .window()
+            .set_default_size(1020, 640)
+            .map_err(|error| FileChooserError::Window(format!("{error:?}")))?;
         dialog.add_buttons(buttons)?;
         dialog
             .window()

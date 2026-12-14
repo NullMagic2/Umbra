@@ -554,4 +554,90 @@ mod tests {
         assert_eq!(surface.dimensions().height(), 80);
         assert!(!surface.pixels().is_empty());
     }
+
+    #[test]
+    fn file_chooser_dialog_layout_fits_action_bar_and_deep_paths() {
+        use crate::dialog::ResponseId;
+        use crate::file_chooser::{
+            FileChooserAction, FileChooserDesktopSettings, FileChooserNative,
+        };
+        use crate::file_filter::FilterMimeDatabase;
+        use crate::widget_layout::WidgetMargins;
+
+        let ctx = crate::context::MainContext::new();
+        let wenv = WindowEnvironment::new();
+        let parent = Window::with_environment(&wenv).unwrap();
+        let native = FileChooserNative::with_desktop(
+            Some("Open folder"),
+            Some(&parent),
+            FileChooserAction::SelectFolder,
+            ctx,
+            FilterMimeDatabase::new(),
+            FileChooserDesktopSettings::default(),
+        )
+        .unwrap();
+        native.set_accept_label(Some("Select folder"));
+        native.set_cancel_label(Some("Cancel"));
+        let window = native.fallback_dialog().window();
+        window.set_default_size(880, 570).unwrap();
+        let dialog = native.fallback_dialog().dialog();
+        dialog
+            .get_vbox()
+            .widget()
+            .set_margins(WidgetMargins {
+                left: 10,
+                right: 10,
+                top: 10,
+                bottom: 10,
+            })
+            .unwrap();
+        // Simulate navigating to a deep 9-segment path.
+        let deep = std::path::PathBuf::from(
+            "/media/x/Novo_volume/Work/Programming/Rust/Archbuilder/src",
+        );
+        let _ = native.set_current_folder(&deep);
+        window.widget().show().unwrap();
+        let (min_req, _nat_req) = window.widget().get_preferred_size().unwrap();
+        assert!(
+            min_req.width <= 750,
+            "deep path bar must not inflate FileChooserDialog minimum width: {}",
+            min_req.width
+        );
+        assert!(
+            min_req.height <= 500,
+            "PlacesSidebar must scroll instead of inflating FileChooserDialog minimum height: {}",
+            min_req.height
+        );
+        let alloc_w = 1080.max(min_req.width);
+        let alloc_h = 680.max(min_req.height);
+        window
+            .widget()
+            .size_allocate(crate::GdkRectangle {
+                x: 0,
+                y: 0,
+                width: alloc_w,
+                height: alloc_h,
+            })
+            .unwrap();
+        let actions_a = dialog.get_action_area().widget().allocation();
+        let accept = dialog.get_widget_for_response(ResponseId::ACCEPT).unwrap();
+        let cancel = dialog.get_widget_for_response(ResponseId::CANCEL).unwrap();
+        assert!(accept.widget_state().is_visible());
+        assert!(cancel.widget_state().is_visible());
+        assert!(actions_a.height >= 27);
+        assert!(
+            actions_a.y + actions_a.height <= alloc_h,
+            "action bar ({:?}) must stay inside dialog height {}",
+            actions_a,
+            alloc_h
+        );
+        assert!(
+            accept.widget_state().allocation().y + accept.widget_state().allocation().height
+                <= alloc_h
+        );
+        assert!(
+            cancel.widget_state().allocation().y + cancel.widget_state().allocation().height
+                <= alloc_h
+        );
+    }
 }

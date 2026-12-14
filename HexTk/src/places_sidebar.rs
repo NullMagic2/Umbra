@@ -344,6 +344,7 @@ struct DropTargets {
 
 struct PlacesInner {
     root: WidgetBox,
+    scroller: crate::scrolled_window::ScrolledWindow,
     state: RefCell<PlacesState>,
     rows: RefCell<Vec<PlaceRow>>,
     notifications: Signal<PlacesNotification>,
@@ -371,9 +372,29 @@ impl WidgetObject for PlacesSidebar {
 
 impl PlacesSidebar {
     pub fn new(catalog: PlacesCatalog) -> Result<Self, PlacesError> {
+        use crate::scrolled_window::{
+            ScrolledWindow, ScrolledWindowPolicies, ScrolledWindowPolicy,
+        };
         validate_catalog(&catalog)?;
+        let root = WidgetBox::new(BoxOrientation::Vertical, 0);
+        let scroller = ScrolledWindow::new().map_err(|_| PlacesError::Widget(WidgetError::HierarchyUnavailable))?;
+        scroller
+            .set_policies(ScrolledWindowPolicies {
+                horizontal: ScrolledWindowPolicy::Never,
+                vertical: ScrolledWindowPolicy::Automatic,
+            })
+            .map_err(|_| PlacesError::Widget(WidgetError::HierarchyUnavailable))?;
+        scroller
+            .set_propagate_natural_width(true)
+            .map_err(|_| PlacesError::Widget(WidgetError::HierarchyUnavailable))?;
+        scroller
+            .set_min_content_height(180)
+            .map_err(|_| PlacesError::Widget(WidgetError::HierarchyUnavailable))?;
+        scroller.widget().set_visible(true)?;
+        root.pack_start(OwnedWidget::new(scroller.clone()), true, true, 0)?;
         let sidebar = Self(Rc::new(PlacesInner {
-            root: WidgetBox::new(BoxOrientation::Vertical, 0),
+            root,
+            scroller,
             state: RefCell::new(PlacesState {
                 catalog,
                 shortcuts: Vec::new(),
@@ -774,13 +795,12 @@ impl PlacesSidebar {
                 button,
             });
         }
-        // GTK's sidebar list starts at the top; the new rows replace the previous ones there.
-        for child in self.0.root.snapshot().children {
-            self.0.root.remove(child.id)?;
-        }
+        // GTK's PlacesSidebar is a ScrolledWindow so long bookmark/mount lists scroll instead of
+        // expanding the parent dialog's minimum height past the viewport.
         self.0
-            .root
-            .pack_start(OwnedWidget::new(body), false, true, 0)?;
+            .scroller
+            .set_child(Some(OwnedWidget::new(body)))
+            .map_err(|_| PlacesError::Widget(WidgetError::HierarchyUnavailable))?;
         self.0.rows.replace(rows);
         Ok(())
     }

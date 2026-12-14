@@ -64,7 +64,7 @@ impl Picker {
         }));
         native.set_cancel_label(Some("Cancel"));
         let window = native.fallback_dialog().window();
-        window.set_default_size(880, 570)?;
+        window.set_default_size(1080, 680)?;
         window.set_destroy_with_parent(true);
         let chooser = native.chooser();
         let dialog = native.fallback_dialog().dialog();

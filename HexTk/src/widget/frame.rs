@@ -3278,7 +3278,7 @@ impl WidgetState {
                 (gpu_2d.is_none() && clip.rectangles().len() > 1).then(|| Rc::new(clip.clone())),
             )
         };
-        if !self.is_toplevel() && target.get_background_pattern().is_none() {
+        if target.get_background_pattern().is_none() {
             self.sync_window_background_from_css(&target);
         }
         let clear_bg = if target.get_background_pattern().is_some()
