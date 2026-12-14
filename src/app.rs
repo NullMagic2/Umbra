@@ -589,10 +589,168 @@ impl AppModel {
             self.settings.ai_temperature,
         )?;
         client.qwen4_effort = self.settings.qwen4_effort;
+        client = client.with_compaction(crate::compaction::CompactionConfig {
+            enabled: self.settings.auto_compact,
+            every_k_tokens: self.settings.compact_every_k_tokens,
+            keep_recent_turns: self.settings.compact_keep_recent_turns,
+        });
         if self.settings.ai_provider == AiProvider::Strata {
             client = client.with_request_overrides(self.settings.strata_sampling.clone());
         }
         Ok(client.with_enable_thinking(self.settings.ai_enable_thinking))
+    }
+
+    /// Resolves an `edit_module` or `compile`/`debug` target from a file path or CodeGraph module name,
+    /// reusing any open tab's canonical path so no duplicate tab opens.
+    pub fn resolve_edit_target(&self, module: &str) -> Result<PathBuf, String> {
+        let cwd = self.tool_working_directory();
+        let path = crate::tools::resolve_tool_path(module, cwd.as_deref());
+        let found = if path.is_file() || self.open_index(&path).is_some() {
+            path
+        } else {
+            let snap = self.graph.snapshot();
+            let key = snap
+                .resolve_module_name(module)
+                .map_err(|_| format!("Unknown module or path: {module}"))?;
+            let p = snap
+                .module_path(&key)
+                .map(PathBuf::from)
+                .ok_or_else(|| format!("module `{module}` has no file"))?;
+            if p.is_absolute() {
+                p
+            } else if let Some(r) = cwd.as_ref().filter(|r| r.join(&p).is_file()) {
+                r.join(&p)
+            } else {
+                std::env::current_dir().map(|d| d.join(&p)).unwrap_or(p)
+            }
+        };
+        let canon = std::fs::canonicalize(&found).unwrap_or_else(|_| found.clone());
+        let open = self.documents.iter().filter_map(|d| d.path.clone()).find(|p| {
+            std::fs::canonicalize(p).map(|c| c == canon).unwrap_or(false)
+        });
+        Ok(open.unwrap_or(canon))
+    }
+
+    /// Current text of `path`: the open editor buffer if open, else the file on disk.
+    pub fn current_file_text(&self, path: &Path) -> Result<String, String> {
+        if let Some(i) = self.open_index(path) {
+            return Ok(self.documents[i].text.clone());
+        }
+        EditorDocument::open(0, path)
+            .map(|d| d.text)
+            .map_err(|e| format!("could not read {}: {e}", path.display()))
+    }
+
+    /// Resolves `(target_path, scope_dir, effective_project_root)` for `PrepareBuild`.
+    pub fn resolve_build_scope(
+        &self,
+        target: Option<&str>,
+    ) -> Result<(PathBuf, PathBuf, Option<PathBuf>), String> {
+        let root = self.tool_working_directory();
+        let active = self.active_document().and_then(|d| d.path.clone());
+        let path = match crate::devtools::normalize_build_target(target) {
+            None => root
+                .clone()
+                .or(active)
+                .ok_or_else(|| {
+                    "No project folder or saved file is open; pass `target` or `code`.".to_owned()
+                })?,
+            Some(t) => {
+                let candidate = crate::tools::resolve_tool_path(t, root.as_deref());
+                if candidate.is_dir() {
+                    candidate
+                } else {
+                    self.resolve_edit_target(t)?
+                }
+            }
+        };
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        let detected = crate::devtools::detect_project(&path, root.as_deref());
+        let scope = match (&root, &detected) {
+            (Some(r), _) if path.starts_with(std::fs::canonicalize(r).unwrap_or_else(|_| r.clone())) => {
+                r.clone()
+            }
+            (_, Some(proj)) => proj.root.clone(),
+            _ if path.is_dir() => path.clone(),
+            _ => path.parent().map(PathBuf::from).unwrap_or_else(|| path.clone()),
+        };
+        let scope = std::fs::canonicalize(&scope).unwrap_or(scope);
+        let effective_root = root.or_else(|| detected.map(|p| p.root));
+        Ok((path, scope, effective_root))
+    }
+
+    /// Saves all dirty open tabs inside `scope` and returns `(saved_paths, updated_tab_titles)`.
+    pub fn save_dirty_in_scope(
+        &mut self,
+        scope: &Path,
+    ) -> Result<(Vec<PathBuf>, Vec<(usize, String)>), String> {
+        let mut saved = Vec::new();
+        let mut updated = Vec::new();
+        for i in 0..self.documents.len() {
+            let inside = self.documents[i].dirty
+                && self.documents[i].path.as_ref().is_some_and(|p| {
+                    crate::directory_access::contains(scope, p)
+                        || std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()).starts_with(scope)
+                });
+            if inside {
+                let p = self.save_document_at(i).map_err(|e| e.to_string())?;
+                saved.push(p);
+                updated.push((i, self.documents[i].display_name()));
+            }
+        }
+        Ok((saved, updated))
+    }
+
+    /// Formats a line-numbered context snippet around an edited range for `edit_module` responses.
+    pub fn format_edit_preview(text: &str, start_line: usize, inserted_lines: usize) -> String {
+        let lines: Vec<&str> = text.lines().collect();
+        let from = start_line.saturating_sub(3);
+        let to = (start_line + inserted_lines + 2).min(lines.len()).min(from + 80);
+        lines[from.min(to)..to]
+            .iter()
+            .enumerate()
+            .map(|(i, l)| format!("{:>5} | {l}", from + i + 1))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Builds an `EditorAgentContext` from the current editor state, shared by both frontends.
+    pub fn build_agent_context(
+        &self,
+        selected_text: Option<String>,
+        report_dir: Option<PathBuf>,
+    ) -> crate::agent::EditorAgentContext {
+        let mut settings = self.settings.clone();
+        settings.system_prompt = settings.effective_system_prompt().to_owned();
+        let active = self.active_document();
+        let cwd = self.tool_working_directory();
+        crate::agent::EditorAgentContext {
+            working_directory: cwd.clone(),
+            project_roots: self
+                .project_folders()
+                .into_iter()
+                .map(|p| std::path::absolute(&p).unwrap_or(p))
+                .collect(),
+            approved_directories: self.saved_tool_directories(),
+            open_files: self
+                .documents
+                .iter()
+                .filter_map(|d| d.path.as_ref())
+                .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()))
+                .collect(),
+            active_module: self.active_module_name(),
+            active_file_path: active.and_then(|d| {
+                d.path
+                    .as_ref()
+                    .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()).display().to_string())
+            }),
+            active_file_text: active.map(|d| d.text.clone()),
+            active_language: active.map(|d| d.language.clone()),
+            selected_text,
+            project_key: Some(settings.active_project_key()),
+            report_dir: report_dir.or_else(|| cwd.as_deref().map(crate::reports::reports_dir)),
+            settings,
+        }
     }
 
     pub fn find_all(&self, needle: &str, options: FindOptions) -> Result<Vec<TextMatch>, AppError> {

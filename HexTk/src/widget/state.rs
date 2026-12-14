@@ -553,7 +553,12 @@ impl WidgetState {
     }
 
     pub(super) fn refresh_css_opacity(&self) -> Result<bool, WidgetStyleError> {
-        let opacity = self.get_style_context()?.capture()?.opacity();
+        let style = self.get_style_context()?;
+        let opacity = if style.may_use_css_opacity() {
+            style.capture()?.opacity()
+        } else {
+            1.0
+        };
         Ok(self.commit_effective_opacity(opacity)?)
     }
 
@@ -812,7 +817,10 @@ impl WidgetState {
         if current == previous {
             return Ok(());
         }
-        if !self.is_destroyed() {
+        // A window going inactive flags every widget in it. That alone changes no
+        // pixel: where the theme styles :backdrop, the style update queues the draw.
+        let backdrop_only = previous.0 ^ current.0 == WidgetStateFlags::BACKDROP.0;
+        if !self.is_destroyed() && !backdrop_only {
             match self.queue_draw() {
                 // Retained focus/default cleanup still delivers state signals
                 // when the old root can no longer accept a frame participant.
@@ -864,6 +872,11 @@ impl WidgetState {
     ) -> Result<HandlerId, WidgetError> {
         self.ensure_live()?;
         Ok(self.inner.frame.flags_changed.connect(callback))
+    }
+
+    pub fn disconnect_state_flags_changed(&self, handler: HandlerId) -> bool {
+        self.inner.frame.flags_changed.disconnect(handler)
+            || self.inner.frame.flags_changed_after.disconnect(handler)
     }
 
     pub fn connect_state_changed(

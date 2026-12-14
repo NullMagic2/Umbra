@@ -4,7 +4,11 @@ mod changes;
 mod dialogs;
 mod editor;
 mod menu;
+mod markdown;
+mod interaction;
 mod panel;
+mod transcript;
+mod toolbar;
 
 use crate::{
     agent::{self, ModelInfo},
@@ -32,7 +36,47 @@ use std::{
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Job = Box<dyn FnOnce(&mut Ui) -> Result + Send>;
-type Sender = mpsc::Sender<Job>;
+
+// Jobs run on the main loop. Sending one wakes the loop so that a click or a
+// streamed token is handled at once, not at the next poll.
+#[derive(Clone)]
+struct Sender {
+    jobs: mpsc::Sender<Job>,
+    wake: tk::context::MainLoopHandle,
+    queued: Arc<AtomicBool>,
+}
+impl Sender {
+    fn send(&self, job: Job) -> std::result::Result<(), mpsc::SendError<Job>> {
+        self.jobs.send(job)?;
+        self.wake();
+        Ok(())
+    }
+    // One pending wake covers every job sent before it runs.
+    fn wake(&self) {
+        if !self.queued.swap(true, Ordering::AcqRel) {
+            let queued = self.queued.clone();
+            let _ = self.wake.idle_add(move || {
+                queued.store(false, Ordering::Release);
+                pump(false);
+                false
+            });
+        }
+    }
+}
+thread_local! {
+    // The interface lives on the main loop's thread. A wake from a worker
+    // lands here on that thread and runs the same step as the timer.
+    static PUMP: std::cell::RefCell<Option<Box<dyn FnMut(bool) -> bool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+// `transcript` is true on the timer only: streamed text is drawn in batches,
+// not once per token.
+fn pump(transcript: bool) -> bool {
+    PUMP.with(|step| match step.try_borrow_mut() {
+        Ok(mut step) => step.as_mut().is_none_or(|step| step(transcript)),
+        Err(_) => true,
+    })
+}
 
 struct Ui {
     runtime: ApplicationRuntime,
@@ -61,6 +105,7 @@ struct Ui {
     _dividers: [tk::gesture::GestureDrag; 2],
     _gutter_scroll: tk::event_controller::EventControllerScroll,
     history: HashMap<u64, editor::Undo>,
+    tab_cache: HashMap<u64, editor::CachedTab>,
     sidebar: WidgetBox,
     expanded: std::collections::HashSet<String>,
     toggled_dirs: std::collections::HashSet<PathBuf>,
@@ -74,12 +119,14 @@ struct Ui {
     popup: Option<tk::menu::Menu>,
     tools: Button,
     models: Vec<ModelInfo>,
+    model_refresh: u64,
     cancel: Option<Arc<AtomicBool>>,
-    queue: agent::SharedMessageQueue,
+    queue: Option<agent::SharedMessageQueue>,
     images: Vec<ImageAttachment>,
     grants: Vec<PathBuf>,
-    log: String,
-    log_changed: bool,
+    log: transcript::Transcript,
+    selection: Vec<tk::gesture::GestureDrag>,
+    toolbar: toolbar::Toolbar,
     gutter: TextView,
 }
 fn row() -> WidgetBox {
@@ -150,14 +197,19 @@ fn text_view(
     code: bool,
     editable: bool,
 ) -> Result<TextView> {
-    configure_view(TextView::new()?, clipboard, code, editable)
+    configure_view(Rc::new(changes::Tints::default()), clipboard, code, editable)
 }
 fn configure_view(
-    view: TextView,
+    tints: Rc<changes::Tints>,
     clipboard: &tk::text_view::TextViewClipboardServices,
     code: bool,
     editable: bool,
 ) -> Result<TextView> {
+    let view = TextView::with_class(
+        None,
+        tk::im_context::ImMulticontext::default().context(),
+        tints,
+    )?;
     view.set_monospace(code)?;
     view.set_viewport_only(true);
     view.set_editable(editable)?;
@@ -275,14 +327,14 @@ impl Ui {
         add(&center, tabs.clone(), false)?;
         let code = WidgetBox::new(BoxOrientation::Horizontal, 0);
         let tints = Rc::new(changes::Tints::default());
-        let editor = tints.view(&clipboard)?;
+        let editor = configure_view(tints.clone(), &clipboard, true, true)?;
         editor.set_left_margin(10)?;
         let gutter = text_view(&clipboard, true, false)?;
         gutter.widget().set_name(Some("gutter"))?;
         gutter.set_cursor_visible(false)?;
         add(&code, gutter.clone(), false)?;
         editor.widget().set_name(Some("source"))?;
-        add(&code, scrolled(editor.clone())?, true)?;
+        let toolbar = toolbar::Toolbar::new(&code, &editor, &tx)?;
         gutter.set_vadjustment(Some(editor.get_vadjustment()))?;
         add(&center, code, true)?;
         let assistant = WidgetBox::new(BoxOrientation::Vertical, 6);
@@ -437,6 +489,7 @@ impl Ui {
         let transcript = text_view(&clipboard, false, false)?;
         transcript.widget().set_name(Some("transcript"))?;
         transcript.set_cursor_visible(false)?;
+        markdown::init(&transcript)?;
         transcript.get_buffer().set_text("Agent ready.")?;
         add(&panel, scrolled(transcript.clone())?, true)?;
         let image_status = label(&panel, "", false)?;
@@ -461,12 +514,40 @@ impl Ui {
         add(&prompt_box, prompt_scroll, true)?;
         add(&controls, prompt_box, true)?;
         let attach = control(
-            action(&controls, "▧", &tx, |ui| ui.path_dialog("Attach image"))?,
+            action(&controls, "▧", &tx, Ui::attach_image_action)?,
             "icon",
             30,
             Some("insert-image"),
         )?;
-        attach.widget().set_tooltip_text(Some("Attach image"))?;
+        attach
+            .widget()
+            .set_tooltip_text(Some("Attach or paste image (Ctrl+V)"))?;
+        {
+            let clip = clipboard.clipboard.clone();
+            let paste_tx = tx.clone();
+            prompt.connect_before_paste_clipboard(move |_| {
+                let images = assistant::read_clipboard_images(&clip);
+                if images.is_empty() {
+                    return false;
+                }
+                let _ = paste_tx.send(Box::new(move |ui| ui.attach_pasted_images(images)));
+                true
+            });
+            let prompt_weak = prompt.downgrade();
+            let _ = transcript.widget().intercept_shortcut(
+                tk::accelerator::ACCEL_CONTROL,
+                b'v' as u32,
+                move || {
+                    if let Some(p) = prompt_weak.upgrade() {
+                        let _ = p.widget().grab_focus();
+                        let _ = p.emit_action(tk::TextViewAction::PasteClipboard, false);
+                        true
+                    } else {
+                        false
+                    }
+                },
+            );
+        }
         control(
             action(&controls, "Send", &tx, Self::send)?,
             "compact",
@@ -516,6 +597,8 @@ impl Ui {
         let folder = model
             .tool_working_directory()
             .unwrap_or(std::env::current_dir()?);
+        menu::text_menus(&runtime, &editor, &prompt, &transcript)?;
+        let selection = interaction::setup(&editor, &prompt, &transcript, &tx)?;
         let mut ui = Self {
             runtime,
             window,
@@ -553,6 +636,7 @@ impl Ui {
             folder,
             dialogs: vec![],
             history: HashMap::new(),
+            tab_cache: HashMap::new(),
             assistant,
             model_button,
             popup: None,
@@ -561,15 +645,18 @@ impl Ui {
             prompt,
             cancel: None,
             models: vec![],
-            queue: agent::shared_message_queue(),
+            model_refresh: 0,
+            queue: None,
             images: vec![],
             grants: vec![],
-            log: String::new(),
-            log_changed: false,
+            log: transcript::Transcript::default(),
+            selection,
+            toolbar,
             gutter,
         };
         ui.update_model()?;
         ui.load_tab()?;
+        ui.refresh_files()?;
         ui.index();
         Ok(ui)
     }
@@ -713,7 +800,12 @@ pub fn run(model: AppModel) -> Result {
         clipboard: clips.get_default(&display.identity())?,
         context: runtime.context(),
     };
-    let (tx, rx) = mpsc::channel();
+    let (jobs, rx) = mpsc::channel();
+    let tx = Sender {
+        jobs,
+        wake: runtime.main_loop().handle(),
+        queued: Arc::new(AtomicBool::new(false)),
+    };
     let mut ui = Ui::build(
         runtime.clone(),
         model,
@@ -748,7 +840,7 @@ pub fn run(model: AppModel) -> Result {
     if let Err(e) = ui.refresh_models() {
         ui.status(e.to_string());
     }
-    ml.timeout_add(65, move || {
+    let step = move |transcript: bool| {
         for window in std::iter::once(&ui.window).chain(&ui.dialogs) {
             if let Some(e) = window.widget().take_native_draw_error() {
                 eprintln!("Umbra window drawing failed: {e:?}");
@@ -757,7 +849,10 @@ pub fn run(model: AppModel) -> Result {
         if let Some(e) = ui.editor.take_error() {
             eprintln!("editor error: {e}");
         }
-        if let Err(e) = ui.sync().and_then(|_| ui.update_position()) {
+        if let Err(e) = ui.sync()
+            .and_then(|_| ui.update_position())
+            .and_then(|_| ui.update_toolbar())
+        {
             ui.status(e.to_string());
         }
         for job in rx.try_iter().take(512) {
@@ -770,22 +865,52 @@ pub fn run(model: AppModel) -> Result {
             }
         }
         ui.dialogs.retain(|w| !w.widget().is_destroyed());
-        if ui.log_changed {
+        if ui.log.dirty && transcript {
             let buf = ui.transcript.get_buffer();
-            let _ = buf.set_text(if ui.log.is_empty() {
-                "Agent ready."
-            } else {
-                &ui.log
-            });
-            if ui.model.settings.autoscroll {
-                let _ = ui
-                    .transcript
-                    .scroll_to_iter(buf.end_iter(), 0., true, 0., 1.);
+            let title = crate::i18n::tr(ui.model.settings.ui_language, "agent.thinking");
+            let previous = std::mem::take(&mut ui.log.format.spans);
+            let text = ui.log.render(title, ui.cancel.is_some());
+            // Append the batch of new text without replacing prior messages or selections.
+            let mut styled = 0;
+            let result = match text.strip_prefix(&ui.log.displayed) {
+                Some(tail) if !ui.log.displayed.is_empty() => {
+                    let spans = &ui.log.format.spans;
+                    if spans.starts_with(&previous) && spans[previous.len()..].iter().all(|(r,_)| r.start >= ui.log.displayed.len()) {
+                        styled = ui.log.displayed.len();
+                    }
+                    if tail.is_empty() { Ok(()) } else { buf.insert(buf.end_iter(), tail).map(|_| ()) }
+                }
+                _ => buf.set_text(&text),
+            };
+            match result {
+                Ok(()) => {
+                    if styled == 0 {
+                        let _ = buf.remove_all_tags(buf.start_iter(), buf.end_iter());
+                    }
+                    if let Err(e)=ui.log.format.apply(&ui.transcript, styled) {ui.status(e.to_string());}
+                    ui.log.displayed = text;
+                    if ui.model.settings.autoscroll {
+                        let _ = ui.transcript.scroll_to_iter(buf.end_iter(), 0., true, 0., 1.);
+                    }
+                }
+                Err(error) => ui.status(error.to_string()),
             }
-            ui.log_changed = false;
+            ui.log.dirty = false;
         }
         true
+    };
+    PUMP.with(|slot| slot.replace(Some(Box::new(step))));
+    // Edits and jobs wake the loop themselves. The timer follows the caret
+    // for the status bar and draws streamed transcript text.
+    ml.timeout_add(65, || {
+        let alive = pump(true);
+        if !alive {
+            PUMP.with(|slot| slot.take());
+        }
+        alive
     })?;
-    ml.main()?;
+    let result = ml.main();
+    PUMP.with(|slot| slot.take());
+    result?;
     Ok(())
 }

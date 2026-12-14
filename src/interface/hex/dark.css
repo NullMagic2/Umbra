@@ -1,4 +1,7 @@
 window, #project, #agent { background-color: #272a30; color: #eceff4; }
+button { background-color: #343942; color: #eceff4; border-color: #4c5361; }
+button:hover { background-color: #294360; border-color: #4cc2ff; color: #ffffff; }
+button:active { background-color: #1f3650; border-color: #38a8e8; color: #ffffff; }
 #section { color: #b5bdc9; }
 #treeitem { background-color: #22252b; color: #eceff4; }
 #treeitem:hover, #treeitem:focus { background-color: #394961; }
@@ -6,5 +9,24 @@ window, #project, #agent { background-color: #272a30; color: #eceff4; }
 #status { color: #343639; }
 #project scrolledwindow, #project viewport { background-color: #22252b; }
 
+window.popup { background-color: transparent; }
+menu { background-color: #2e3239; color: #eceff4; border: 1px solid #454b56; }
+menuitem { background-color: transparent; color: #eceff4; }
+menu separator { background-color: #434954; }
+menuitem:hover, menuitem:selected { background-color: #3f4550; color: #ffffff; }
+menuitem:disabled { color: #7c8391; }
+#menuBar { background-color: #23262c; border-bottom: 1px solid #383d46; }
+#menuTitle { background-color: transparent; color: #eceff4; }
+#menuTitle:hover { background-color: #294360; color: #ffffff; }
+#openMenuTitle, #openMenuTitle:hover { background-color: #1f3650; color: #ffffff; }
 #divider { background-color: #50545b; border-color: #272a30; }
 #divider:hover { background-color: #82a6d8; }
+treeview { background-color: #22252b; color: #eceff4; }
+treeview:selected { background-color: #394961; color: #eceff4; }
+placessidebar button { color: #eceff4; }
+placessidebar button:hover, placessidebar button:selected { background-color: #394961; }
+treeview button { background-color: #2d3138; color: #eceff4; }
+treeview button:hover { background-color: #394961; }
+scrollbar button { min-width: 12px; min-height: 12px; padding: 1px; border: 0; border-radius: 3px; background-color: transparent; color: #b5bdc9; }
+scrollbar button:hover { background-color: #363c46; border: 0; }
+scrollbar button:active { background-color: #454d5a; border: 0; }

@@ -404,18 +404,23 @@ impl CpuSurface {
         &self.pixels
     }
 
-    // Shift intact rows in place and replace the newly exposed edge.
-    pub(crate) fn scroll_rows(&mut self, strip: &Self, down: bool) {
-        debug_assert_eq!(self.dimensions.width(), strip.dimensions.width());
-        let count = strip.pixels.len();
+    // Move the picture by whole rows; the rows left behind keep stale pixels.
+    pub(crate) fn shift_rows(&mut self, rows: u32, up: bool) {
+        let count = (rows as usize * self.dimensions.width() as usize).min(self.pixels.len());
         let kept = self.pixels.len() - count;
-        if down {
+        if up {
             self.pixels.copy_within(count.., 0);
-            self.pixels[kept..].copy_from_slice(&strip.pixels);
         } else {
             self.pixels.copy_within(..kept, count);
-            self.pixels[..count].copy_from_slice(&strip.pixels);
         }
+    }
+
+    // Replace whole rows starting at first with a strip of the same width.
+    pub(crate) fn replace_rows(&mut self, strip: &Self, first: u32) {
+        debug_assert_eq!(self.dimensions.width(), strip.dimensions.width());
+        let start = (first as usize * self.dimensions.width() as usize).min(self.pixels.len());
+        let count = strip.pixels.len().min(self.pixels.len() - start);
+        self.pixels[start..start + count].copy_from_slice(&strip.pixels[..count]);
     }
 
     /// Read an in-bounds pixel; coordinates outside either dimension return None.
@@ -437,10 +442,13 @@ impl CpuSurface {
     }
 
     /// Composite a single coverage sample without building a rectangle.
-    pub(crate) fn composite_pixel(&mut self, x: u32, y: u32, source: RgbaPixel) {
-        if let Some(index) = self.index(x, y) {
-            self.pixels[index] = source.source_over(self.pixels[index]);
+    /// One clipped run of a row for callers that composite many adjacent pixels.
+    pub(crate) fn row_mut(&mut self, x: u32, y: u32, width: usize) -> Option<&mut [RgbaPixel]> {
+        if y >= self.dimensions.height() || x as usize + width > self.dimensions.width() as usize {
+            return None;
         }
+        let start = self.row_index(x, y);
+        self.pixels.get_mut(start..start + width)
     }
 
     /// Source-over composite inside the clipped rectangle and return its area.

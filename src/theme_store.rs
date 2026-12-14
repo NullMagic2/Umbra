@@ -358,20 +358,6 @@ impl ThemeStore {
         Ok(true)
     }
 
-    pub fn save_current_as_theme(&self, settings: &mut Settings, language: &str, display_name: &str) -> io::Result<Option<String>> {
-        let safe = safe_theme_name(display_name);
-        if safe.is_empty() { return Ok(None); }
-        let Some(current) = self.resolve(settings, language)? else { return Ok(None); };
-        let canonical = current.data.config.name.trim();
-        let folder = if canonical.is_empty() { canonical_language_fallback(language) } else { canonical };
-        let dir = self.root.join(NAMED_THEMES_DIR_NAME).join(folder);
-        fs::create_dir_all(&dir)?;
-        let target = dir.join(format!("{safe}.json"));
-        write_atomic_json(&target, &current.data)?;
-        settings.active_themes.insert(folder.to_owned(), safe.clone());
-        Ok(Some(safe))
-    }
-
     pub fn save_theme_data(&self, settings:&mut Settings, language:&str, display_name:&str, data:&ThemeFile)->io::Result<Option<String>>{
         let safe=safe_theme_name(display_name);if safe.is_empty(){return Ok(None);}
         let folder=if data.config.name.trim().is_empty(){canonical_language_fallback(language)}else{data.config.name.trim()};

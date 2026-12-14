@@ -15,6 +15,17 @@ pub const MIN_WIDGET_SIZE_REQUEST: i32 = 1;
 /// GTK's raw baseline sentinel; outer request logic owns validity interpretation.
 pub const NO_WIDGET_BASELINE: i32 = -1;
 
+/// All non-None variants share border styling; None applies the border flat class.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum FrameShadowType {
+    None,
+    In,
+    Out,
+    #[default]
+    EtchedIn,
+    EtchedOut,
+}
+
 /// Signed border widths are owned values; copying retains all four raw fields,
 /// including negative widths. Layout callers decide whether negative borders apply.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

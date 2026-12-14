@@ -27,10 +27,7 @@ struct TabChip {
     state: Rc<RefCell<ChipState>>,
 }
 
-fn mix(a: Colour, b: Colour, t: f32) -> Colour {
-    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
-    Colour::rgb(f(a.r, b.r), f(a.g, b.g), f(a.b, b.b))
-}
+use super::mix_colour as mix;
 
 fn close_hit(panel: &Panel, x: i32) -> bool {
     let w = panel.get_size().width;

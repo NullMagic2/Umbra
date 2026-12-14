@@ -100,6 +100,7 @@ pub(crate) struct RangeInputLayout {
 /// Scrollbars scroll the wheel by a page-size power, other ranges by the page increment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RangeInputKind {
+    #[allow(dead_code)]
     Scale,
     Scrollbar,
 }

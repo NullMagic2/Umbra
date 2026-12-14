@@ -3246,6 +3246,7 @@ pub enum GdkSubpixelLayout {
 #[derive(Clone, Debug, PartialEq)]
 pub struct GdkMonitorSnapshot {
     pub native_bounds: crate::geometry::PixelRect,
+    pub native_workarea: crate::geometry::PixelRect,
     pub geometry: GdkMonitorGeometry,
     pub workarea: GdkMonitorGeometry,
     pub width_mm: u32,
@@ -3326,6 +3327,14 @@ impl GdkMonitor {
 
     pub fn get_workarea(&self) -> GdkMonitorGeometry {
         self.0.snapshot.borrow().workarea
+    }
+
+    pub fn get_native_geometry(&self) -> crate::geometry::PixelRect {
+        self.0.snapshot.borrow().native_bounds
+    }
+
+    pub fn get_native_workarea(&self) -> crate::geometry::PixelRect {
+        self.0.snapshot.borrow().native_workarea
     }
 
     pub fn get_width_mm(&self) -> u32 {
@@ -3435,6 +3444,7 @@ fn randr_monitors(
             output.id,
             GdkMonitorSnapshot {
                 native_bounds: bounds,
+                native_workarea: bounds,
                 geometry: GdkMonitorGeometry::from_native(bounds, scale),
                 workarea: GdkMonitorGeometry::from_native(bounds, scale),
                 width_mm: millimeters.0,
@@ -4916,99 +4926,6 @@ impl GdkNativeDisplay {
         Ok(())
     }
 
-    /// Execute the session policy protocol on the serialized native worker. Settings editors
-    /// join the elected owner; only an owner reconciles native scales and compatibility settings.
-    pub async fn desktop_scale_policy(
-        &self,
-        command: crate::x11::scale_policy::ScalePolicyCommand,
-    ) -> Result<crate::x11::scale_policy::ScalePolicyReport, GdkNativeDesktopError> {
-        use crate::x11_worker::{X11Operation as O, X11OperationResult as R};
-        match self.submit(O::ScalePolicy(command)).await? {
-            R::ScalePolicy(report) => Ok(report),
-            _ => Err(GdkNativeDesktopError::WrongReply),
-        }
-    }
-
-    /// Explicit desktop-controller publication to toolkit-owned native output properties.
-    /// Connector preferences survive disconnection in the configuration. Unchanged preferences
-    /// generate no property writes. Writes are per-output; an error can follow earlier writes.
-    /// Application-local named rules still override native properties on the refreshed display.
-    pub async fn apply_output_scale_config(
-        &self,
-        config: &crate::display_scaling::OutputScaleConfig,
-    ) -> Result<crate::display_scaling::OutputScaleApplicationReport, GdkNativeDesktopError> {
-        use crate::display_scaling::{OutputScaleApplication, OutputScaleApplicationReport};
-        use crate::x11::outputs::{X11OutputOptions, X11OutputScaleSource};
-        use crate::x11_worker::{X11Operation as O, X11OperationResult as R};
-        use GdkNativeDesktopError as E;
-        self.ensure_open()?;
-        let mut report = OutputScaleApplicationReport::default();
-        for screen in self.screens() {
-            let index = screen.get_number() as usize;
-            let R::OutputsDiscovered(snapshot) = self
-                .submit(O::DiscoverOutputsOnScreen {
-                    screen: index,
-                    options: X11OutputOptions::default(),
-                })
-                .await?
-            else {
-                return Err(E::WrongReply);
-            };
-            if !snapshot.stable_topology || snapshot.root != screen.get_root_window() {
-                return Err(E::Stale);
-            }
-            for output in snapshot.outputs {
-                let Some(preference) = config.preference(&output.name) else {
-                    continue;
-                };
-                let changed = match preference {
-                    Some(scale) => {
-                        output.scale_source != X11OutputScaleSource::NativeProperty
-                            || output.scale != scale
-                    }
-                    None => output.scale_source == X11OutputScaleSource::NativeProperty,
-                };
-                if changed {
-                    let operation = match preference {
-                        Some(scale) => O::SetOutputScale {
-                            output: output.id,
-                            scale,
-                        },
-                        None => O::ClearOutputScale(output.id),
-                    };
-                    if !matches!(self.submit(operation).await?, R::OutputScaleSet) {
-                        return Err(E::WrongReply);
-                    }
-                }
-                report.outputs.push(OutputScaleApplication {
-                    screen: index,
-                    name: output.name,
-                    preference,
-                    changed,
-                });
-            }
-        }
-        report.unavailable = config
-            .preferences()
-            .filter(|(name, _)| !report.outputs.iter().any(|output| output.name == *name))
-            .map(|(name, _)| name.to_owned())
-            .collect();
-        // Publication can recursively trigger this display's own RandR source. Retry a
-        // superseded monitor read without repeating the already confirmed property writes.
-        const REFRESH_RETRIES: usize = 3;
-        let mut retries = 0;
-        loop {
-            let options = self.0.output_options.borrow().clone();
-            match self.refresh_outputs(options).await {
-                Err(E::Stale) if retries < REFRESH_RETRIES => retries += 1,
-                result => {
-                    result?;
-                    return Ok(report);
-                }
-            }
-        }
-    }
-
     /// Subscribe this display's native event source to RandR and desktop scale changes.
     /// Existing connection watches are shared; unsupported RandR is reported to the caller.
     pub async fn watch_output_changes(&self) -> Result<(), GdkNativeDesktopError> {
@@ -5113,6 +5030,7 @@ impl GdkNativeDisplay {
                 output,
                 GdkMonitorSnapshot {
                     native_bounds: bounds,
+                    native_workarea: bounds,
                     geometry: GdkMonitorGeometry::from_native(bounds, scale),
                     workarea: GdkMonitorGeometry::from_native(bounds, scale),
                     width_mm: u32::from(width_mm),
@@ -5132,16 +5050,13 @@ impl GdkNativeDisplay {
                 first.primary = true;
             }
         }
+        const OUTPUT_WORKAREAS_PROPERTY: &[u8] = b"_HEXTK_OUTPUT_WORKAREAS";
         let per_output = if self
-            .window_manager_supports(root, crate::desktop_wm::OUTPUT_WORKAREAS_PROPERTY)
+            .window_manager_supports(root, OUTPUT_WORKAREAS_PROPERTY)
             .await?
         {
             match self
-                .property_words(
-                    Some(root),
-                    crate::desktop_wm::OUTPUT_WORKAREAS_PROPERTY,
-                    EWMH_CARDINAL_TYPE,
-                )
+                .property_words(Some(root), OUTPUT_WORKAREAS_PROPERTY, EWMH_CARDINAL_TYPE)
                 .await
             {
                 Ok(words) => words.unwrap_or_default(),
@@ -5151,17 +5066,47 @@ impl GdkNativeDisplay {
         } else {
             Vec::new()
         };
-        // Native workareas retain each output's reservations and exact scale. Other WMs keep
-        // the standard primary-monitor EWMH interpretation.
+        let wire_rect = |w: &[u32]| {
+            crate::geometry::PixelRect::new(
+                i64::from(w[0] as i32),
+                i64::from(w[1] as i32),
+                w[2],
+                w[3],
+            )
+            .ok()
+        };
+        let published_workarea = |words: &[u32], bounds: crate::geometry::PixelRect| -> Option<crate::geometry::PixelRect> {
+            if words.first() != Some(&1) || !(words.len() - 1).is_multiple_of(8) {
+                return None;
+            }
+            if (words.len() - 1) / 8 > crate::x11::outputs::MAX_X11_OUTPUTS {
+                return None;
+            }
+            let mut found = None;
+            for record in words[1..].chunks_exact(8) {
+                let output = wire_rect(&record[..4])?;
+                let area = wire_rect(&record[4..])?;
+                if output.intersection(area) != Some(area) || area.is_empty() {
+                    return None;
+                }
+                if output == bounds {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(area);
+                }
+            }
+            found
+        };
         for (_, snapshot) in &mut monitors {
-            if let Some(area) =
-                crate::desktop_wm::published_workarea(&per_output, snapshot.native_bounds)
-            {
+            if let Some(area) = published_workarea(&per_output, snapshot.native_bounds) {
+                snapshot.native_workarea = area;
                 snapshot.workarea = GdkMonitorGeometry::from_native(area, snapshot.scale);
                 continue;
             }
             if let Some(area) = workarea.filter(|_| snapshot.primary) {
                 if let Some(area) = snapshot.native_bounds.intersection(area) {
+                    snapshot.native_workarea = area;
                     snapshot.workarea = GdkMonitorGeometry::from_native(area, snapshot.scale);
                 }
             }

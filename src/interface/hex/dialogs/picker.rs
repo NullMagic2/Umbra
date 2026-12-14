@@ -1,0 +1,198 @@
+use super::*;
+use tk::{
+    dialog::{DialogOutcome, ResponseId},
+    file_chooser::{FileChooserAction, FileChooserDesktopSettings, FileChooserNative},
+    file_filter::{FileFilter, FilterMimeDatabase},
+};
+
+#[derive(Clone)]
+pub(super) struct Picker {
+    parent: tk::window::WeakWindow,
+    clipboard: tk::text_view::TextViewClipboardServices,
+    folder: PathBuf,
+    tx: Sender,
+}
+
+impl Picker {
+    pub(super) fn new(ui: &Ui, parent: &Window) -> Self {
+        Self {
+            parent: parent.downgrade(),
+            clipboard: ui.clipboard.clone(),
+            folder: ui.folder.clone(),
+            tx: ui.tx.clone(),
+        }
+    }
+
+    pub(super) fn prompt(
+        &self,
+        title: &str,
+        action: FileChooserAction,
+        apply: impl FnOnce(PathBuf) -> Result + 'static,
+    ) {
+        if let Err(e) = self.choose(title, action, None, apply) {
+            let message = e.to_string();
+            let _ = self.tx.send(Box::new(move |_| Err(message.into())));
+        }
+    }
+
+    pub(super) fn choose(
+        &self,
+        title: &str,
+        action: FileChooserAction,
+        suggested: Option<&Path>,
+        apply: impl FnOnce(PathBuf) -> Result + 'static,
+    ) -> Result {
+        let Some(parent) = self.parent.upgrade() else {
+            return Ok(());
+        };
+        let native = FileChooserNative::with_desktop(
+            Some(title),
+            Some(&parent),
+            action,
+            self.clipboard.context.clone(),
+            FilterMimeDatabase::new(),
+            FileChooserDesktopSettings {
+                clipboard: Some(self.clipboard.clipboard.clone()),
+                ..Default::default()
+            },
+        )?;
+        native.native_dialog().set_modal(true)?;
+        native.set_accept_label(Some(match action {
+            FileChooserAction::Save => "Save",
+            FileChooserAction::SelectFolder => "Select folder",
+            _ => "Open",
+        }));
+        native.set_cancel_label(Some("Cancel"));
+        let window = native.fallback_dialog().window();
+        window.set_default_size(880, 570)?;
+        window.set_destroy_with_parent(true);
+        let chooser = native.chooser();
+        let dialog = native.fallback_dialog().dialog();
+        pad(&dialog.get_vbox(), 10)?;
+        if let Some(accept) = dialog.get_widget_for_response(ResponseId::ACCEPT) {
+            accept.widget_state().set_name(Some("primary"))?;
+        }
+        chooser
+            .places_sidebar()
+            .widget()
+            .set_margins(tk::widget_layout::WidgetMargins {
+                right: 10,
+                ..Default::default()
+            })?;
+        for entry in [
+            chooser.name_entry(),
+            chooser.location_entry(),
+            chooser.search_entry(),
+            chooser.new_folder_name_entry(),
+        ] {
+            entry_menu(&entry, &parent)?;
+        }
+        let filter = |name: &str, patterns: &[&str]| -> Result {
+            let filter = FileFilter::new();
+            filter.set_name(Some(name));
+            for p in patterns {
+                filter.add_pattern(p);
+            }
+            chooser.add_filter(&filter)?;
+            Ok(())
+        };
+        match title {
+            "Open project" | "Save project as" => filter("Umbra projects", &["*.umbra"])?,
+            "Attach image" => filter(
+                "Images",
+                &["*.png", "*.jpg", "*.jpeg", "*.gif", "*.bmp", "*.webp"],
+            )?,
+            _ => (),
+        }
+        if action != FileChooserAction::SelectFolder {
+            filter("All files", &["*"])?;
+        }
+        let folder = suggested
+            .and_then(Path::parent)
+            .filter(|p| p.is_dir())
+            .unwrap_or(&self.folder);
+        native.set_current_folder(folder)?;
+        if let Some(name) = suggested.and_then(Path::file_name) {
+            native.set_current_name(&name.to_string_lossy())?;
+        }
+        let response = native.response_async()?;
+        if action == FileChooserAction::Save {
+            let name = chooser.name_entry();
+            window.set_focus(Some(&OwnedWidget::new(name.clone())))?;
+            name.editable().select_region(0, None);
+        } else {
+            window.set_focus(Some(&OwnedWidget::new(chooser.tree_view())))?;
+        }
+        let tx = self.tx.clone();
+        self.clipboard.context.spawn_local(async move {
+            let accepted = response.await == DialogOutcome::Response(ResponseId::ACCEPT);
+            let result = if accepted {
+                native.get_filename()
+            } else {
+                Ok(None)
+            };
+            let _ = native.destroy();
+            let result = match result {
+                Ok(Some(path)) => apply(path),
+                Ok(None) => Ok(()),
+                Err(e) => Err(e.into()),
+            };
+            if let Err(e) = result {
+                let message = e.to_string();
+                let _ = tx.send(Box::new(move |_| Err(message.into())));
+            }
+        });
+        Ok(())
+    }
+}
+
+pub(super) fn entry_menu(entry: &Entry, parent: &Window) -> Result {
+    use tk::menu::{Menu, MenuEnvironment, MenuItem, SeparatorMenuItem};
+    let env = MenuEnvironment::default();
+    env.set_window_environment(&parent.environment());
+    let menu = Menu::new(&env)?;
+    menu.attach_to_widget(&entry.widget(), None)?;
+    let item = |title: &str,
+                f: fn(&Entry) -> std::result::Result<(), tk::entry::EntryError>|
+     -> Result<MenuItem> {
+        let item = MenuItem::new_with_label(title)?;
+        let weak = entry.downgrade();
+        item.connect_activate(move |_| {
+            if let Some(entry) = weak.upgrade() {
+                let _ = entry.widget().grab_focus();
+                let _ = f(&entry);
+            }
+        });
+        menu.shell().append(&item)?;
+        Ok(item)
+    };
+    let cut = item("Cut", Entry::cut_clipboard)?;
+    let copy = item("Copy", Entry::copy_clipboard)?;
+    item("Paste", Entry::paste_clipboard)?;
+    menu.shell()
+        .append(&SeparatorMenuItem::new()?.menu_item())?;
+    item("Select all", |e| {
+        e.editable().select_region(0, None);
+        Ok(())
+    })?;
+    menu.widget().show_all()?;
+    let weak = entry.downgrade();
+    entry.widget().connect_specific_event(
+        tk::widget::WidgetEventKind::ButtonPress,
+        move |event| {
+            if !event.event.triggers_context_menu() {
+                return false;
+            }
+            let Some(entry) = weak.upgrade() else {
+                return false;
+            };
+            let _ = entry.widget().grab_focus();
+            let selected =
+                entry.get_visibility() && entry.editable().get_selection_bounds().selected;
+            let _ = cut.widget().set_sensitive(selected);
+            let _ = copy.widget().set_sensitive(selected);
+            menu.popup_at_pointer(Some(&event.event)).is_ok()
+        },
+    )?;
+    Ok(())
+}

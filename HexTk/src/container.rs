@@ -744,12 +744,6 @@ impl Container {
         metadata: ContainerClassMetadata,
     ) -> Self {
         let container = Self::with_body_component(WidgetBox::new(orientation, 0), class, metadata);
-        let style = container.widget().style_class();
-        let accessible_type =
-            crate::accessibility::ContainerAccessible::derive_type(&style.accessible_type());
-        style
-            .set_accessible_type(&accessible_type)
-            .expect("fresh container accessible class");
         let body_source = container.downgrade();
         container
             .widget()
@@ -952,13 +946,6 @@ impl Container {
                 self.inner.class.remove(self, child)
             }
         });
-        if let Some(accessible) = self.widget().peek_accessible() {
-            let _ = if added {
-                accessible.container_child_added(self, child)
-            } else {
-                accessible.container_child_removed(self, child)
-            };
-        }
         result
     }
 
@@ -1667,12 +1654,6 @@ impl Container {
         }
     }
 
-    pub(crate) fn retire_focus_adjustments(&self) {
-        if self.widget().is_destroyed() {
-            self.inner.horizontal.take();
-            self.inner.vertical.take();
-        }
-    }
 
     pub fn focus_hadjustment(&self) -> Option<Adjustment> {
         self.inner.horizontal.borrow().clone()
@@ -2273,12 +2254,16 @@ fn propagate_child_draw(
         return Err(ContainerDrawFailure::ScaleMismatch);
     }
     let has_window = widget.get_has_window();
+    // Windowless children live in `child_window`; if this frame targets a different native
+    // window, skip immediately without blocking on an X11 ancestry/offset round-trip.
+    if !has_window
+        && drawing_window.is_some_and(|target| !same_container_draw_window(target, &child_window))
+    {
+        return Ok(());
+    }
     // Windowless children share the parent's coordinates. No native ancestry
     // query is needed, but draws for a different native target still skip them.
     let observed = if !has_window && parent_window.shares_object_with(&child_window) {
-        if drawing_window.is_some_and(|target| !same_container_draw_window(target, &child_window)) {
-            return Ok(());
-        }
         Some(([0, 0], true))
     } else {
         parent_window
@@ -2614,162 +2599,8 @@ pub(crate) fn draw_css_style_box(
     context: &crate::widget::WidgetDrawContext,
     allocation: GdkRectangle,
 ) -> Result<(), crate::widget::WidgetClassError> {
-    use crate::vector_path::FlattenOptions;
-    use crate::vector_render::{VectorClipRect, VectorPaint, VectorPaintFill};
-    let margin = style.margin;
-    let width = i64::from(allocation.width) - i64::from(margin.left) - i64::from(margin.right);
-    let height = i64::from(allocation.height) - i64::from(margin.top) - i64::from(margin.bottom);
-    let border_visible = style.border_width != 0 && style.border.alpha() > 0.0;
-    if width <= 0
-        || height <= 0
-        || (style.background.alpha() <= 0.0 && style.background_image.is_none() && !border_visible)
-    {
-        return Ok(());
-    }
-    let (width, height) = (width as u32, height as u32);
-    let bounds = PixelRect::new(
-        i64::from(allocation.x) + i64::from(margin.left),
-        i64::from(allocation.y) + i64::from(margin.top),
-        width,
-        height,
-    )
-    .map_err(class_drawing)?;
-    if bounds.intersection(context.clip).is_none() {
-        return Ok(());
-    }
-    style.check_uniform_border_paint().map_err(class_drawing)?;
-    if !style.border_radii.is_right_angled() {
-        let fills = crate::scale::ScalePainter::rounded_fills(
-            &style,
-            bounds,
-            context.clip,
-            style.border_width,
-        )
-        .map_err(class_drawing)?;
-        return context.paint_vector_paints(&fills).map_err(class_drawing);
-    }
-    if !border_visible && context.paint_opaque_background(bounds, &style)? {
-        return Ok(());
-    }
-    let clip = VectorClipRect::from_rect(bounds).map_err(class_drawing)?;
-    let mut paints = style
-        .background_fills(bounds, Some(clip))
-        .map_err(class_drawing)?;
-    let mut add = |rect: PixelRect, paint: VectorPaint| {
-        if rect.is_empty() {
-            return Ok(());
-        }
-        let fill =
-            crate::widget_paint::rectangle_fill(rect, style.background, FlattenOptions::default())
-                .map_err(class_drawing)?;
-        let mut fill = VectorPaintFill::from(fill);
-        fill.paint = paint;
-        paints.push(fill.with_clip(clip));
-        Ok::<(), crate::widget::WidgetClassError>(())
-    };
-    let border = style
-        .border_width
-        .min(width / CONTAINER_BORDER_EDGES)
-        .min(height / CONTAINER_BORDER_EDGES);
-    if border_visible && border != 0 {
-        let (x, y) = (bounds.x(), bounds.y());
-        let (inner_y, inner_height) = (
-            y + i64::from(border),
-            height - border * CONTAINER_BORDER_EDGES,
-        );
-        let strips = [
-            PixelRect::new(x, y, width, border),
-            PixelRect::new(x, bounds.bottom() - i64::from(border), width, border),
-            PixelRect::new(x, inner_y, border, inner_height),
-            PixelRect::new(
-                bounds.right() - i64::from(border),
-                inner_y,
-                border,
-                inner_height,
-            ),
-        ];
-        for strip in strips {
-            add(
-                strip.map_err(class_drawing)?,
-                VectorPaint::Solid(style.border),
-            )?;
-        }
-    }
-    context.paint_vector_paints(&paints).map_err(class_drawing)
-}
-
-// GTK renders dotted outlines as square dots and dashed outlines as dashes three widths long.
-const CSS_DASH_WIDTHS: f64 = 3.0;
-
-/// gtk_render_focus for a gadget: the node's CSS outline around its border box, grown by the
-/// outline offset; dashed and dotted outlines become dash and gap runs along each edge.
-pub(crate) fn draw_css_outline(
-    style: &crate::css::CssComputedStyle,
-    context: &crate::widget::WidgetDrawContext,
-    allocation: GdkRectangle,
-) -> Result<(), crate::widget::WidgetClassError> {
-    use crate::css::CssBorderStyle;
-    use crate::vector_path::FlattenOptions;
-    use crate::vector_render::VectorClippedFill;
-    let outline = style.outline;
-    if outline.width <= 0.0
-        || !outline.width.is_finite()
-        || !outline.offset.is_finite()
-        || matches!(outline.style, CssBorderStyle::None | CssBorderStyle::Hidden)
-        || outline.color.alpha() <= 0.0
-    {
-        return Ok(());
-    }
-    let margin = style.margin;
-    let grow = outline.offset + outline.width;
-    let left = f64::from(allocation.x) + f64::from(margin.left) - grow;
-    let top = f64::from(allocation.y) + f64::from(margin.top) - grow;
-    let right =
-        f64::from(allocation.x) + f64::from(allocation.width) - f64::from(margin.right) + grow;
-    let bottom =
-        f64::from(allocation.y) + f64::from(allocation.height) - f64::from(margin.bottom) + grow;
-    let width = outline.width;
-    if right - left <= 2.0 * width || bottom - top <= 2.0 * width {
-        return Ok(());
-    }
-    let dash = match outline.style {
-        CssBorderStyle::Dotted => Some(width),
-        CssBorderStyle::Dashed => Some(width * CSS_DASH_WIDTHS),
-        _ => None,
-    };
-    // Each edge is a run from start to end along one axis at a fixed cross position.
-    let edges = [
-        (true, left, right, top),
-        (true, left, right, bottom - width),
-        (false, top + width, bottom - width, left),
-        (false, top + width, bottom - width, right - width),
-    ];
-    let mut fills = Vec::new();
-    for (horizontal, start, end, cross) in edges {
-        let step = dash.unwrap_or(end - start);
-        let mut position = start;
-        while position < end {
-            let length = step.min(end - position);
-            let (x, y, w, h) = if horizontal {
-                (position, cross, length, width)
-            } else {
-                (cross, position, width, length)
-            };
-            let rect = PixelRect::new(
-                x.round() as i64,
-                y.round() as i64,
-                w.round().max(1.0) as u32,
-                h.round().max(1.0) as u32,
-            )
-            .map_err(class_drawing)?;
-            let fill =
-                crate::widget_paint::rectangle_fill(rect, outline.color, FlattenOptions::default())
-                    .map_err(class_drawing)?;
-            fills.push(VectorClippedFill { fill, clip: None });
-            position += step * if dash.is_some() { 2.0 } else { 1.0 };
-        }
-    }
-    context.paint_vector_fills(&fills).map_err(class_drawing)
+    crate::css_paint::paint_css_box_in_allocation(&style, context, allocation)
+        .map_err(class_drawing)
 }
 
 /// Creates a native child of parent for widget at logical geometry, selecting the widget's
@@ -2845,12 +2676,3 @@ pub(crate) fn wait_window<T>(
         .map_err(crate::gdk_window::GdkWindowError::Worker)??)
 }
 
-/// Delivers the synthetic configure event GTK windowed widgets send after resizing their
-/// window: the widget allocation on its window, through the widget event signals.
-pub(crate) fn send_configure(
-    widget: &WidgetState,
-    window: &crate::gdk_window::GdkWindow,
-) -> Result<bool, crate::widget::WidgetNativeError> {
-    let event = crate::gdk_event::GdkEvent::native_configure(window, widget.allocation())?;
-    Ok(widget.emit_event(&event, true))
-}

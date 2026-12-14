@@ -1,5 +1,5 @@
 use crate::session;
-use crate::tools::{AppToolRequest, ImageAttachment, ToolOutput};
+use crate::tools::{AppToolRequest, ToolOutput};
 use crate::wayland_input::{self, InputBackend};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -274,24 +274,17 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({ "type": "number", "description": "Numeric value for 'set_value' (sliders, spinbuttons, scrollbars)." }),
     );
 
-    vec![json!({
-        "type": "function",
-        "function": {
-            "name": "gui_app",
-            "description": "Launch, attach to, browse UI elements of, and control external desktop GUI executables (GTK, Qt, wxWidgets, Electron, AccessKit, SDL/OpenGL/Vulkan, etc. via AT-SPI2 + Wayland /dev/uinput & XDG RemoteDesktop Portal + X11 fallback). \
+    vec![crate::util::strict_tool_def(
+        "gui_app",
+        "Launch, attach to, browse UI elements of, and control external desktop GUI executables (GTK, Qt, wxWidgets, Electron, AccessKit, SDL/OpenGL/Vulkan, etc. via AT-SPI2 + Wayland /dev/uinput & XDG RemoteDesktop Portal + X11 fallback). \
 Use 'launch' to start a GUI executable and keep it running across tool calls, 'attach' to target an already-running GUI app, 'list_apps' to see running GUI apps, sessions, and available input backends, \
 'inspect' to browse the accessible widget tree (returns paths like '0/2/1', roles, names, text, states, bounds, actions, child_count; pass root_path to drill deeper), \
 'find' to search elements by name/role/text/state, 'click' to activate/click an element, 'click_at', 'drag', or 'scroll' for coordinate mouse input (e.g. canvases), \
 'focus', 'set_text', 'type_text', 'press_key', 'set_value', 'select', 'wait' (optionally waiting for an element to appear), 'screenshot' (captures the target window for visual inspection), \
 'read_output' (stdout/stderr and running state), and 'close' to terminate a launched app.",
-            "parameters": {
-                "type": "object",
-                "properties": Value::Object(props),
-                "required": ["action"],
-                "additionalProperties": false
-            }
-        }
-    })]
+        Value::Object(props),
+        &["action"],
+    )]
 }
 
 pub fn execute(
@@ -898,139 +891,41 @@ fn action_screenshot(
     let save_path = shots_dir.join(filename);
     let path_str = save_path.to_string_lossy().into_owned();
 
-    // Try XDG Screenshot Portal first on Linux Wayland (works on GNOME 41+ where
-    // org.gnome.Shell.Screenshot is restricted), then fall back to CLI/D-Bus tools.
     if cfg!(target_os = "linux") {
-        let mut portal_err: Option<String> = None;
-        if wayland_input::is_wayland_session() {
-            match wayland_input::capture_portal_screenshot(&save_path, bounds, screen_size) {
-                Ok(()) => {
-                    if let Ok(att) = ImageAttachment::from_file(&save_path) {
-                        return ToolOutput {
-                            content: json!({
-                                "ok": true,
-                                "session_id": target.session_id,
-                                "pid": target.pid,
-                                "path": path_str,
-                                "method": "xdg_screenshot_portal",
-                                "bounds": bounds.map(|(x, y, w, h)| json!([x, y, w, h])),
-                            })
-                            .to_string(),
-                            attached_image: Some(att),
-                        };
-                    }
-                }
-                Err(e) => portal_err = Some(e),
-            }
-        }
-
-        let mut attempts: Vec<(&str, Vec<String>)> = Vec::new();
-        if let Some((x, y, w, h)) = bounds {
-            attempts.push((
-                "gdbus",
-                vec![
-                    "call".into(),
-                    "--session".into(),
-                    "--dest".into(),
-                    "org.gnome.Shell.Screenshot".into(),
-                    "--object-path".into(),
-                    "/org/gnome/Shell/Screenshot".into(),
-                    "--method".into(),
-                    "org.gnome.Shell.Screenshot.ScreenshotArea".into(),
-                    x.to_string(),
-                    y.to_string(),
-                    w.to_string(),
-                    h.to_string(),
-                    "false".into(),
-                    path_str.clone(),
-                ],
-            ));
-            attempts.push(("grim", vec!["-g".into(), format!("{x},{y} {w}x{h}"), path_str.clone()]));
-            attempts.push((
-                "import",
-                vec![
-                    "-window".into(),
-                    "root".into(),
-                    "-crop".into(),
-                    format!("{w}x{h}+{x}+{y}"),
-                    "+repage".into(),
-                    path_str.clone(),
-                ],
-            ));
-        }
-        attempts.push((
-            "gdbus",
-            vec![
-                "call".into(),
-                "--session".into(),
-                "--dest".into(),
-                "org.gnome.Shell.Screenshot".into(),
-                "--object-path".into(),
-                "/org/gnome/Shell/Screenshot".into(),
-                "--method".into(),
-                "org.gnome.Shell.Screenshot.ScreenshotWindow".into(),
-                "true".into(),
-                "false".into(),
-                "false".into(),
-                path_str.clone(),
-            ],
-        ));
-        attempts.push(("gnome-screenshot", vec!["-w".into(), "-f".into(), path_str.clone()]));
-        attempts.push(("scrot", vec!["-u".into(), path_str.clone()]));
-
-        for (cmd, cmd_args) in attempts {
-            if let Ok(st) = Command::new(cmd)
-                .args(&cmd_args)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-            {
-                if st.success() && save_path.is_file() {
-                    if let Ok(att) = ImageAttachment::from_file(&save_path) {
-                        return ToolOutput {
-                            content: json!({
-                                "ok": true,
-                                "session_id": target.session_id,
-                                "pid": target.pid,
-                                "path": path_str,
-                                "bounds": bounds.map(|(x, y, w, h)| json!([x, y, w, h])),
-                            })
-                            .to_string(),
-                            attached_image: Some(att),
-                        };
-                    }
-                }
-            }
-        }
-
-        // Non-Wayland fallback: try XDG Screenshot Portal as well.
-        if !wayland_input::is_wayland_session()
-            && wayland_input::capture_portal_screenshot(&save_path, bounds, screen_size).is_ok()
-        {
-            if let Ok(att) = ImageAttachment::from_file(&save_path) {
+        let request = crate::screenshot::CaptureRequest {
+            save_path: save_path.clone(),
+            target: crate::screenshot::CaptureTarget::Window {
+                x11_window_id: None,
+                bounds,
+                screen_size,
+            },
+        };
+        match crate::screenshot::capture(&request) {
+            Ok(captured) => {
                 return ToolOutput {
                     content: json!({
                         "ok": true,
                         "session_id": target.session_id,
                         "pid": target.pid,
                         "path": path_str,
-                        "method": "xdg_screenshot_portal",
+                        "method": captured.method,
+                        "width": captured.width,
+                        "height": captured.height,
                         "bounds": bounds.map(|(x, y, w, h)| json!([x, y, w, h])),
                     })
                     .to_string(),
-                    attached_image: Some(att),
+                    attached_image: Some(captured.attachment),
                 };
             }
-        }
-
-        if let Some(err) = portal_err {
-            return ToolOutput::text(
-                json!({
-                    "ok": false,
-                    "error": format!("Screenshot capture failed: {err}")
-                })
-                .to_string(),
-            );
+            Err(err) => {
+                return ToolOutput::text(
+                    json!({
+                        "ok": false,
+                        "error": format!("Screenshot capture failed: {err}")
+                    })
+                    .to_string(),
+                );
+            }
         }
     }
 
@@ -1522,35 +1417,8 @@ fn pid_is_alive(pid: u32) -> bool {
     pid != 0
 }
 
-#[cfg(unix)]
 fn terminate_process_tree(pid: u32, force: bool) {
-    if pid == 0 {
-        return;
-    }
-    let sig = if force { "-KILL" } else { "-TERM" };
-    let neg = format!("-{pid}");
-    let _ = Command::new("kill")
-        .args([sig, &neg])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = Command::new("kill")
-        .args([sig, &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-}
-
-#[cfg(not(unix))]
-fn terminate_process_tree(pid: u32, _force: bool) {
-    if pid == 0 {
-        return;
-    }
-    let _ = Command::new("taskkill")
-        .args(["/F", "/T", "/PID", &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    crate::util::terminate_process_tree(pid, force);
 }
 
 const ATSPI_HELPER_PY: &str = r#"

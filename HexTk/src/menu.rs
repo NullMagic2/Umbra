@@ -13,17 +13,12 @@ use crate::accelerator::{AcceleratorGroup, AcceleratorMap};
 use crate::action::{Action, ActionActivationBlock, ActionProperty, ActionSnapshot};
 use crate::box_layout::BoxOrientation;
 use crate::check_button::CheckButton;
-use crate::font::Font;
 use crate::geometry::PixelRect;
 use crate::identity::OwnerId;
 use crate::signal::{HandlerId, Signal};
 use crate::vector_path::FlattenOptions;
 use crate::widget::{Button, WeakWidgetState, WidgetError, WidgetState};
 use crate::widget_object::{OwnedWidget, WidgetObject};
-use crate::widget_paint::{
-    WidgetIndicatorKind, WidgetIndicatorMetrics, WidgetPaint, WidgetPaintError,
-    WidgetPaintSnapshot, WidgetPaintStyle,
-};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -384,7 +379,7 @@ impl MenuIndicatorCapture {
     fn size(&self) -> Result<[i32; 2], MenuError> {
         let style = self.style.computed();
         let insets =
-            crate::legacy_style::css_gadget_insets(style.clone()).map_err(menu_native_error)?;
+            crate::css_paint::css_gadget_insets(style.clone()).map_err(menu_native_error)?;
         let content = |minimum: u32| {
             if minimum > 0 {
                 minimum
@@ -489,7 +484,7 @@ impl MenuItemLayoutCapture {
             .map_err(menu_native_error)?
             .computed();
         let insets =
-            crate::legacy_style::css_gadget_insets(root.clone()).map_err(menu_native_error)?;
+            crate::css_paint::css_gadget_insets(root.clone()).map_err(menu_native_error)?;
         let image = item
             .visible_image()
             .filter(|_| item.0.class.places_image_in_toggle_area());
@@ -516,7 +511,7 @@ impl MenuItemLayoutCapture {
         };
         let style = arrow.computed();
         let insets =
-            crate::legacy_style::css_gadget_insets(style.clone()).map_err(menu_native_error)?;
+            crate::css_paint::css_gadget_insets(style.clone()).map_err(menu_native_error)?;
         Ok([
             (i64::from(style.minimum_width) + insets.horizontal()).max(0) as i32,
             (i64::from(style.minimum_height) + insets.vertical()).max(0) as i32,
@@ -636,12 +631,12 @@ impl MenuItemLayoutCapture {
             item.0.arrow.gadget.set(Some(Some(allocation)));
         }
         let style = arrow.computed();
-        let content = crate::legacy_style::css_gadget_content(style.clone(), allocation)
+        let content = crate::css_paint::css_gadget_content(style.clone(), allocation)
             .map_err(menu_native_error)?;
-        let icon = crate::legacy_style::css_icon_clip(style.clone(), content)
+        let icon = crate::css_paint::css_icon_clip(style.clone(), content)
             .map_err(menu_native_error)?;
         let content_clip = content.union(&icon).map_err(menu_native_error)?;
-        let clip = crate::legacy_style::css_gadget_clip(style, allocation, Some(content_clip))
+        let clip = crate::css_paint::css_gadget_clip(style, allocation, Some(content_clip))
             .map_err(menu_native_error)?;
         self.arrow_clip.set(Some(clip));
         Ok(())
@@ -671,11 +666,11 @@ impl MenuItemLayoutCapture {
             };
             item.0.arrow.indicator.set(Some(allocation));
             let style = indicator.style.computed();
-            let inner = crate::legacy_style::css_gadget_content(style.clone(), allocation)
+            let inner = crate::css_paint::css_gadget_content(style.clone(), allocation)
                 .map_err(menu_native_error)?;
-            let icon = crate::legacy_style::css_icon_clip(style.clone(), inner)
+            let icon = crate::css_paint::css_icon_clip(style.clone(), inner)
                 .map_err(menu_native_error)?;
-            let clip = crate::legacy_style::css_gadget_clip(style, allocation, Some(icon))
+            let clip = crate::css_paint::css_gadget_clip(style, allocation, Some(icon))
                 .map_err(menu_native_error)?;
             self.indicator_clip.set(Some(clip));
         }
@@ -722,7 +717,7 @@ impl MenuItemLayoutCapture {
         &self,
         style: crate::css::CssComputedStyle,
     ) -> Result<crate::css::CssInsets, MenuError> {
-        crate::legacy_style::css_gadget_insets(style).map_err(menu_native_error)
+        crate::css_paint::css_gadget_insets(style).map_err(menu_native_error)
     }
 
     pub(crate) fn allocation_clip(
@@ -749,7 +744,7 @@ impl MenuItemLayoutCapture {
         } else {
             None
         };
-        let clip = crate::legacy_style::css_gadget_clip(style, allocation, content)
+        let clip = crate::css_paint::css_gadget_clip(style, allocation, content)
             .map_err(menu_native_error)?;
         match self.indicator_clip.get() {
             Some(indicator) => clip.union(&indicator).map_err(menu_native_error),
@@ -779,24 +774,6 @@ impl MenuItemLayoutCapture {
         }
         if let (Some(indicator), Some(allocation)) = (&self.indicator, item.0.arrow.indicator.get())
         {
-            // gtk_check_menu_item_draw calls the class draw_indicator on every drawn frame
-            // (probe gtk3-s05 menus5 ind rows); the class answers a paint snapshot.
-            let extent = |value: i32| u32::try_from(value.max(0)).unwrap_or(0);
-            if let Ok(bounds) = PixelRect::new(
-                i64::from(allocation.x),
-                i64::from(allocation.y),
-                extent(allocation.width),
-                extent(allocation.height),
-            ) {
-                let metrics = WidgetIndicatorMetrics {
-                    size: extent(allocation.width.max(allocation.height)),
-                    ..WidgetIndicatorMetrics::default()
-                };
-                let _ = item
-                    .0
-                    .class
-                    .draw_indicator(&CheckMenuItem(item.clone()), bounds, metrics);
-            }
             let style = indicator.style.computed();
             if let Some(content) = menu_draw_gadget_box(context, allocation, style)? {
                 let paint = menu_icon_request(context, content)
@@ -845,15 +822,15 @@ fn menu_draw_gadget_box(
         Err(error) => return Err(error),
     }
     let content =
-        crate::legacy_style::css_gadget_content(style, allocation).map_err(menu_native_error)?;
+        crate::css_paint::css_gadget_content(style, allocation).map_err(menu_native_error)?;
     Ok((content.width > 0 && content.height > 0).then_some(content))
 }
 
 fn menu_icon_request(
     context: &crate::widget::WidgetDrawContext,
     content: crate::geometry::GdkRectangle,
-) -> crate::legacy_style::CssIconPaintRequest {
-    crate::legacy_style::CssIconPaintRequest {
+) -> crate::css_paint::CssIconPaintRequest {
+    crate::css_paint::CssIconPaintRequest {
         bounds: crate::geometry::LogicalRect {
             x: f64::from(content.x),
             y: f64::from(content.y),
@@ -872,6 +849,7 @@ fn menu_icon_request(
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
+#[allow(dead_code)]
 pub(crate) enum UiSeparatorMode {
     Smart,
     Visible,
@@ -1144,24 +1122,6 @@ pub trait MenuItemClass {
     }
 
     fn group_changed(&self, _item: &RadioMenuItem) {}
-
-    fn draw_indicator(
-        &self,
-        item: &CheckMenuItem,
-        bounds: PixelRect,
-        metrics: WidgetIndicatorMetrics,
-    ) -> Result<WidgetPaintSnapshot, WidgetPaintError> {
-        WidgetPaintSnapshot::capture_check_indicator(
-            &item.0.0.body,
-            bounds,
-            metrics,
-            if item.get_draw_as_radio() {
-                WidgetIndicatorKind::Radio
-            } else {
-                WidgetIndicatorKind::Check
-            },
-        )
-    }
 }
 
 struct StandardMenuItemClass;
@@ -1433,9 +1393,6 @@ impl MenuItem {
         let widget = body.widget();
         if separator.is_some() {
             widget.set_constructed_type("GtkSeparatorMenuItem", "separator");
-            widget
-                .style_class()
-                .set_accessible_role(crate::accessibility::AccessibleRole::SEPARATOR);
         } else {
             let name = match kind {
                 MenuItemKind::Plain => "GtkMenuItem",
@@ -1634,13 +1591,7 @@ impl MenuItem {
         self.0.ui_empty_filler.get()
     }
 
-    pub(crate) fn mark_ui_empty_filler(&self) {
-        self.0.ui_empty_filler.set(true);
-    }
 
-    pub(crate) fn set_ui_separator_mode(&self, mode: UiSeparatorMode) {
-        self.0.ui_separator_mode.set(mode);
-    }
 
     fn is_menu_content(&self) -> bool {
         !self.is_separator_item() && !self.is_tearoff() && !self.is_ui_empty_filler()
@@ -2592,48 +2543,6 @@ impl MenuItem {
         Ok(())
     }
 
-    pub fn capture_paint(
-        &self,
-        bounds: PixelRect,
-        metrics: WidgetIndicatorMetrics,
-    ) -> Result<MenuItemPaint, WidgetPaintError> {
-        let paint = if let Some(separator) = &self.0.separator {
-            let horizontal = separator
-                .styled_request(crate::widget_layout::WidgetLayoutAxis::Horizontal)
-                .map_err(WidgetPaintError::Separator)?;
-            let vertical = separator
-                .styled_request(crate::widget_layout::WidgetLayoutAxis::Vertical)
-                .map_err(WidgetPaintError::Separator)?;
-            let request = |size: crate::widget_layout::WidgetAxisSize| {
-                let extent =
-                    || WidgetPaintError::Separator(crate::separator::SeparatorError::ExtentLimit);
-                crate::layout::RequestedSize::new(
-                    u32::try_from(size.minimum).map_err(|_| extent())?,
-                    u32::try_from(size.natural).map_err(|_| extent())?,
-                )
-                .map_err(|_| extent())
-            };
-            WidgetPaintSnapshot::capture_separator(
-                separator,
-                bounds,
-                crate::box_layout::BoxMeasurement {
-                    horizontal: request(horizontal)?,
-                    vertical: request(vertical)?,
-                },
-            )?
-        } else if self.kind() == MenuItemKind::Plain {
-            WidgetPaintSnapshot::capture_button(&self.button(), bounds)?
-        } else {
-            self.0
-                .class
-                .draw_indicator(&CheckMenuItem(self.clone()), bounds, metrics)?
-        };
-        Ok(MenuItemPaint {
-            paint,
-            selected: self.is_selected(),
-        })
-    }
-
     pub fn connect_activate(&self, callback: impl Fn(&MenuItem) + 'static) -> HandlerId {
         self.0.activated.connect(callback)
     }
@@ -3004,9 +2913,6 @@ impl TearoffMenuItem {
         )?;
         item.widget()
             .set_constructed_type("GtkTearoffMenuItem", "menuitem");
-        item.widget()
-            .style_class()
-            .set_accessible_role(crate::accessibility::AccessibleRole::TEAR_OFF_MENU_ITEM);
         class.item.replace(item.downgrade());
         Ok(Self(item))
     }
@@ -3031,24 +2937,6 @@ impl WidgetObject for TearoffMenuItem {
 
     fn widget_state(&self) -> WidgetState {
         self.0.widget()
-    }
-}
-
-pub struct MenuItemPaint {
-    pub paint: WidgetPaintSnapshot,
-    pub selected: bool,
-}
-
-impl MenuItemPaint {
-    pub fn paint(
-        self,
-        font: Arc<Font>,
-        normal: WidgetPaintStyle,
-        selected: WidgetPaintStyle,
-        flatten: FlattenOptions,
-    ) -> Result<WidgetPaint, WidgetPaintError> {
-        self.paint
-            .paint(font, if self.selected { selected } else { normal }, flatten)
     }
 }
 
@@ -4438,6 +4326,11 @@ impl MenuShell {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_popup_parent_for_test(&self, parent: Option<&MenuShell>) -> Result<(), MenuError> {
+        self.set_popup_parent(parent)
+    }
+
     pub fn get_popup_delay(&self) -> u32 {
         self.0.class.get_popup_delay(self)
     }
@@ -4573,9 +4466,6 @@ impl MenuShell {
         result
     }
 
-    pub(crate) fn enable_ui_separators(&self) {
-        self.0.ui_separators.set(true);
-    }
 
     fn synchronize_ui_content_once(&self) -> Result<(), MenuError> {
         if self.widget().is_destroyed() {
@@ -5432,6 +5322,10 @@ impl MenuShell {
             T::EnterNotify | T::LeaveNotify => self.handle_crossing_event(event),
             T::MotionNotify => self.handle_motion_event(event),
             T::ButtonPress | T::ButtonRelease => self.handle_button_event(event),
+            T::GrabBroken => {
+                self.cancel()?;
+                Ok(true)
+            }
             _ => self.handle_key_event(event),
         }
     }
@@ -6267,6 +6161,7 @@ struct MenuNativePopupInner {
     tearoff_feedback: Cell<bool>,
     // The transient parent of the last opening; popdown unsets the Window's own.
     last_parent: RefCell<Option<crate::window::WeakWindow>>,
+    applied_transient: Cell<Option<Option<u32>>>,
 }
 
 // Ends a nested placement wait at the next placement feedback, at the end of the pass (or of
@@ -6326,6 +6221,7 @@ impl Drop for MenuPopupWidgetWatch {
 
 struct MenuPopupAnchorWatch {
     widget: Option<MenuPopupWidgetWatch>,
+    parent_backdrop: Option<(WeakWidgetState, HandlerId)>,
     windows: Vec<(crate::gdk_window::GdkWindow, HandlerId)>,
     screen: Option<crate::gdk_desktop::GdkNativeScreen>,
     monitors: Option<HandlerId>,
@@ -6334,6 +6230,11 @@ struct MenuPopupAnchorWatch {
 impl Drop for MenuPopupAnchorWatch {
     fn drop(&mut self) {
         drop(self.widget.take());
+        if let Some((parent, handler)) = self.parent_backdrop.take() {
+            if let Some(parent) = parent.upgrade() {
+                parent.disconnect_state_flags_changed(handler);
+            }
+        }
         for (window, handler) in &self.windows {
             window.disconnect_event(*handler);
         }
@@ -6533,6 +6434,7 @@ impl MenuNativePopup {
             placement_waker: RefCell::new(None),
             tearoff_feedback: Cell::new(false),
             last_parent: RefCell::new(None),
+            applied_transient: Cell::new(None),
         }));
         let weak = Rc::downgrade(&popup.0);
         let handler = menu.widget().connect_changed(move |change| {
@@ -6636,6 +6538,7 @@ impl MenuNativePopup {
             let popup = MenuNativePopup(inner);
             if popup.0.anchor_epoch.get() == epoch && popup.wants_visible() {
                 if let Some(menu) = popup.0.menu.upgrade() {
+                    let _ = menu.shell().deactivate();
                     if let Err(error) = menu.popdown() {
                         menu_class_error(&menu, error);
                     }
@@ -6658,25 +6561,61 @@ impl MenuNativePopup {
                 windows.push(window);
             }
         }
+        let parent_native_id = parent
+            .and_then(|parent| parent.widget().get_window())
+            .map(|window| window.native_window().id());
         let windows = windows
             .into_iter()
             .map(|window| {
                 let callback = reposition.clone();
+                let close_on_blur = close.clone();
                 let previous = Cell::new(None);
                 let source = window.native_window().id();
-                let handler = window.connect_event(move |event| {
-                    if let crate::x11::X11EventKind::Configure {
+                let handler = window.connect_event(move |event| match event.kind {
+                    crate::x11::X11EventKind::Configure {
                         window, geometry, ..
-                    } = event.kind
-                    {
+                    } => {
                         if window == source && previous.replace(Some(geometry)) != Some(geometry) {
                             callback();
                         }
                     }
+                    // Dismiss the popup immediately if the parent toplevel genuinely loses
+                    // focus (e.g. Alt+Tab / clicking another app). Ignore NotifyGrab/Ungrab
+                    // (modes 1, 2, 4, 5) which come from our own popup grab.
+                    crate::x11::X11EventKind::Focus {
+                        window,
+                        focused: false,
+                        mode,
+                        ..
+                    } if parent_native_id == Some(window)
+                        && window == source
+                        && !matches!(mode, 1 | 2 | 4 | 5) =>
+                    {
+                        close_on_blur();
+                    }
+                    _ => {}
                 });
                 (window, handler)
             })
             .collect();
+        let parent_backdrop = parent
+            .map(|parent| -> Result<_, MenuError> {
+                let parent_widget = parent.widget();
+                let close_on_backdrop = close.clone();
+                let handler = parent_widget.connect_state_flags_changed(move |change| {
+                    if change
+                        .current
+                        .contains(crate::widget::WidgetStateFlags::BACKDROP)
+                        && !change
+                            .previous
+                            .contains(crate::widget::WidgetStateFlags::BACKDROP)
+                    {
+                        close_on_backdrop();
+                    }
+                })?;
+                Ok((parent_widget.downgrade(), handler))
+            })
+            .transpose()?;
         let widget = anchor.map(|anchor| -> Result<_, MenuError> {
             let callback = reposition.clone();
             let previous = Cell::new((anchor.allocation(), anchor.get_scale_factor().ok()));
@@ -6710,6 +6649,7 @@ impl MenuNativePopup {
             .map(|screen| screen.connect_monitors_changed(move |_| reposition()));
         self.0.anchor_watch.replace(Some(MenuPopupAnchorWatch {
             widget,
+            parent_backdrop,
             windows,
             screen,
             monitors,
@@ -6865,7 +6805,10 @@ impl MenuNativePopup {
         widget_popup_anchor(widget, &parent, widget_anchor, menu_anchor)?;
         let item = widget.menu_item_owner();
         let parent_shell = item.as_ref().and_then(MenuItem::parent_shell);
-        self.popup_with_input(
+        if !parent.is_focused_for_input() {
+            return Ok(());
+        }
+        let result = self.popup_with_input(
             MenuPopupPlacement::Widget {
                 widget: widget.downgrade(),
                 widget_anchor,
@@ -6875,7 +6818,18 @@ impl MenuNativePopup {
             parent_shell.as_ref(),
             item.as_ref(),
             Some(&parent),
-        )
+        );
+        if result.is_ok() {
+            if let Some(menu) = self.0.menu.upgrade() {
+                parent.set_active_widget_menu(Some(crate::window::ActiveWidgetMenu {
+                    menu: menu.downgrade(),
+                    anchor: widget.downgrade(),
+                    widget_anchor,
+                    menu_anchor,
+                }));
+            }
+        }
+        result
     }
 
     /// The trigger or current event window's toplevel becomes the transient parent; the pointer,
@@ -7640,6 +7594,12 @@ impl MenuNativePopup {
         if parent.is_some() && native_parent.is_none() {
             return Err(MenuError::MissingNativePopup);
         }
+        let desired_parent_id = native_parent
+            .as_ref()
+            .map(|native| native.native_window().id());
+        if self.0.applied_transient.get() == Some(desired_parent_id) {
+            return Ok(());
+        }
         if let Some(native_parent) = native_parent.as_ref() {
             if native_parent.get_display() != self.0.native.native_window().get_display() {
                 return Err(MenuError::WrongDisplay);
@@ -7665,6 +7625,7 @@ impl MenuNativePopup {
             .set_transient_for(native_parent.as_ref())
             .await
             .map_err(menu_native_error)?;
+        self.0.applied_transient.set(Some(desired_parent_id));
         self.check(generation, visible)
     }
 
@@ -7708,11 +7669,17 @@ impl MenuNativePopup {
             }
             owner.widget().unmap().await.map_err(menu_native_error)?;
             self.check(generation, false)?;
-            return self.synchronize_transient(generation, false).await;
+            return Ok(());
         }
         self.synchronize_transient(generation, true).await?;
         current()?;
         let menu = self.0.menu.upgrade().ok_or(MenuError::StaleOperation)?;
+        if let Some(parent) = owner.transient_for() {
+            if !parent.is_focused_for_input() {
+                let _ = menu.popdown();
+                return Ok(());
+            }
+        }
         let placement = self.0.placement.borrow().clone();
         // A set monitor matters to legacy placement only (probe gtk3-s05 menus5).
 
@@ -7720,7 +7687,7 @@ impl MenuNativePopup {
         // only after the Menu has real native geometry.
         let retained = self.0.grab_transfer.take();
         let grab_epoch = self.0.grab_epoch.get();
-        let policy = menu.popup_policy();
+        let mut policy = menu.popup_policy();
         let window = self.0.native.native_window();
         self.0
             .native
@@ -7743,6 +7710,16 @@ impl MenuNativePopup {
                     .filter(|widget| !widget.is_destroyed())
                     .ok_or(MenuError::StaleOperation)?;
                 let parent = owner.transient_for().ok_or(MenuError::MissingNativePopup)?;
+                use crate::gdk_window::{GdkAnchorHints, GdkGravity::*};
+                let below = matches!(widget_anchor, SouthWest | South | SouthEast)
+                    && matches!(menu_anchor, NorthWest | North | NorthEast);
+                let above = matches!(widget_anchor, NorthWest | North | NorthEast)
+                    && matches!(menu_anchor, SouthWest | South | SouthEast);
+                if below || above {
+                    // Never slide a widget-anchored vertical dropdown over its own anchor bar;
+                    // flip or resize/scroll instead, flush with the anchor control.
+                    policy.anchor_hints = policy.anchor_hints.difference(GdkAnchorHints::SLIDE_Y);
+                }
                 Some(widget_popup_anchor(
                     &widget,
                     &parent,
@@ -7891,6 +7868,11 @@ impl MenuNativePopup {
                 .map_err(menu_native_error)?;
             check()?;
         }
+        // Paint the popup immediately on map so compositor fade-in shows the finished menu
+        // on frame 0 instead of an empty/transparent rectangle popping in a tick later.
+        window.mark_tree_full_damage();
+        let _ = window.process_updates(true).await;
+        check()?;
         if let Some(transfer) = transfer.as_ref() {
             let role = self.acquire_grab_handoff(generation, transfer).await?;
             if let Some(previous) = handoff.role.replace(role.clone()) {
@@ -8827,59 +8809,7 @@ fn menu_draw_solid_frame(
     computed
         .check_uniform_border_paint()
         .map_err(MenuError::Css)?;
-    if computed.border_radii != crate::css::CssBorderRadii::default() {
-        return Err(MenuError::UnsupportedPopupStyle);
-    }
-    let srgb = |color: crate::color::ProfiledColor| {
-        color
-            .convert(crate::color::RgbProfile::Srgb)
-            .color
-            .to_pixel()
-    };
-    context.fill(bounds, srgb(computed.background))?;
-    // CSS image layers paint over the background color, before the border.
-    if computed.background_image.is_some() {
-        let layers = computed
-            .background_image_layers(crate::geometry::LogicalRect {
-                x: bounds.x() as f64,
-                y: bounds.y() as f64,
-                width: f64::from(bounds.width()),
-                height: f64::from(bounds.height()),
-            })
-            .map_err(menu_native_error)?;
-        let fills =
-            crate::css_image::css_background_fills(layers, None).map_err(menu_native_error)?;
-        context
-            .paint_vector_paints(&fills)
-            .map_err(menu_native_error)?;
-    }
-    let border = computed
-        .border_width
-        .min(bounds.width() / MENU_FRAME_EDGES)
-        .min(bounds.height() / MENU_FRAME_EDGES);
-    if border == 0 {
-        return Ok(());
-    }
-    let color = srgb(computed.border);
-    let edge = i64::from(border);
-    let (inner_y, inner_height) = (
-        bounds.y() + edge,
-        bounds.height() - border * MENU_FRAME_EDGES,
-    );
-    for (x, y, width, height) in [
-        (bounds.x(), bounds.y(), bounds.width(), border),
-        (bounds.x(), bounds.bottom() - edge, bounds.width(), border),
-        (bounds.x(), inner_y, border, inner_height),
-        (bounds.right() - edge, inner_y, border, inner_height),
-    ] {
-        if width != 0 && height != 0 {
-            context.fill(
-                PixelRect::new(x, y, width, height).map_err(menu_native_error)?,
-                color,
-            )?;
-        }
-    }
-    Ok(())
+    crate::css_paint::paint_css_box(&computed, context, bounds).map_err(menu_native_error)
 }
 
 impl Menu {
@@ -9386,7 +9316,7 @@ impl Menu {
             rectangle.width.max(1),
             rectangle.height.max(1),
         );
-        drop(self.0.native_geometry.take());
+        let previous_geometry = self.0.native_geometry.take();
         self.widget()
             .set_allocation_unchecked(rectangle)
             .map_err(menu_native_error)?;
@@ -9440,11 +9370,19 @@ impl Menu {
         let native = self.0.native.borrow().clone();
         if let Some(native) = native {
             self.native_ready().map_err(menu_native_error)?;
-            for (window, rect) in [
-                (&native.outer.window, rectangle),
-                (&native.viewport.window, scroll.viewport),
-                (&native.bin.window, bin),
+            let prev = previous_geometry.as_deref();
+            for (window, rect, old) in [
+                (&native.outer.window, rectangle, prev.map(|g| g.allocation)),
+                (
+                    &native.viewport.window,
+                    scroll.viewport,
+                    prev.map(|g| g.viewport),
+                ),
+                (&native.bin.window, bin, prev.map(|g| g.bin)),
             ] {
+                if old == Some(rect) {
+                    continue;
+                }
                 let (x, y, width) = (f64::from(rect.x), f64::from(rect.y), f64::from(rect.width));
                 let resize = window.move_resize(x, y, width, f64::from(rect.height));
                 let worker = window.native_display().worker();
@@ -9522,6 +9460,9 @@ impl MenuWidgetClass {
 }
 
 impl crate::widget::WidgetClass for MenuWidgetClass {
+    fn can_draw_directly(&self) -> bool {
+        true
+    }
     // gtk_menu_focus: a menu and its items never take the keyboard focus through traversal.
     fn focus(&self, _request: &crate::widget::WidgetFocusRequest) -> Result<bool, WidgetError> {
         Ok(false)
@@ -9661,9 +9602,37 @@ impl Menu {
         let (x, y) = (i64::from(allocation.x), i64::from(allocation.y));
         let bounds = PixelRect::new(x, y, allocation.width as u32, allocation.height as u32)
             .map_err(menu_native_error)?;
-        menu_draw_solid_frame(&draw.context, bounds, computed)?;
-        for arrow in geometry.arrows.clone().into_iter().flatten() {
-            self.draw_scroll_arrow(draw, arrow, allocation)?;
+        // A native draw of one window paints what that window shows: the items are in the
+        // bin window, which covers them in the two windows behind it.
+        let target = draw.context.target_window()?;
+        let native = self.0.native.borrow().clone();
+        let shows = |window: &MenuNativeWindow| match &target {
+            Some(target) => window.window.shares_object_with(target),
+            None => true,
+        };
+        let (frame, items) = match &native {
+            Some(native) => (shows(&native.outer), shows(&native.bin)),
+            None => (true, true),
+        };
+        if frame {
+            menu_draw_solid_frame(&draw.context, bounds, computed)?;
+            for arrow in geometry.arrows.clone().into_iter().flatten() {
+                self.draw_scroll_arrow(draw, arrow, allocation)?;
+            }
+        } else {
+            // Viewport and bin windows sit strictly inside the menu's padding/border box;
+            // fill only the damaged clip rectangle with the background instead of
+            // re-rasterizing the full rounded outer border on every item hover.
+            if let Some(fill_rect) = draw.context.clip.intersection(bounds) {
+                let mut bg = computed;
+                bg.border_width = 0;
+                bg.border_widths = crate::css::CssBorderWidths::default();
+                bg.border_radii = crate::css::CssBorderRadii::default();
+                menu_draw_solid_frame(&draw.context, fill_rect, bg)?;
+            }
+        }
+        if !items {
+            return Ok(());
         }
         let viewport = geometry.viewport;
         let (x, y) = (x + i64::from(viewport.x), y + i64::from(viewport.y));
@@ -10343,7 +10312,7 @@ impl Menu {
             ),
             state: RefCell::new(MenuState {
                 monitor: -1,
-                reserve_toggle_size: true,
+                reserve_toggle_size: false,
                 ..MenuState::default()
             }),
             changed: Signal::new(),
@@ -10399,6 +10368,21 @@ impl Menu {
         // An anchor without a window gives gtk_menu_popup_at_widget no rect window: the menu
         // opens through legacy positioning at the pointer, without popped-up (probe menus5).
         if widget.get_window().is_none() && !widget.is_destroyed() {
+            if let Some(parent) = widget.containing_window()? {
+                if !parent.is_focused_for_input() {
+                    return Ok(());
+                }
+                let result = self.popup_for_device(None, None, None, None, 0, 0);
+                if result.is_ok() {
+                    parent.set_active_widget_menu(Some(crate::window::ActiveWidgetMenu {
+                        menu: self.downgrade(),
+                        anchor: widget.downgrade(),
+                        widget_anchor,
+                        menu_anchor,
+                    }));
+                }
+                return result;
+            }
             return self.popup_for_device(None, None, None, None, 0, 0);
         }
         self.popup_binding(Some(widget))?
@@ -10582,14 +10566,6 @@ impl Menu {
         self.attach_internal(&item.widget(), Some(attached), None, OwnerId::new())
     }
 
-    pub(crate) fn attach_owned(
-        &self,
-        widget: &WidgetState,
-        detacher: Option<MenuDetacher>,
-        identity: OwnerId,
-    ) -> Result<(), MenuError> {
-        self.attach_internal(widget, None, detacher, identity)
-    }
 
     fn attach_internal(
         &self,
@@ -11311,8 +11287,14 @@ impl Menu {
         shell.deselect()?;
         if let Some(owner) = popup.as_ref().map(|popup| popup.0.native.owner()) {
             owner.widget().hide()?;
-            if owner.transient_for().is_some() {
+            if let Some(parent) = owner.transient_for() {
+                parent.clear_active_widget_menu_for(self);
                 owner.set_transient_for(None).map_err(menu_native_error)?;
+            }
+        }
+        if let Some(attach) = self.get_attach_widget() {
+            if let Ok(Some(parent)) = attach.containing_window() {
+                parent.clear_active_widget_menu_for(self);
             }
         }
         if self.get_tearoff_state() {
@@ -11618,6 +11600,9 @@ pub struct MenuBar(Rc<MenuBarInner>);
 struct MenuBarClass(Weak<MenuBarInner>);
 
 impl crate::widget::WidgetClass for MenuBarClass {
+    fn can_draw_directly(&self) -> bool {
+        true
+    }
     // GtkMenuShell keeps gtk_container_map: mapping the bar maps its visible items.
     fn map<'a>(&'a self, widget: &'a WidgetState) -> crate::widget::WidgetNativeClassFuture<'a> {
         Box::pin(widget.map_container_default())
@@ -11841,7 +11826,7 @@ impl MenuBar {
             minimum(style.minimum_width)?,
             minimum(style.minimum_height)?,
         ];
-        let insets = crate::legacy_style::css_gadget_insets(style).map_err(menu_native_error)?;
+        let insets = crate::css_paint::css_gadget_insets(style).map_err(menu_native_error)?;
         Ok((insets, sizes))
     }
 
@@ -12157,9 +12142,6 @@ impl SeparatorMenuItem {
         let item = MenuItem::with_class(Some(label), false, Rc::new(StandardMenuItemClass))?;
         let widget = item.widget();
         widget.set_constructed_type("GtkSeparatorMenuItem", "separator");
-        widget
-            .style_class()
-            .set_accessible_role(crate::accessibility::AccessibleRole::SEPARATOR);
         item.0.labeled_separator.set(true);
         Ok(item)
     }

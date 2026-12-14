@@ -9,39 +9,16 @@
 
 #![deny(unsafe_code)]
 
-use crate::box_layout::BoxOrientation;
-use crate::check_button::{
-    CheckButton, CheckButtonSnapshot, DEFAULT_CHECK_INDICATOR_GAP, DEFAULT_CHECK_INDICATOR_SIZE,
-};
-use crate::color::{ColorError, ProfiledColor, RgbProfile};
+use crate::check_button::{DEFAULT_CHECK_INDICATOR_GAP, DEFAULT_CHECK_INDICATOR_SIZE};
+use crate::color::{ColorError, ProfiledColor};
 use crate::css::CssGradientPaintError;
-use crate::entry::{
-    Entry, EntryDisplayKind, EntryError, EntryProgressGeometry, EntryProgressLayout,
-    EntryProgressSnapshot,
-};
-use crate::expander::{Expander, ExpanderError, ExpanderGeometry};
+use crate::entry::{Entry, EntryDisplayKind, EntryError, EntryProgressGeometry, EntryProgressSnapshot};
 use crate::font::Font;
 use crate::font_chooser::{FontChooserError, FontMap};
-use crate::geometry::{GeometryError, PixelDimensions, PixelRect};
-use crate::level_bar::{LevelBar, LevelBarError, LevelBarGeometry};
-use crate::progress_bar::{
-    ProgressBar, ProgressBarEllipsize, ProgressBarError, ProgressBarGeometry,
-    ProgressBarLayoutMetrics,
-};
-use crate::radio_button::RadioButton;
-use crate::scale::{
-    Scale, ScaleError, ScaleGeometry, ScaleLayoutInput, ScaleLayoutMetrics,
-    ScalePresentationSnapshot,
-};
-use crate::scaling::{ScaleFactor, ScalingError};
-use crate::scrollbar::{
-    Scrollbar, ScrollbarError, ScrollbarGeometry, ScrollbarLayoutInput, ScrollbarLayoutMetrics,
-    ScrollbarSnapshot, ScrollbarStepper,
-};
-use crate::separator::{Separator, SeparatorError, SeparatorGeometry};
-use crate::spin_button::SpinButton;
-use crate::spinner::{Spinner, SpinnerError, SpinnerGeometry};
-use crate::switch::{Switch, SwitchError, SwitchSnapshot};
+use crate::geometry::{GeometryError, PixelRect};
+use crate::scaling::ScalingError;
+use crate::scrollbar::ScrollbarError;
+use crate::separator::SeparatorError;
 use crate::text_attributes::TextAttributeKey;
 use crate::text_layout::{
     ShapedPieceLayout, ShapedTextLayout, ShapedTextLayoutOptions, ShapedTextPiece,
@@ -57,14 +34,12 @@ use crate::vector_path::{
     FlattenOptions, PathBuilder, PathCommand, PathError, PathFillRule, PathPoint,
 };
 use crate::vector_render::{
-    VectorClipRect, VectorClippedFill, VectorClippedPaintFill, VectorCompositing, VectorCoverage,
-    VectorFill, VectorPaint, VectorPaintFill, VectorRenderError,
+    VectorClipRect, VectorClippedPaintFill, VectorFill, VectorPaintFill, VectorRenderError,
 };
-use crate::vector_transform::{LogicalVectorScene, VectorTransform, VectorTransformError};
+use crate::vector_transform::{VectorTransform, VectorTransformError};
 use crate::widget::{
-    Button, ButtonAlignmentSnapshot, ButtonContentError, ButtonContentPaintSnapshot,
-    ButtonImagePosition, ButtonRelief, Label, LabelJustification, LabelSelection, LabelSnapshot,
-    LabelWrapMode, ToggleButton, WidgetError, WidgetState,
+    ButtonContentError, Label, LabelJustification, LabelSelection, LabelSnapshot, LabelWrapMode,
+    WidgetError, WidgetState,
 };
 use crate::widget_layout::WidgetLayoutDirection;
 use std::fmt;
@@ -112,35 +87,18 @@ impl Default for WidgetIndicatorMetrics {
     }
 }
 
-/// Plain captured indicator inputs; workers retain no concrete widget handles.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct WidgetIndicatorSnapshot {
-    pub kind: WidgetIndicatorKind,
-    /// Historical active/mixed/indicator/direction values.
-    pub state: CheckButtonSnapshot,
-    /// Explicit caller metrics, interpreted only when visible indicator painting runs.
-    pub metrics: WidgetIndicatorMetrics,
-}
-
 /// Concrete local source kind; no native class dispatch is inferred.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WidgetPaintKind {
     Image,
-    LevelBar,
-    Spinner,
     /// Caller-styled disclosure body and actual allocated triangle; children paint separately.
-    Expander,
     Separator,
     Scrollbar,
-    Scale,
     /// Numeric entry text using the shared entry paint body; no native arrows.
-    SpinButton,
     /// Concrete check with separate square indicator or ordinary toggle mode.
     CheckButton,
     /// Concrete radio with separate circular indicator or ordinary toggle mode.
     RadioButton,
-    ProgressBar,
-    Switch,
     /// Literal label, emitting text only.
     Label,
     Button,
@@ -763,17 +721,7 @@ pub struct WidgetPaintSnapshot {
     focus_visible: bool,
     mnemonics_visible: bool,
     font_map: Option<FontMap>,
-    switch: Option<SwitchSnapshot>,
-    progress: Option<ProgressBarGeometry>,
-    indicator: Option<WidgetIndicatorSnapshot>,
-    scale: Option<Arc<ScalePaintSnapshot>>,
-    scrollbar: Option<ScrollbarPaintSnapshot>,
-    separator: Option<SeparatorPaintSnapshot>,
-    expander: Option<ExpanderGeometry>,
-    spinner: Option<SpinnerGeometry>,
-    level_bar: Option<Arc<LevelBarGeometry>>,
     label: Option<Arc<LabelPaintSnapshot>>,
-    button: Option<Arc<ButtonPaintSnapshot>>,
     image: Option<Arc<crate::image::ImageSnapshot>>,
     entry: Option<EntryPaintSnapshot>,
     entry_attributes: Option<crate::widget::LabelAttributes>,
@@ -784,32 +732,6 @@ pub struct WidgetPaintSnapshot {
     entry_progress: Option<EntryProgressPaintSnapshot>,
 }
 
-/// Worker-safe Button caption and mark indices; raw alignment is clamped before RTL mirroring.
-/// Relief is captured for caller style; hidden caption bytes are suppressed.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ButtonPaintSnapshot {
-    pub source: String,
-    pub use_underline: bool,
-    pub underline_positions: Vec<usize>,
-    pub mnemonic: Option<char>,
-    pub mnemonic_keyval: u32,
-    pub destroyed: bool,
-    pub alignment: ButtonAlignmentSnapshot,
-    pub relief: ButtonRelief,
-    pub direction: WidgetLayoutDirection,
-    pub content: Option<Arc<ButtonContentPaintSnapshot>>,
-}
-
-impl ButtonPaintSnapshot {
-    fn horizontal_fraction(&self) -> f64 {
-        mirrored(
-            f64::from(self.alignment.xalign.clamp(0.0, 1.0)),
-            self.direction,
-        )
-    }
-}
-
-/// Mirror a start-relative alignment fraction for right-to-left layout.
 fn mirrored(fraction: f64, direction: WidgetLayoutDirection) -> f64 {
     match direction {
         WidgetLayoutDirection::LeftToRight => fraction,
@@ -1019,80 +941,6 @@ pub enum WidgetMnemonicPolicy {
     Visible(TextUnderlineSource),
 }
 
-/// Actual caller-styled allocated separator body.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SeparatorPaintSnapshot {
-    pub geometry: SeparatorGeometry,
-}
-
-/// Frozen source policy and resolved scrollbar geometry, without live UI handles.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ScrollbarPaintSnapshot {
-    pub snapshot: ScrollbarSnapshot,
-    pub geometry: ScrollbarGeometry,
-}
-
-fn button_caption_measurement(
-    width: f64,
-    height: f64,
-) -> Result<crate::box_layout::BoxMeasurement, WidgetPaintError> {
-    let request = |value: f64| {
-        if !value.is_finite()
-            || value < 0.0
-            || value.ceil() > f64::from(crate::layout::MAX_PIXEL_COUNT)
-        {
-            return Err(WidgetPaintError::UnsupportedTextMetrics);
-        }
-        crate::layout::RequestedSize::new(value.ceil() as u32, value.ceil() as u32)
-            .map_err(|_| WidgetPaintError::UnsupportedTextMetrics)
-    };
-    Ok(crate::box_layout::BoxMeasurement {
-        horizontal: request(width)?,
-        vertical: request(height)?,
-    })
-}
-
-fn button_caption_bounds(
-    content: PixelRect,
-    source: &ButtonContentPaintSnapshot,
-) -> Result<PixelRect, WidgetPaintError> {
-    if source.caption_visible && source.caption_is_widget {
-        return Err(WidgetPaintError::ButtonContent(
-            ButtonContentError::UnsupportedCaptionWidget,
-        ));
-    }
-    let Some(image) = source.image.as_ref().filter(|_| source.image_visible) else {
-        return Ok(content);
-    };
-    let image = image.measure()?;
-    let gap = if source.caption_visible {
-        source.spacing
-    } else {
-        0
-    };
-    let (width, height) = if matches!(
-        source.image_position,
-        ButtonImagePosition::Left | ButtonImagePosition::Right
-    ) {
-        (
-            content
-                .width()
-                .saturating_sub(image.horizontal.natural().saturating_add(gap)),
-            content.height(),
-        )
-    } else {
-        (
-            content.width(),
-            content
-                .height()
-                .saturating_sub(image.vertical.natural().saturating_add(gap)),
-        )
-    };
-    PixelRect::new(content.x(), content.y(), width, height).map_err(WidgetPaintError::Geometry)
-}
-
-// Append clipped raster runs; returns true when any run was emitted, which then requires
-// per-sample LinearSamples compositing to avoid seams between runs.
 fn append_raster_image(
     fills: &mut Vec<VectorFill>,
     clips: &mut Option<Vec<Option<VectorClipRect>>>,
@@ -1127,50 +975,6 @@ fn append_raster_image(
 
 // Natural content may exceed its allocation; slots keep natural size while image pixels are
 // clipped to the allocation. Returns the clip, caption and image rectangles.
-fn button_content_geometry(
-    source: &ButtonContentPaintSnapshot,
-    bounds: PixelRect,
-    caption: crate::box_layout::BoxMeasurement,
-    direction: WidgetLayoutDirection,
-) -> Result<(Option<PixelRect>, Option<PixelRect>, Option<PixelRect>), WidgetPaintError> {
-    let image = match source.image.as_ref().filter(|_| source.image_visible) {
-        Some(image) => Some(image.measure()?),
-        None => None,
-    };
-    let alignment = (source.alignment.xalign, source.alignment.yalign);
-    let (caption, image) = crate::widget::content_geometry(
-        bounds,
-        caption,
-        image,
-        source.caption_visible,
-        source.image_position,
-        source.spacing,
-        alignment,
-        direction,
-    )?;
-    let clip = if source.visible {
-        bounds.intersection(bounds)
-    } else {
-        None
-    };
-    Ok((clip, caption, image))
-}
-
-fn append_button_image(
-    fills: &mut Vec<VectorFill>,
-    clips: &mut Option<Vec<Option<VectorClipRect>>>,
-    source: &ButtonContentPaintSnapshot,
-    bounds: PixelRect,
-    clip: PixelRect,
-    flatten: FlattenOptions,
-) -> Result<bool, WidgetPaintError> {
-    let image = source
-        .image
-        .as_ref()
-        .ok_or(ButtonContentError::StaleCapture)?;
-    append_raster_image(fills, clips, image, bounds, clip, flatten)
-}
-
 // Image widgets and inline text images share one raster-cell decomposition into horizontal
 // equal-color runs. Source profiles stay attached to each run until the scene resolves.
 pub(crate) fn raster_pixel_fills(
@@ -1264,17 +1068,7 @@ impl WidgetPaintSnapshot {
             focus_visible: false,
             mnemonics_visible: false,
             font_map: None,
-            switch: None,
-            progress: None,
-            indicator: None,
-            scale: None,
-            scrollbar: None,
-            separator: None,
-            expander: None,
-            spinner: None,
-            level_bar: None,
             label: None,
-            button: None,
             image: None,
             entry: None,
             entry_attributes: None,
@@ -1364,19 +1158,6 @@ impl WidgetPaintSnapshot {
 
     pub fn image(&self) -> Option<&crate::image::ImageSnapshot> {
         self.image.as_deref()
-    }
-
-    /// Capture one Label and its ancestry with explicit LTR layout. Source alignment and wrap
-    /// policy stay authoritative during painting.
-    pub fn capture_label(
-        label: &Label,
-        logical_bounds: PixelRect,
-    ) -> Result<Self, WidgetPaintError> {
-        Self::capture_label_with_direction(
-            label,
-            logical_bounds,
-            WidgetLayoutDirection::LeftToRight,
-        )
     }
 
     /// Capture caller-resolved direction for GTK-derived xalign mirroring. This
@@ -1486,448 +1267,6 @@ impl WidgetPaintSnapshot {
         Ok(self)
     }
 
-    /// Capture Button caption and mnemonic metadata with ancestor visibility and pixels.
-    /// Hidden captions are omitted from display text; no accelerator or Label is created.
-    pub fn capture_button(
-        button: &Button,
-        logical_bounds: PixelRect,
-    ) -> Result<Self, WidgetPaintError> {
-        Self::capture_button_with_direction(
-            button,
-            logical_bounds,
-            WidgetLayoutDirection::LeftToRight,
-        )
-    }
-
-    pub fn capture_button_with_direction(
-        button: &Button,
-        logical_bounds: PixelRect,
-        direction: WidgetLayoutDirection,
-    ) -> Result<Self, WidgetPaintError> {
-        Self::capture_composed_button(
-            WidgetPaintKind::Button,
-            button,
-            logical_bounds,
-            false,
-            direction,
-        )
-    }
-
-    fn capture_composed_button(
-        kind: WidgetPaintKind,
-        button: &Button,
-        bounds: PixelRect,
-        active: bool,
-        direction: WidgetLayoutDirection,
-    ) -> Result<Self, WidgetPaintError> {
-        let (source, content) = match button.capture_content() {
-            Ok(content) => {
-                if content.caption_visible && content.caption_is_widget {
-                    return Err(WidgetPaintError::ButtonContent(
-                        ButtonContentError::UnsupportedCaptionWidget,
-                    ));
-                }
-                if content.image_visible && content.image_is_widget {
-                    return Err(WidgetPaintError::ButtonImageWidgetUnsupported);
-                }
-                (
-                    content.caption.as_ref().clone(),
-                    Some(Arc::new(content.to_paint_snapshot())),
-                )
-            }
-            Err(ButtonContentError::Widget(WidgetError::Destroyed)) => {
-                (button.capture_caption(), None)
-            }
-            Err(error) => return Err(WidgetPaintError::ButtonContent(error)),
-        };
-        let text = if content
-            .as_ref()
-            .is_none_or(|content| content.caption_visible)
-        {
-            source.text
-        } else {
-            String::new()
-        };
-        let active = active || button.interaction().paint_active();
-        let mut snapshot = Self::capture(kind, button.widget(), bounds, text, active, false)?;
-        snapshot.button = Some(Arc::new(ButtonPaintSnapshot {
-            source: source.label,
-            use_underline: source.use_underline,
-            underline_positions: source.underline_positions,
-            mnemonic: source.mnemonic,
-            mnemonic_keyval: source.mnemonic_keyval,
-            destroyed: button.widget().is_destroyed(),
-            alignment: button.alignment_snapshot(),
-            relief: button.relief(),
-            direction,
-            content,
-        }));
-        Ok(snapshot)
-    }
-
-    /// Capture an owning control's active state through its actual Button body.
-    /// The caller supplies resolved direction; no separate indicator is synthesized.
-    pub fn capture_button_state(
-        button: &Button,
-        bounds: PixelRect,
-        active: bool,
-        direction: WidgetLayoutDirection,
-    ) -> Result<Self, WidgetPaintError> {
-        Self::capture_composed_button(
-            WidgetPaintKind::ToggleButton,
-            button,
-            bounds,
-            active,
-            direction,
-        )
-    }
-
-    pub fn capture_toggle(
-        toggle: &ToggleButton,
-        logical_bounds: PixelRect,
-    ) -> Result<Self, WidgetPaintError> {
-        Self::capture_toggle_with_direction(
-            toggle,
-            logical_bounds,
-            WidgetLayoutDirection::LeftToRight,
-        )
-    }
-
-    pub fn capture_toggle_with_direction(
-        toggle: &ToggleButton,
-        bounds: PixelRect,
-        direction: WidgetLayoutDirection,
-    ) -> Result<Self, WidgetPaintError> {
-        let mut snapshot = Self::capture_composed_button(
-            WidgetPaintKind::ToggleButton,
-            &toggle.button(),
-            bounds,
-            toggle.is_active(),
-            direction,
-        )?;
-        if toggle.get_mode() {
-            snapshot.indicator = Some(WidgetIndicatorSnapshot {
-                kind: WidgetIndicatorKind::Check,
-                state: crate::check_button::CheckButtonSnapshot {
-                    active: toggle.is_active(),
-                    presentation: crate::check_button::CheckButtonPresentation {
-                        draw_indicator: true,
-                        inconsistent: toggle.get_inconsistent(),
-                        direction,
-                    },
-                },
-                metrics: WidgetIndicatorMetrics::default(),
-            });
-        }
-        Ok(snapshot)
-    }
-
-    /// Freeze actual delayed backend/handle state and concrete ancestry. Backend
-    /// state chooses the trough palette; animation position chooses the handle.
-    pub fn capture_switch(
-        switch: &Switch,
-        logical_bounds: PixelRect,
-    ) -> Result<Self, WidgetPaintError> {
-        let state = switch.snapshot();
-        let mut snapshot = Self::capture_plain(
-            WidgetPaintKind::Switch,
-            &switch.widget(),
-            logical_bounds,
-            state.state,
-        )?;
-        snapshot.switch = Some(state);
-        Ok(snapshot)
-    }
-
-    pub const fn switch_state(&self) -> Option<SwitchSnapshot> {
-        self.switch
-    }
-
-    /// Freeze progress geometry/display text from one committed source snapshot; supplied requests
-    /// resolve style/font sizes. No font parsing, frame advancement or theme discovery.
-    pub fn capture_progress_bar(
-        progress: &ProgressBar,
-        logical_bounds: PixelRect,
-        metrics: ProgressBarLayoutMetrics,
-    ) -> Result<Self, WidgetPaintError> {
-        let state = progress.snapshot();
-        let mut snapshot = Self::capture(
-            WidgetPaintKind::ProgressBar,
-            &progress.widget(),
-            logical_bounds,
-            state.display_text().unwrap_or_default(),
-            false,
-            false,
-        )?;
-        if snapshot.visible && !logical_bounds.is_empty() {
-            snapshot.progress = Some(state.geometry(logical_bounds, metrics)?);
-        }
-        Ok(snapshot)
-    }
-
-    pub const fn progress_geometry(&self) -> Option<ProgressBarGeometry> {
-        self.progress
-    }
-
-    /// Capture actual check caption, mixed state and concrete ancestor eligibility.
-    /// Existing caption allocation precedes shared text retention bounds.
-    pub fn capture_check(
-        check: &CheckButton,
-        bounds: PixelRect,
-        metrics: WidgetIndicatorMetrics,
-    ) -> Result<Self, WidgetPaintError> {
-        Self::capture_check_indicator(check, bounds, metrics, check.indicator_kind())
-    }
-
-    /// Share actual check state and geometry while selecting the indicator shape.
-    /// Radio grouping remains the owning control's responsibility.
-    pub fn capture_check_indicator(
-        check: &CheckButton,
-        bounds: PixelRect,
-        metrics: WidgetIndicatorMetrics,
-        kind: WidgetIndicatorKind,
-    ) -> Result<Self, WidgetPaintError> {
-        let mut state = check.snapshot();
-        let flags = check.widget().get_state_flags();
-        state.active |= flags.contains(crate::widget::WidgetStateFlags::ACTIVE)
-            || flags.contains(crate::widget::WidgetStateFlags::CHECKED);
-        state.presentation.inconsistent |=
-            flags.contains(crate::widget::WidgetStateFlags::INCONSISTENT);
-        let mut snapshot = Self::capture_composed_button(
-            match kind {
-                WidgetIndicatorKind::Check => WidgetPaintKind::CheckButton,
-                WidgetIndicatorKind::Radio => WidgetPaintKind::RadioButton,
-            },
-            &check.button(),
-            bounds,
-            state.active,
-            state.presentation.direction,
-        )?;
-        snapshot.indicator = Some(WidgetIndicatorSnapshot {
-            kind,
-            state,
-            metrics,
-        });
-        Ok(snapshot)
-    }
-
-    /// Capture actual radio caption/indicator state without retaining a group/body.
-    pub fn capture_radio(
-        radio: &RadioButton,
-        bounds: PixelRect,
-        metrics: WidgetIndicatorMetrics,
-    ) -> Result<Self, WidgetPaintError> {
-        let state = radio.snapshot();
-        let mut snapshot = Self::capture_composed_button(
-            WidgetPaintKind::RadioButton,
-            &radio.button(),
-            bounds,
-            state.active,
-            state.presentation.direction,
-        )?;
-        snapshot.indicator = Some(WidgetIndicatorSnapshot {
-            kind: WidgetIndicatorKind::Radio,
-            state,
-            metrics,
-        });
-        Ok(snapshot)
-    }
-
-    pub const fn indicator(&self) -> Option<WidgetIndicatorSnapshot> {
-        self.indicator
-    }
-
-    /// Freeze Scale formatting and validated source geometry; formatter callbacks run in Scale's
-    /// own snapshot. Caller metrics must match the captured revision and mark identities.
-    pub fn capture_scale(
-        scale: &Scale,
-        input: ScaleLayoutInput,
-        metrics: &ScaleLayoutMetrics,
-    ) -> Result<Self, WidgetPaintError> {
-        let presentation = scale.presentation_snapshot()?;
-        let geometry = scale.capture_geometry(&presentation.snapshot, input, metrics)?;
-        let text = presentation.value_text.clone().unwrap_or_default();
-        let mut snapshot = Self::capture(
-            WidgetPaintKind::Scale,
-            &scale.widget(),
-            input.widget_bounds,
-            text,
-            false,
-            false,
-        )?;
-        snapshot.scale = Some(Arc::new(ScalePaintSnapshot {
-            presentation,
-            geometry,
-        }));
-        Ok(snapshot)
-    }
-
-    pub fn scale(&self) -> Option<&ScalePaintSnapshot> {
-        self.scale.as_deref()
-    }
-
-    /// Capture source scrollbar geometry and ancestry; caller metrics supply minimum requests and
-    /// rectangles. No theme discovery, frame advancement, input or native calls.
-    pub fn capture_scrollbar(
-        scrollbar: &Scrollbar,
-        input: ScrollbarLayoutInput,
-        metrics: ScrollbarLayoutMetrics,
-    ) -> Result<Self, WidgetPaintError> {
-        let state = scrollbar.snapshot();
-        let mut captured = Self::capture_plain(
-            WidgetPaintKind::Scrollbar,
-            &scrollbar.widget(),
-            input.widget,
-            false,
-        )?;
-        if captured.visible && !input.widget.is_empty() {
-            captured.scrollbar = Some(ScrollbarPaintSnapshot {
-                snapshot: state,
-                geometry: scrollbar.capture_geometry(state, input, metrics)?,
-            });
-        }
-        Ok(captured)
-    }
-
-    pub const fn scrollbar(&self) -> Option<ScrollbarPaintSnapshot> {
-        self.scrollbar
-    }
-
-    /// Capture actual oriented separator requests/geometry without CSS/native
-    /// discovery. Empty/concealed captures emit no primitives or font processing.
-    pub fn capture_separator(
-        separator: &Separator,
-        bounds: PixelRect,
-        requests: crate::box_layout::BoxMeasurement,
-    ) -> Result<Self, WidgetPaintError> {
-        let mut captured = Self::capture_plain(
-            WidgetPaintKind::Separator,
-            &separator.widget(),
-            bounds,
-            false,
-        )?;
-        if captured.visible && !bounds.is_empty() {
-            captured.separator = Some(SeparatorPaintSnapshot {
-                geometry: separator.geometry(bounds, requests)?,
-            });
-        }
-        Ok(captured)
-    }
-
-    pub const fn separator(&self) -> Option<SeparatorPaintSnapshot> {
-        self.separator
-    }
-
-    /// Freeze an allocation into plain worker-owned geometry; label/content stay
-    /// separate. No measurement, input or theme discovery.
-    pub fn capture_expander(
-        expander: &Expander,
-        geometry: &ExpanderGeometry,
-    ) -> Result<Self, WidgetPaintError> {
-        let geometry = *geometry;
-        let mut captured = Self::capture_plain(
-            WidgetPaintKind::Expander,
-            &expander.widget(),
-            geometry.bounds,
-            geometry.expanded,
-        )?;
-        captured.expander = Some(geometry);
-        Ok(captured)
-    }
-
-    pub const fn expander(&self) -> Option<ExpanderGeometry> {
-        self.expander
-    }
-
-    /// Freeze an exact activity frame and its concrete ancestry before worker paint.
-    pub fn capture_spinner(
-        spinner: &Spinner,
-        geometry: &SpinnerGeometry,
-    ) -> Result<Self, WidgetPaintError> {
-        let geometry = *geometry;
-        let mut captured = Self::capture_plain(
-            WidgetPaintKind::Spinner,
-            &spinner.widget(),
-            geometry.bounds,
-            geometry.snapshot.running,
-        )?;
-        captured.spinner = Some(geometry);
-        Ok(captured)
-    }
-
-    pub const fn spinner(&self) -> Option<SpinnerGeometry> {
-        self.spinner
-    }
-
-    /// Freeze an allocation, including physical node identities and threshold classes.
-    /// Captures own the geometry; source and ancestor handles stay on UI.
-    pub fn capture_level_bar(
-        bar: &LevelBar,
-        geometry: &LevelBarGeometry,
-    ) -> Result<Self, WidgetPaintError> {
-        let geometry = geometry.clone();
-        let mut captured = Self::capture_plain(
-            WidgetPaintKind::LevelBar,
-            &bar.widget(),
-            geometry.bounds,
-            false,
-        )?;
-        captured.level_bar = Some(Arc::new(geometry));
-        Ok(captured)
-    }
-
-    pub fn level_bar(&self) -> Option<&LevelBarGeometry> {
-        self.level_bar.as_deref()
-    }
-
-    /// Paint a LevelBar with one explicit color per physical node, including zero-value nodes.
-    /// Rectangles keep source order and root clipping; CSS borders and ancestor clips are external.
-    pub fn paint_level_bar(
-        self,
-        node_colors: &[ProfiledColor],
-        flatten: FlattenOptions,
-    ) -> Result<WidgetPaint, WidgetPaintError> {
-        let geometry = self
-            .level_bar
-            .clone()
-            .ok_or(WidgetPaintError::ExpectedLevelBar)?;
-        paint_level_bar(self, &geometry, LevelBarColors::Nodes(node_colors), flatten)
-    }
-
-    /// Capture the actual numeric entry display through its shared Entry body.
-    /// No implicit update, arrow gadgets, native theme or repeat control is drawn.
-    pub fn capture_spin(spin: &SpinButton, bounds: PixelRect) -> Result<Self, WidgetPaintError> {
-        Self::capture_spin_with_context(spin, bounds, false, WidgetLayoutDirection::LeftToRight)
-    }
-
-    /// Capture the actual Spin Entry with caller focus/direction; native stepper
-    /// gadgets remain outside this caption/frame paint slice.
-    pub fn capture_spin_with_context(
-        spin: &SpinButton,
-        bounds: PixelRect,
-        focused: bool,
-        direction: WidgetLayoutDirection,
-    ) -> Result<Self, WidgetPaintError> {
-        let mut snapshot =
-            Self::capture_entry_with_context(&spin.entry(), bounds, focused, direction)?;
-        snapshot.kind = WidgetPaintKind::SpinButton;
-        Ok(snapshot)
-    }
-
-    /// Capture with explicit default unfocused LTR presentation. Applications with
-    /// local focus must use capture_entry_with_context; native focus is not inferred.
-    pub fn capture_entry(
-        entry: &Entry,
-        logical_bounds: PixelRect,
-    ) -> Result<Self, WidgetPaintError> {
-        Self::capture_entry_with_context(
-            entry,
-            logical_bounds,
-            false,
-            WidgetLayoutDirection::LeftToRight,
-        )
-    }
-
     /// Freeze Entry display selection with caller focus/direction; masked capture never reads
     /// cleartext. Visible progress needs capture_entry_with_progress.
     pub fn capture_entry_with_context(
@@ -1986,32 +1325,6 @@ impl WidgetPaintSnapshot {
         Ok(snapshot)
     }
 
-    /// Freeze Entry progress for scalar or shaped painting; geometry, clip and color are caller
-    /// inputs. Allocation and clip must fit the root bounds; state is checked before publication.
-    pub fn capture_entry_with_progress(
-        entry: &Entry,
-        logical_bounds: PixelRect,
-        focused: bool,
-        direction: WidgetLayoutDirection,
-        layout: EntryProgressLayout,
-        color: ProfiledColor,
-    ) -> Result<Self, WidgetPaintError> {
-        if layout.direction != direction {
-            return Err(WidgetPaintError::Entry(EntryError::InvalidProgressGeometry));
-        }
-        require_inside(logical_bounds, layout.allocation)?;
-        require_inside(logical_bounds, layout.clip)?;
-        let geometry = entry.progress_snapshot().geometry(layout)?;
-        let mut snapshot =
-            Self::capture_entry_with_context(entry, logical_bounds, focused, direction)?;
-        snapshot.entry_progress = Some(EntryProgressPaintSnapshot {
-            geometry,
-            color,
-            chrome: None,
-        });
-        Ok(snapshot)
-    }
-
     pub(crate) fn with_entry_progress_style(
         mut self,
         geometry: EntryProgressGeometry,
@@ -2055,30 +1368,6 @@ impl WidgetPaintSnapshot {
         self.font_map.as_ref()
     }
 
-    /// Resolve the inherited catalog into a paint font; style pixel size stays unless Label sets
-    /// it. Label face attributes merge with this description; no fallback runs are invented.
-    pub fn paint_from_font_map(
-        self,
-        description: &crate::text_attributes::TextFontDescription,
-        style: WidgetPaintStyle,
-        flatten: FlattenOptions,
-    ) -> Result<WidgetPaint, WidgetPaintError> {
-        let (font, captured) = self.with_font_map(description)?;
-        captured.paint(font, style, flatten)
-    }
-
-    pub fn paint_shaped_from_font_map(
-        self,
-        description: &crate::text_attributes::TextFontDescription,
-        style: WidgetPaintStyle,
-        flatten: FlattenOptions,
-        direction: TextShapeDirection,
-        configuration: &TextShapingConfig,
-    ) -> Result<WidgetPaint, WidgetPaintError> {
-        let (font, captured) = self.with_font_map(description)?;
-        captured.paint_shaped(font, style, flatten, direction, configuration)
-    }
-
     fn resolve_font(
         &self,
         description: &crate::text_attributes::TextFontDescription,
@@ -2090,25 +1379,8 @@ impl WidgetPaintSnapshot {
         Ok(map.resolve(description)?.font())
     }
 
-    fn with_font_map(
-        self,
-        description: &crate::text_attributes::TextFontDescription,
-    ) -> Result<(Arc<Font>, Self), WidgetPaintError> {
-        let font = self.resolve_font(description)?;
-        let captured = if self.label.is_some() {
-            self.with_label_font_description(description)?
-        } else {
-            self
-        };
-        Ok((font, captured))
-    }
-
     pub fn label(&self) -> Option<&LabelPaintSnapshot> {
         self.label.as_deref()
-    }
-
-    pub fn button(&self) -> Option<&ButtonPaintSnapshot> {
-        self.button.as_deref()
     }
 
     pub(crate) fn with_entry_baseline(mut self, baseline: i32) -> Self {
@@ -2138,62 +1410,6 @@ impl WidgetPaintSnapshot {
         self.text_masked
     }
 
-    /// Map this exact logical rectangle with the existing nearest-edge input policy.
-    /// Antialiased/fractional vector coverage is not identical to a half-open hit box.
-    pub fn physical_input_bounds(&self, scale: ScaleFactor) -> Result<PixelRect, WidgetPaintError> {
-        scale
-            .snap_rect(self.bounds)
-            .map_err(WidgetPaintError::Scaling)
-    }
-
-    /// Prepare owned logical fills without driver calls; concealed or empty captures skip font
-    /// work. Stored Label wrap/alignment override caption policy.
-    pub fn paint(
-        self,
-        font: Arc<Font>,
-        style: WidgetPaintStyle,
-        flatten: FlattenOptions,
-    ) -> Result<WidgetPaint, WidgetPaintError> {
-        self.paint_wrapped(font, style, flatten, TextWrapMode::None, 0.0)
-    }
-
-    /// Paint hard breaks and optional scalar/whitespace wrapping, unshaped (no Pango, tabs or
-    /// bidi). A captured Label's wrap/alignment overrides style; Entries force one unwrapped line.
-    pub fn paint_wrapped(
-        self,
-        font: Arc<Font>,
-        style: WidgetPaintStyle,
-        flatten: FlattenOptions,
-        wrap: TextWrapMode,
-        line_spacing: f64,
-    ) -> Result<WidgetPaint, WidgetPaintError> {
-        self.paint_text(
-            font,
-            style,
-            flatten,
-            PaintTextMode::Scalar { wrap, line_spacing },
-            WidgetMnemonicPolicy::Window,
-            None,
-        )
-    }
-
-    /// Paint scalar Label text and opt-in selection backgrounds from captured endpoints.
-    /// Visible ellipsis or scalar RTL selection refuses; foreground selection needs LinearSamples.
-    pub fn paint_label_with_selection(
-        self,
-        font: Arc<Font>,
-        style: WidgetPaintStyle,
-        flatten: FlattenOptions,
-        line_spacing: f64,
-        policy: WidgetLabelSelectionPolicy,
-    ) -> Result<WidgetPaint, WidgetPaintError> {
-        if self.label.is_none() {
-            return Err(WidgetPaintError::ExpectedLabel);
-        }
-        self.paint_wrapped(font, style, flatten, TextWrapMode::None, line_spacing)?
-            .with_label_selection(policy, flatten)
-    }
-
     /// Whole retained clusters get backgrounds; partial-cluster selection refuses without ligature
     /// caret data. Direction/script are caller-resolved; no mixed-bidi itemization.
     pub fn paint_label_shaped_with_selection(
@@ -2221,27 +1437,6 @@ impl WidgetPaintSnapshot {
         .with_label_selection(policy, flatten)
     }
 
-    /// Shape display bytes with the caller's immutable font, script, language and features.
-    /// No bidi itemization, fallback or markup; overflow rejects the whole paint.
-    pub fn paint_shaped(
-        self,
-        font: Arc<Font>,
-        style: WidgetPaintStyle,
-        flatten: FlattenOptions,
-        direction: TextShapeDirection,
-        configuration: &TextShapingConfig,
-    ) -> Result<WidgetPaint, WidgetPaintError> {
-        let mode = PaintTextMode::shaped(direction, configuration);
-        self.paint_text(
-            font,
-            style,
-            flatten,
-            mode,
-            WidgetMnemonicPolicy::Window,
-            None,
-        )
-    }
-
     /// Shape standalone hard-break/wrapped lines with cluster provenance.
     /// Invalid feature ranges reject; Character/WordCharacter use engine-cluster fallback.
     pub fn paint_shaped_wrapped(
@@ -2267,33 +1462,6 @@ impl WidgetPaintSnapshot {
             WidgetMnemonicPolicy::Window,
             None,
         )
-    }
-
-    /// Paint captured Label/Button mnemonics with caller-selected visibility and metrics.
-    /// No native mnemonic discovery; missing or unusable metrics reject.
-    pub fn paint_with_mnemonics(
-        self,
-        font: Arc<Font>,
-        style: WidgetPaintStyle,
-        flatten: FlattenOptions,
-        policy: WidgetMnemonicPolicy,
-    ) -> Result<WidgetPaint, WidgetPaintError> {
-        self.paint_text(font, style, flatten, PaintTextMode::PLAIN, policy, None)
-    }
-
-    /// Shape and paint mnemonic marks over retained clusters; mixed original/synthetic ellipsis
-    /// clusters are skipped. Cluster coverage does not claim grapheme/Pango underline equivalence.
-    pub fn paint_shaped_with_mnemonics(
-        self,
-        font: Arc<Font>,
-        style: WidgetPaintStyle,
-        flatten: FlattenOptions,
-        direction: TextShapeDirection,
-        configuration: &TextShapingConfig,
-        policy: WidgetMnemonicPolicy,
-    ) -> Result<WidgetPaint, WidgetPaintError> {
-        let mode = PaintTextMode::shaped(direction, configuration);
-        self.paint_text(font, style, flatten, mode, policy, None)
     }
 
     /// Paint an Entry/Spin capture with explicit placeholder foreground (selected placeholder
@@ -2351,43 +1519,6 @@ impl WidgetPaintSnapshot {
         )
     }
 
-    /// Entry/Spin selection uses captured scalar endpoints over displayed text or masks.
-    /// Colors and focus are explicit; captured scrolling clips selection with the text.
-    pub fn paint_entry_with_selection(
-        self,
-        font: Arc<Font>,
-        style: WidgetPaintStyle,
-        flatten: FlattenOptions,
-        placeholder_color: ProfiledColor,
-        policy: WidgetTextSelectionPolicy,
-    ) -> Result<WidgetPaint, WidgetPaintError> {
-        self.paint_entry(font, style, flatten, placeholder_color)?
-            .with_entry_selection(policy, flatten)
-    }
-
-    /// Caller-resolved horizontal shaping admits whole source clusters, including
-    /// RTL. Partial clusters refuse without caret data; mixed bidi is not itemized.
-    pub fn paint_entry_shaped_with_selection(
-        self,
-        font: Arc<Font>,
-        style: WidgetPaintStyle,
-        flatten: FlattenOptions,
-        placeholder_color: ProfiledColor,
-        direction: TextShapeDirection,
-        configuration: &TextShapingConfig,
-        policy: WidgetTextSelectionPolicy,
-    ) -> Result<WidgetPaint, WidgetPaintError> {
-        self.paint_entry_shaped(
-            font,
-            style,
-            flatten,
-            placeholder_color,
-            direction,
-            configuration,
-        )?
-        .with_entry_selection(policy, flatten)
-    }
-
     fn paint_text(
         self,
         font: Arc<Font>,
@@ -2398,18 +1529,13 @@ impl WidgetPaintSnapshot {
         placeholder_color: Option<ProfiledColor>,
     ) -> Result<WidgetPaint, WidgetPaintError> {
         let mnemonic_policy = match mnemonic_policy {
-            WidgetMnemonicPolicy::Window
-                if self.mnemonics_visible && (self.label.is_some() || self.button.is_some()) =>
-            {
+            WidgetMnemonicPolicy::Window if self.mnemonics_visible && self.label.is_some() => {
                 WidgetMnemonicPolicy::Visible(TextUnderlineSource::Font)
             }
             WidgetMnemonicPolicy::Window => WidgetMnemonicPolicy::Hidden,
             policy => policy,
         };
-        if matches!(mnemonic_policy, WidgetMnemonicPolicy::Visible(_))
-            && self.label.is_none()
-            && self.button.is_none()
-        {
+        if matches!(mnemonic_policy, WidgetMnemonicPolicy::Visible(_)) && self.label.is_none() {
             return Err(WidgetPaintError::MnemonicCaptionRequired);
         }
         if self.image.is_some() {
@@ -2468,21 +1594,6 @@ impl WidgetPaintSnapshot {
                 );
             }
         }
-        if let Some(geometry) = self.level_bar.clone() {
-            return paint_level_bar(self, &geometry, LevelBarColors::Roles(style), flatten);
-        }
-        if let Some(geometry) = self.spinner {
-            return paint_spinner(self, geometry, style, flatten);
-        }
-        if let Some(geometry) = self.expander {
-            return paint_expander(self, geometry, style, flatten);
-        }
-        if let Some(scale) = self.scale.clone() {
-            return paint_scale(self, &scale, font, style, flatten, mode);
-        }
-        if let Some(scrollbar) = self.scrollbar {
-            return paint_scrollbar(self, scrollbar, style, flatten);
-        }
         // Pango renders paragraph separators as visible control glyphs in this policy.
         // Source bytes are kept and that mapping refuses rather than deleting separators.
         if self
@@ -2520,28 +1631,15 @@ impl WidgetPaintSnapshot {
         } else {
             palette.text
         };
-        let indicator = self
-            .indicator
-            .filter(|indicator| indicator.state.presentation.draw_indicator);
-        let boxed = self.kind != WidgetPaintKind::Label && indicator.is_none();
+        let boxed = self.kind != WidgetPaintKind::Label;
         let border_width = if boxed && self.entry.is_none_or(|entry| entry.has_frame) {
             style.border_width
         } else {
             0
         };
-        let box_bounds = self
-            .progress
-            .map_or(self.bounds, |progress| progress.trough);
+        let box_bounds = self.bounds;
         let border_inner = inset(box_bounds, WidgetPaintPadding::uniform(border_width))?;
-        let mut content = if let Some(progress) = self.progress {
-            if self.text.is_empty() {
-                border_inner
-            } else {
-                inset(progress.text.unwrap_or(border_inner), style.padding)?
-            }
-        } else {
-            inset(border_inner, style.padding)?
-        };
+        let content = inset(border_inner, style.padding)?;
         let mut fills = Vec::new();
         let mut entry_progress_fill = None;
         if boxed {
@@ -2552,18 +1650,6 @@ impl WidgetPaintSnapshot {
                 palette.border,
                 flatten,
             )?;
-        }
-        if let Some(switch) = self.switch {
-            let handle = switch.handle_bounds(content)?;
-            if !handle.is_empty() {
-                fills.push(rectangle_fill(handle, palette.text, flatten)?);
-            }
-        }
-        if let Some(progress) = self.progress {
-            if let Some(fill_bounds) = progress.progress.intersection(border_inner) {
-                let color = style.palette(self.sensitive, true).background;
-                fills.push(rectangle_fill(fill_bounds, color, flatten)?);
-            }
         }
         if let Some(progress) = &self.entry_progress {
             if let Some(rect) = progress.geometry.progress().filter(|rect| !rect.is_empty()) {
@@ -2584,47 +1670,8 @@ impl WidgetPaintSnapshot {
                 }
             }
         }
-        if let Some(indicator) = indicator {
-            let (indicator_bounds, caption_bounds) = indicator_geometry(
-                content,
-                indicator,
-                !self.text.is_empty()
-                    || self
-                        .button
-                        .as_ref()
-                        .and_then(|button| button.content.as_ref())
-                        .is_some_and(|content| content.image_visible),
-            )?;
-            fills.extend(paint_indicator(
-                indicator_bounds,
-                indicator,
-                palette,
-                flatten,
-            )?);
-            content = caption_bounds;
-        }
-        let button_source = self
-            .button
-            .as_ref()
-            .and_then(|button| button.content.as_ref())
-            .filter(|source| source.image_visible && source.image.is_some())
-            .map(|source| {
-                let mut source = source.as_ref().clone();
-                if !source.alignment.explicit {
-                    let direction = self.button.as_ref().expect("captured Button").direction;
-                    source.alignment.xalign =
-                        mirrored(style.horizontal.fraction(), direction) as f32;
-                    source.alignment.yalign = style.vertical.fraction() as f32;
-                }
-                source
-            });
-        let group_content = content;
-        let caption_bounds = button_source
-            .as_ref()
-            .map(|source| button_caption_bounds(content, source))
-            .transpose()?
-            .unwrap_or(content);
-        let mut linear_samples = false;
+        let caption_bounds = content;
+        let linear_samples = false;
         if self.focus_visible && !content.is_empty() {
             let outline = WINDOW_FOCUS_OUTLINE_WIDTH
                 .min(content.width() / 2)
@@ -2634,35 +1681,12 @@ impl WidgetPaintSnapshot {
                 fills.push(border_fill(content, inner, palette.text, flatten)?);
             }
         }
-        let mut text_fill_start = fills.len();
-        let mut mnemonic_report = None;
+        let text_fill_start = fills.len();
         let text_layout = if self.text.is_empty() && self.entry.is_none() {
-            if let Some(source) = &button_source {
-                let direction = self.button.as_ref().expect("captured Button").direction;
-                let (clip, _, image) = button_content_geometry(
-                    source,
-                    group_content,
-                    button_caption_measurement(0.0, 0.0)?,
-                    direction,
-                )?;
-                if let (Some(image), Some(clip)) = (image, clip) {
-                    linear_samples |=
-                        append_button_image(&mut fills, &mut clips, source, image, clip, flatten)?;
-                    text_fill_start = fills.len();
-                }
-            }
             None
         } else {
             let origin = PathPoint::new(caption_bounds.x() as f64, caption_bounds.y() as f64)?;
-            let button = self
-                .button
-                .as_deref()
-                .filter(|button| button.alignment.explicit);
-            let alignment = if self.label.is_some()
-                || self.entry.is_some()
-                || button.is_some()
-                || button_source.is_some()
-            {
+            let alignment = if self.label.is_some() || self.entry.is_some() {
                 TextLineAlignment::Start
             } else {
                 match style.horizontal {
@@ -2671,7 +1695,7 @@ impl WidgetPaintSnapshot {
                     WidgetPaintAlignment::End => TextLineAlignment::End,
                 }
             };
-            let mode = if self.entry.is_some() || self.progress.is_some() {
+            let mode = if self.entry.is_some() {
                 mode.unwrapped_policy()
             } else {
                 self.label
@@ -2681,16 +1705,6 @@ impl WidgetPaintSnapshot {
             let ellipsis = if placeholder {
                 Some(TextEllipsisOptions {
                     mode: TextEllipsizeMode::End,
-                    maximum_lines_per_paragraph: Some(1),
-                })
-            } else if let Some(progress) = self.progress {
-                Some(TextEllipsisOptions {
-                    mode: match progress.ellipsize {
-                        ProgressBarEllipsize::None => TextEllipsizeMode::None,
-                        ProgressBarEllipsize::Start => TextEllipsizeMode::Start,
-                        ProgressBarEllipsize::Middle => TextEllipsizeMode::Middle,
-                        ProgressBarEllipsize::End => TextEllipsizeMode::End,
-                    },
                     maximum_lines_per_paragraph: Some(1),
                 })
             } else {
@@ -2775,43 +1789,20 @@ impl WidgetPaintSnapshot {
             {
                 return Err(WidgetPaintError::TextOutsideBounds);
             }
-            let composed_caption = if let Some(source) = &button_source {
-                let direction = self.button.as_ref().expect("captured Button").direction;
-                let (clip, caption, image) = button_content_geometry(
-                    source,
-                    group_content,
-                    button_caption_measurement(layout.width(), layout.height())?,
-                    direction,
-                )?;
-                if let (Some(image), Some(clip)) = (image, clip) {
-                    linear_samples |=
-                        append_button_image(&mut fills, &mut clips, source, image, clip, flatten)?;
-                    text_fill_start = fills.len();
-                }
-                caption
-            } else {
-                None
-            };
-            let label_origin = if composed_caption.is_some() {
-                None
-            } else {
-                self.label
-                    .as_ref()
-                    .map(|label| {
-                        label.layout_origin(
-                            layout.width(),
-                            layout.height(),
-                            layout.ascent(),
-                            self.bounds,
-                            content,
-                        )
-                    })
-                    .transpose()?
-            };
-            let (x, vertical) = if let Some(caption) = composed_caption {
-                content = caption;
-                (caption.x() as f64, 0.0)
-            } else if let Some(origin) = label_origin {
+            let label_origin = self
+                .label
+                .as_ref()
+                .map(|label| {
+                    label.layout_origin(
+                        layout.width(),
+                        layout.height(),
+                        layout.ascent(),
+                        self.bounds,
+                        content,
+                    )
+                })
+                .transpose()?;
+            let (x, vertical) = if let Some(origin) = label_origin {
                 (origin.x(), 0.0)
             } else if let Some(entry) = self.entry {
                 let width = layout.width();
@@ -2825,16 +1816,6 @@ impl WidgetPaintSnapshot {
                     content.x() as f64 + (viewport - width) * entry.horizontal_fraction()
                 };
                 (x, style.vertical.fraction())
-            } else if let Some(button) = button {
-                let width = layout.width();
-                if !width.is_finite() || width < 0.0 || width > f64::from(content.width()) {
-                    return Err(WidgetPaintError::TextOutsideBounds);
-                }
-                (
-                    content.x() as f64
-                        + (f64::from(content.width()) - width) * button.horizontal_fraction(),
-                    f64::from(button.alignment.yalign.clamp(0.0, 1.0)),
-                )
             } else {
                 (content.x() as f64, style.vertical.fraction())
             };
@@ -2888,13 +1869,11 @@ impl WidgetPaintSnapshot {
                     }
                 }
             }
-            if self.label.is_some() || button_source.is_some() || self.entry.is_some() {
+            if self.label.is_some() || self.entry.is_some() {
                 let frame = if self.entry.is_some() {
                     content
-                } else if self.label.is_some() {
-                    self.bounds
                 } else {
-                    group_content
+                    self.bounds
                 };
                 push_clipped(
                     &mut fills,
@@ -2964,18 +1943,14 @@ impl WidgetPaintSnapshot {
                 } else if let Some(label) = &self.label {
                     label.underline_positions.as_slice()
                 } else {
-                    self.button
-                        .as_ref()
-                        .expect("admitted captured Button")
-                        .underline_positions
-                        .as_slice()
+                    &[]
                 };
                 let decoration_frame = if self.label.is_some() {
                     self.bounds
                 } else {
                     content
                 };
-                let mut clip = match self
+                let clip = match self
                     .label
                     .as_ref()
                     .and_then(|label| label.decoration_geometry_clip)
@@ -2983,9 +1958,6 @@ impl WidgetPaintSnapshot {
                     Some(clip) => clip,
                     None => VectorClipRect::from_rect(decoration_frame)?,
                 };
-                if button_source.is_some() {
-                    clip = clip.intersection(VectorClipRect::from_rect(group_content)?);
-                }
                 let underlines = label_underline_paint(
                     &layout,
                     self.label.as_deref(),
@@ -2995,7 +1967,6 @@ impl WidgetPaintSnapshot {
                     flatten,
                     palette.text,
                 )?;
-                mnemonic_report = Some((fills.len(), underlines.report));
                 if !underlines.fills.is_empty() {
                     push_clipped(&mut fills, &mut clips, underlines.fills, clip);
                 }
@@ -3006,7 +1977,6 @@ impl WidgetPaintSnapshot {
         paint.text_layout = text_layout;
         paint.text_content = Some(content);
         paint.text_fill_start = text_fill_start;
-        paint.mnemonic_report = mnemonic_report.map(Arc::new);
         paint.entry_progress_fill = entry_progress_fill;
         paint.linear_samples = linear_samples;
         Ok(paint)
@@ -4128,77 +3098,6 @@ struct TextSelectionSource {
     ellipsize: TextEllipsizeMode,
 }
 
-// Shared scene preparation API. Each owner supplies requires_linear_samples and prepare_target;
-// required LinearSamples refuse other explicit compositing, and are selected by default.
-macro_rules! scene_methods {
-    () => {
-        pub fn validate_compositing(
-            &self,
-            compositing: VectorCompositing,
-        ) -> Result<(), WidgetPaintError> {
-            if self.requires_linear_samples() && compositing != VectorCompositing::LinearSamples {
-                return Err(WidgetPaintError::LinearSamplesRequired);
-            }
-            Ok(())
-        }
-
-        pub fn prepare_scene_with_compositing(
-            &self,
-            dimensions: PixelDimensions,
-            background: ProfiledColor,
-            scale: ScaleFactor,
-            output_profile: RgbProfile,
-            coverage: VectorCoverage,
-            compositing: VectorCompositing,
-        ) -> Result<LogicalVectorScene, WidgetPaintError> {
-            self.validate_compositing(compositing)?;
-            self.prepare_scene(dimensions, background, scale, output_profile, coverage)
-                .map(|scene| scene.with_compositing(compositing))
-        }
-
-        /// Reuse shared rational scale, color conversion and vector preparation; no rasterizer,
-        /// font discovery, system display access or scene submission occurs.
-        pub fn prepare_scene(
-            &self,
-            dimensions: PixelDimensions,
-            background: ProfiledColor,
-            scale: ScaleFactor,
-            output_profile: RgbProfile,
-            coverage: VectorCoverage,
-        ) -> Result<LogicalVectorScene, WidgetPaintError> {
-            let target = SceneTarget {
-                dimensions,
-                background,
-                scale,
-                output_profile,
-                coverage,
-            };
-            self.prepare_target(target, None)
-        }
-
-        /// Apply one caller logical clip to every ordered fill, per shared CPU/GPU coverage
-        /// sample. Winding geometry is not trimmed.
-        pub fn prepare_scene_clipped(
-            &self,
-            dimensions: PixelDimensions,
-            background: ProfiledColor,
-            scale: ScaleFactor,
-            output_profile: RgbProfile,
-            coverage: VectorCoverage,
-            clip: VectorClipRect,
-        ) -> Result<LogicalVectorScene, WidgetPaintError> {
-            let target = SceneTarget {
-                dimensions,
-                background,
-                scale,
-                output_profile,
-                coverage,
-            };
-            self.prepare_target(target, Some(clip))
-        }
-    };
-}
-
 /// Prepared owned logical primitives immune to later UI mutation; workers keep owned text and Arc
 /// handles. Intrinsic clips, when present, align one-to-one with fills.
 pub struct WidgetPaint {
@@ -4212,61 +3111,6 @@ pub struct WidgetPaint {
     selection_painted: bool,
     /// Raster runs and selection fragments need per-sample LinearSamples compositing.
     linear_samples: bool,
-    /// First pre-selection fill of the mnemonic underlines and their mark report.
-    mnemonic_report: Option<Arc<(usize, crate::text_layout::TextUnderlineReport)>>,
-    selection_history: Option<Arc<WidgetSelectionPaintHistory>>,
-}
-
-/// How a selection paint treated one original text fill.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WidgetSelectionFragmentPolicy {
-    /// Background-only selection: the fill moved unchanged.
-    Unchanged,
-    /// A foreground piece inside the selected regions, recolored.
-    Selected,
-    /// A foreground piece outside them, keeping its original color.
-    Unselected,
-}
-
-/// One final fill produced from one original text fill; pieces share the original path.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct WidgetSelectionFragment {
-    pub original_fill: usize,
-    pub fill: usize,
-    pub policy: WidgetSelectionFragmentPolicy,
-}
-
-/// Owned record of the one selection paint: the selected display bytes, the final indices of
-/// the region background fills and every text fill fragment. Fills before the text keep theirs.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WidgetSelectionPaintHistory {
-    pub display_bytes: Range<usize>,
-    pub background_fills: Range<usize>,
-    pub text_fill_start: usize,
-    pub fragments: Vec<WidgetSelectionFragment>,
-}
-
-impl WidgetSelectionPaintHistory {
-    /// Final fill indices produced from one original fill index.
-    pub fn final_fills(&self, original: usize) -> Vec<usize> {
-        if original < self.text_fill_start {
-            return vec![original];
-        }
-        self.fragments
-            .iter()
-            .filter(|fragment| fragment.original_fill == original)
-            .map(|fragment| fragment.fill)
-            .collect()
-    }
-}
-
-/// One painted mnemonic mark: its pre-selection report and original fill indices, plus the final
-/// fills after any selection partition. Duplicate marks share their underline fills.
-#[derive(Clone, Debug, PartialEq)]
-pub struct WidgetMnemonicMarkHistory {
-    pub mark: crate::text_layout::TextUnderlineMark,
-    pub original_fills: Range<usize>,
-    pub final_fills: Vec<usize>,
 }
 
 impl WidgetPaint {
@@ -4288,86 +3132,30 @@ impl WidgetPaint {
             entry_progress_fill: None,
             selection_painted: false,
             linear_samples: false,
-            mnemonic_report: None,
-            selection_history: None,
         }
-    }
-
-    /// The applied selection paint, if any selection was painted.
-    pub fn selection_history(&self) -> Option<&WidgetSelectionPaintHistory> {
-        self.selection_history.as_deref()
-    }
-
-    /// Mnemonic mark histories of a Label or Button caption paint; empty without marks.
-    pub fn mnemonic_history(&self) -> Vec<WidgetMnemonicMarkHistory> {
-        let Some(report) = self.mnemonic_report.as_deref() else {
-            return Vec::new();
-        };
-        let (offset, report) = report;
-        report
-            .marks
-            .iter()
-            .map(|mark| {
-                let original_fills = offset + mark.fills.start..offset + mark.fills.end;
-                let final_fills = match self.selection_history.as_deref() {
-                    Some(history) => original_fills
-                        .clone()
-                        .flat_map(|index| history.final_fills(index))
-                        .collect(),
-                    None => original_fills.clone().collect(),
-                };
-                WidgetMnemonicMarkHistory {
-                    mark: mark.clone(),
-                    original_fills,
-                    final_fills,
-                }
-            })
-            .collect()
     }
 
     fn clip(&self, index: usize) -> Option<VectorClipRect> {
         self.clips.as_ref().and_then(|clips| clips[index])
     }
 
-    fn clipped_paints(&self) -> Vec<VectorClippedPaintFill> {
-        self.fills
-            .iter()
-            .enumerate()
-            .map(|(index, fill)| VectorClippedPaintFill {
-                fill: VectorPaintFill::from(fill.clone()),
-                clip: self.clip(index),
-            })
-            .collect()
-    }
-
-    /// Insert CSS image layers, clipped to their areas, after the main box fill (Button/Entry
-    /// kinds) and a styled Entry progress fill; the result keeps an original fill index map.
+    /// Insert CSS image layers, clipped to their areas, after the main box fill and a styled Entry
+    /// progress fill; the result keeps an original fill index map.
     pub fn with_background_image(
         self,
         style: Option<&crate::css::CssComputedStyle>,
     ) -> Result<WidgetBackgroundPaint, WidgetPaintError> {
-        self.try_with_background_image(style)
-            .map_err(|refusal| refusal.error)
+        let (paints, original_fill_indices, image_fill) = self.background_parts(style)?;
+        Ok(WidgetBackgroundPaint {
+            source: self,
+            image: style.and_then(|style| style.background_image.clone()),
+            paints,
+            original_fill_indices,
+            image_fill,
+        })
     }
 
     /// with_background_image that hands the unchanged paint back with a refusal.
-    pub fn try_with_background_image(
-        self,
-        style: Option<&crate::css::CssComputedStyle>,
-    ) -> Result<WidgetBackgroundPaint, WidgetBackgroundRefusal> {
-        match self.background_parts(style) {
-            Ok((paints, original_fill_indices, image_fill)) => Ok(WidgetBackgroundPaint {
-                image: style.and_then(|style| style.background_image.clone()),
-                source: self,
-                paints,
-                original_fill_indices,
-                image_fill,
-            }),
-            Err(error) => Err(WidgetBackgroundRefusal { error, paint: self }),
-        }
-    }
-
-    #[allow(clippy::type_complexity)]
     fn background_parts(
         &self,
         style: Option<&crate::css::CssComputedStyle>,
@@ -4379,7 +3167,6 @@ impl WidgetPaint {
                 WidgetPaintKind::Button
                     | WidgetPaintKind::ToggleButton
                     | WidgetPaintKind::Entry
-                    | WidgetPaintKind::SpinButton
             )
         {
             return Err(WidgetPaintError::BackgroundImageUnsupported);
@@ -4742,40 +3529,25 @@ impl WidgetPaint {
         let mut clips: Vec<_> = (0..self.text_fill_start)
             .map(|index| self.clip(index))
             .collect();
-        let mut fragments = Vec::new();
         // With foreground recoloring, background samples match the selected ink mask exactly,
         // including shared line boundaries where winding alone admits both path edges.
         for region in &regions {
             fills.push(selection_rectangle(*region, background, flatten)?);
             clips.push(Some(if foreground.is_some() { *region } else { clip }));
         }
-        let background_fills = self.text_fill_start..fills.len();
         let mut linear_samples = self.linear_samples;
         for (index, fill) in self.fills.iter().enumerate().skip(self.text_fill_start) {
             match foreground {
                 None => {
-                    fragments.push(WidgetSelectionFragment {
-                        original_fill: index,
-                        fill: fills.len(),
-                        policy: WidgetSelectionFragmentPolicy::Unchanged,
-                    });
                     fills.push(fill.clone());
                     clips.push(self.clip(index));
                 }
                 Some(foreground) => {
-                    let local = merge_clip(self.clip(index), Some(clip)).expect("content clip");
+                    let local = self
+                        .clip(index)
+                        .map_or(clip, |own| own.intersection(clip));
                     for (piece, selected) in partition_clip(local, &regions)? {
                         let color = if selected { foreground } else { fill.color };
-                        let policy = if selected {
-                            WidgetSelectionFragmentPolicy::Selected
-                        } else {
-                            WidgetSelectionFragmentPolicy::Unselected
-                        };
-                        fragments.push(WidgetSelectionFragment {
-                            original_fill: index,
-                            fill: fills.len(),
-                            policy,
-                        });
                         fills.push(VectorFill {
                             path: Arc::clone(&fill.path),
                             color,
@@ -4793,12 +3565,6 @@ impl WidgetPaint {
         self.linear_samples = linear_samples;
         self.fills = fills;
         self.clips = Some(clips);
-        self.selection_history = Some(Arc::new(WidgetSelectionPaintHistory {
-            display_bytes: bytes,
-            background_fills,
-            text_fill_start: self.text_fill_start,
-            fragments,
-        }));
         Ok(self)
     }
 
@@ -4807,25 +3573,6 @@ impl WidgetPaint {
     pub fn requires_linear_samples(&self) -> bool {
         self.linear_samples
     }
-
-    fn prepare_target(
-        &self,
-        target: SceneTarget,
-        clip: Option<VectorClipRect>,
-    ) -> Result<LogicalVectorScene, WidgetPaintError> {
-        let clips = (0..self.fills.len()).map(|index| merge_clip(self.clip(index), clip));
-        let scene = LogicalVectorScene::prepare_clipped(
-            target.dimensions,
-            target.background,
-            target.scale,
-            target.output_profile,
-            target.coverage,
-            &clipped_fills(&self.fills, clips),
-        )?;
-        Ok(required_compositing(scene, self.linear_samples))
-    }
-
-    scene_methods!();
 
     pub fn snapshot(&self) -> &WidgetPaintSnapshot {
         &self.snapshot
@@ -4908,21 +3655,6 @@ impl WidgetPaint {
     }
 }
 
-/// A refused background construction with the consumed paint returned unchanged.
-pub struct WidgetBackgroundRefusal {
-    pub error: WidgetPaintError,
-    pub paint: WidgetPaint,
-}
-
-impl fmt::Debug for WidgetBackgroundRefusal {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("WidgetBackgroundRefusal")
-            .field("error", &self.error)
-            .finish_non_exhaustive()
-    }
-}
-
 /// Ordered mixed paint keeping the original WidgetPaint; original_fill_indices maps each source
 /// fill to its paint index and image_fill locates the first main box image layer.
 pub struct WidgetBackgroundPaint {
@@ -4942,308 +3674,6 @@ impl WidgetBackgroundPaint {
         self.source.linear_samples
     }
 
-    fn prepare_target(
-        &self,
-        target: SceneTarget,
-        clip: Option<VectorClipRect>,
-    ) -> Result<LogicalVectorScene, WidgetPaintError> {
-        target.prepare(&self.paints, clip, self.requires_linear_samples())
-    }
-
-    scene_methods!();
-}
-
-/// Ordered solid/mixed accumulation; paint order and child clips determine compositing.
-/// One selected foreground or raster run makes the whole batch need LinearSamples.
-#[derive(Default)]
-pub struct WidgetPaintBatch {
-    paints: Vec<VectorClippedPaintFill>,
-    fills: Vec<VectorFill>,
-    clips: Vec<Option<VectorClipRect>>,
-    requires_linear_samples: bool,
-    items: Vec<WidgetPaintBatchItem>,
-    edges: usize,
-    gradient_stops: usize,
-}
-
-/// One append: its batch paint range, where each source (or original) fill landed, the first
-/// main image layer, its sample policy and the explicit transform and destination clip.
-#[derive(Clone, Debug, PartialEq)]
-pub struct WidgetPaintBatchItem {
-    pub paints: Range<usize>,
-    pub source_fills: Vec<usize>,
-    pub image_fill: Option<usize>,
-    pub linear_samples: bool,
-    pub transform: Option<VectorTransform>,
-    pub clip: Option<VectorClipRect>,
-}
-
-// Aggregate scene work of paints: path edges and gradient stops.
-fn paint_work(paints: &[VectorClippedPaintFill]) -> (usize, usize) {
-    let mut work = (0, 0);
-    for paint in paints {
-        work.0 += paint.fill.path.fill_edge_count();
-        match &paint.fill.paint {
-            VectorPaint::LinearGradient(gradient) => work.1 += gradient.stops().len(),
-            VectorPaint::RadialGradient(gradient) => work.1 += gradient.stops().len(),
-            VectorPaint::Image(_) | VectorPaint::Solid(_) => {}
-        }
-    }
-    work
-}
-
-impl WidgetPaintBatch {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn append(&mut self, paint: &WidgetPaint) -> Result<(), WidgetPaintError> {
-        let source = BatchSource::paint(paint);
-        self.push(paint.clipped_paints(), source, None, None)
-    }
-
-    pub fn append_clipped(
-        &mut self,
-        paint: &WidgetPaint,
-        clip: VectorClipRect,
-    ) -> Result<(), WidgetPaintError> {
-        let source = BatchSource::paint(paint);
-        self.push(paint.clipped_paints(), source, None, Some(clip))
-    }
-
-    /// Paths, gradient fields and intrinsic half-open clips move together before the destination
-    /// clip. Unsupported clip transforms refuse; input routing must use this same transform.
-    pub fn append_transformed_clipped(
-        &mut self,
-        paint: &WidgetPaint,
-        transform: VectorTransform,
-        clip: VectorClipRect,
-    ) -> Result<(), WidgetPaintError> {
-        let source = BatchSource::paint(paint);
-        self.push(paint.clipped_paints(), source, Some(transform), Some(clip))
-    }
-
-    pub fn append_background(
-        &mut self,
-        paint: &WidgetBackgroundPaint,
-    ) -> Result<(), WidgetPaintError> {
-        let source = BatchSource::background(paint);
-        self.push(paint.paints.clone(), source, None, None)
-    }
-
-    pub fn append_background_clipped(
-        &mut self,
-        paint: &WidgetBackgroundPaint,
-        clip: VectorClipRect,
-    ) -> Result<(), WidgetPaintError> {
-        let source = BatchSource::background(paint);
-        self.push(paint.paints.clone(), source, None, Some(clip))
-    }
-
-    pub fn append_background_transformed_clipped(
-        &mut self,
-        paint: &WidgetBackgroundPaint,
-        transform: VectorTransform,
-        clip: VectorClipRect,
-    ) -> Result<(), WidgetPaintError> {
-        let source = BatchSource::background(paint);
-        self.push(paint.paints.clone(), source, Some(transform), Some(clip))
-    }
-
-    /// Per-append records in append order.
-    pub fn items(&self) -> &[WidgetPaintBatchItem] {
-        &self.items
-    }
-
-    // Transform and admit every paint (jobs, edges and gradient stops against one scene's
-    // limits) before publishing any, so a refusal leaves the batch intact.
-    fn push(
-        &mut self,
-        paints: Vec<VectorClippedPaintFill>,
-        source: BatchSource,
-        transform: Option<VectorTransform>,
-        clip: Option<VectorClipRect>,
-    ) -> Result<(), WidgetPaintError> {
-        let linear_samples = source.linear_samples;
-        let paints = paints
-            .into_iter()
-            .map(|paint| {
-                let mut paint = match transform {
-                    Some(transform) => paint.transformed(transform)?,
-                    None => paint,
-                };
-                paint.clip = merge_clip(paint.clip, clip);
-                Ok(paint)
-            })
-            .collect::<Result<Vec<_>, WidgetPaintError>>()?;
-        let (edges, stops) = paint_work(&paints);
-        let (edges, stops) = (self.edges + edges, self.gradient_stops + stops);
-        let refusal =
-            if self.paints.len() + paints.len() > crate::vector_render::MAX_VECTOR_FILL_JOBS {
-                Some(VectorRenderError::JobLimit)
-            } else if edges > crate::vector_render::MAX_VECTOR_GPU_EDGES {
-                Some(VectorRenderError::EdgeLimit)
-            } else if stops > crate::vector_render::MAX_VECTOR_SCENE_GRADIENT_STOPS {
-                Some(VectorRenderError::GradientStopLimit)
-            } else {
-                None
-            };
-        if let Some(refusal) = refusal {
-            return Err(WidgetPaintError::WorkLimit(refusal));
-        }
-        let start = self.paints.len();
-        self.items.push(WidgetPaintBatchItem {
-            paints: start..start + paints.len(),
-            source_fills: source.fills.iter().map(|index| start + index).collect(),
-            image_fill: source.image_fill.map(|index| start + index),
-            linear_samples,
-            transform,
-            clip,
-        });
-        (self.edges, self.gradient_stops) = (edges, stops);
-        for paint in paints {
-            if let VectorPaint::Solid(color) = &paint.fill.paint {
-                self.fills.push(VectorFill {
-                    path: Arc::clone(&paint.fill.path),
-                    color: *color,
-                    rule: paint.fill.rule,
-                });
-            }
-            self.clips.push(paint.clip);
-            self.paints.push(paint);
-        }
-        self.requires_linear_samples |= linear_samples;
-        Ok(())
-    }
-
-    pub fn paints(&self) -> &[VectorClippedPaintFill] {
-        &self.paints
-    }
-
-    /// Refuse any mixed inventory, including wholly clipped images, rather than
-    /// returning an incomplete list. For all-solid batches order/indices are exact.
-    pub fn fills(&self) -> Result<&[VectorFill], WidgetPaintError> {
-        if self.fills.len() != self.paints.len() {
-            return Err(WidgetPaintError::MixedPaintInventory);
-        }
-        Ok(&self.fills)
-    }
-
-    /// One clip per paint; None admits all samples; Some(empty) admits none.
-    pub fn clips(&self) -> &[Option<VectorClipRect>] {
-        &self.clips
-    }
-
-    pub fn requires_linear_samples(&self) -> bool {
-        self.requires_linear_samples
-    }
-
-    fn prepare_target(
-        &self,
-        target: SceneTarget,
-        clip: Option<VectorClipRect>,
-    ) -> Result<LogicalVectorScene, WidgetPaintError> {
-        target.prepare(&self.paints, clip, self.requires_linear_samples)
-    }
-
-    scene_methods!();
-}
-
-// The source-side facts one append records: original fill positions within its paints.
-struct BatchSource {
-    fills: Vec<usize>,
-    image_fill: Option<usize>,
-    linear_samples: bool,
-}
-
-impl BatchSource {
-    fn paint(paint: &WidgetPaint) -> Self {
-        Self {
-            fills: (0..paint.fills.len()).collect(),
-            image_fill: None,
-            linear_samples: paint.linear_samples,
-        }
-    }
-
-    fn background(paint: &WidgetBackgroundPaint) -> Self {
-        Self {
-            fills: paint.original_fill_indices.clone(),
-            image_fill: paint.image_fill,
-            linear_samples: paint.requires_linear_samples(),
-        }
-    }
-}
-
-struct SceneTarget {
-    dimensions: PixelDimensions,
-    background: ProfiledColor,
-    scale: ScaleFactor,
-    output_profile: RgbProfile,
-    coverage: VectorCoverage,
-}
-
-impl SceneTarget {
-    fn prepare(
-        self,
-        paints: &[VectorClippedPaintFill],
-        clip: Option<VectorClipRect>,
-        linear_samples: bool,
-    ) -> Result<LogicalVectorScene, WidgetPaintError> {
-        let clipped: Vec<_>;
-        let paints = match clip {
-            Some(clip) => {
-                clipped = paints
-                    .iter()
-                    .cloned()
-                    .map(|paint| paint.with_clip(clip))
-                    .collect();
-                &clipped
-            }
-            None => paints,
-        };
-        let scene = LogicalVectorScene::prepare_clipped_paints(
-            self.dimensions,
-            self.background,
-            self.scale,
-            self.output_profile,
-            self.coverage,
-            paints,
-        )?;
-        Ok(required_compositing(scene, linear_samples))
-    }
-}
-
-fn required_compositing(scene: LogicalVectorScene, required: bool) -> LogicalVectorScene {
-    if required {
-        scene.with_compositing(VectorCompositing::LinearSamples)
-    } else {
-        scene
-    }
-}
-
-fn merge_clip(
-    local: Option<VectorClipRect>,
-    outer: Option<VectorClipRect>,
-) -> Option<VectorClipRect> {
-    match (local, outer) {
-        (Some(local), Some(outer)) => Some(local.intersection(outer)),
-        (Some(local), None) => Some(local),
-        (None, outer) => outer,
-    }
-}
-
-fn clipped_fills(
-    fills: &[VectorFill],
-    clips: impl Iterator<Item = Option<VectorClipRect>>,
-) -> Vec<VectorClippedFill> {
-    fills
-        .iter()
-        .zip(clips)
-        .map(|(fill, clip)| VectorClippedFill {
-            fill: fill.clone(),
-            clip,
-        })
-        .collect()
 }
 
 /// Capture, layout, glyph, geometry and scene errors.
@@ -5296,21 +3726,13 @@ pub enum WidgetPaintError {
     ButtonImageWidgetUnsupported,
     Image(crate::image::ImageError),
     LinearSamplesRequired,
-    LevelBar(LevelBarError),
-    ExpectedLevelBar,
     /// Explicit colors do not cover exactly the captured physical node set.
-    LevelBarNodeColors,
-    Spinner(SpinnerError),
     Color(ColorError),
-    Expander(ExpanderError),
     Separator(SeparatorError),
     Scrollbar(ScrollbarError),
     /// Intrinsic logical clip construction exceeded the shared finite clip domain.
     Clip(VectorRenderError),
-    Scale(ScaleError),
     IndicatorMetrics,
-    ProgressBar(ProgressBarError),
-    Switch(SwitchError),
     InsetsDoNotFit,
     /// Font line/advance metrics or captured finite Label fractions are unsupported.
     UnsupportedTextMetrics,
@@ -5362,16 +3784,10 @@ paint_error_from!(
     Entry(EntryError),
     ButtonContent(ButtonContentError),
     Image(crate::image::ImageError),
-    LevelBar(LevelBarError),
-    Spinner(SpinnerError),
     Color(ColorError),
-    Expander(ExpanderError),
     Separator(SeparatorError),
     Scrollbar(ScrollbarError),
     Clip(VectorRenderError),
-    Scale(ScaleError),
-    ProgressBar(ProgressBarError),
-    Switch(SwitchError),
     Geometry(GeometryError),
     Scaling(ScalingError),
     Path(PathError),
@@ -5790,122 +4206,8 @@ fn push_clipped(
     fills.extend(added);
 }
 
-fn paint_expander(
-    snapshot: WidgetPaintSnapshot,
-    geometry: ExpanderGeometry,
-    style: WidgetPaintStyle,
-    flatten: FlattenOptions,
-) -> Result<WidgetPaint, WidgetPaintError> {
-    let clip = VectorClipRect::from_rect(geometry.bounds)?;
-    let title_clip = VectorClipRect::from_rect(geometry.title)?.intersection(clip);
-    let palette = style.palette(snapshot.sensitive, geometry.expanded);
-    let mut fills = framed_box(
-        geometry.bounds,
-        style.border_width,
-        palette.background,
-        palette.border,
-        flatten,
-    )?;
-    let mut clips = vec![Some(clip); fills.len()];
-    if !geometry.arrow.is_empty() {
-        let points = geometry.triangle()?.map(|point| (point.x(), point.y()));
-        fills.push(polygon_fill(&points, palette.text, flatten)?);
-        clips.push(Some(title_clip));
-    }
-    Ok(WidgetPaint::new(snapshot, fills, Some(clips)))
-}
-
-fn paint_spinner(
-    snapshot: WidgetPaintSnapshot,
-    geometry: SpinnerGeometry,
-    style: WidgetPaintStyle,
-    flatten: FlattenOptions,
-) -> Result<WidgetPaint, WidgetPaintError> {
-    let foreground = style.palette(snapshot.sensitive, false).text;
-    let (fills, clips) = geometry
-        .vector_fills(foreground, flatten)?
-        .into_iter()
-        .map(|prepared| (prepared.fill, prepared.clip))
-        .unzip();
-    Ok(WidgetPaint::new(snapshot, fills, Some(clips)))
-}
-
-enum LevelBarColors<'a> {
-    Roles(WidgetPaintStyle),
-    Nodes(&'a [ProfiledColor]),
-}
-
-fn paint_level_bar(
-    snapshot: WidgetPaintSnapshot,
-    geometry: &LevelBarGeometry,
-    colors: LevelBarColors<'_>,
-    flatten: FlattenOptions,
-) -> Result<WidgetPaint, WidgetPaintError> {
-    if let LevelBarColors::Nodes(nodes) = &colors {
-        if nodes.len() != geometry.node_count {
-            return Err(WidgetPaintError::LevelBarNodeColors);
-        }
-    }
-    if !snapshot.visible || snapshot.bounds.is_empty() {
-        return Ok(WidgetPaint::new(snapshot, Vec::new(), None));
-    }
-    let clip = VectorClipRect::from_rect(geometry.bounds)?;
-    let mut fills = Vec::new();
-    for primitive in geometry.primitives(flatten)? {
-        let color = match &colors {
-            LevelBarColors::Roles(style) => {
-                style
-                    .palette(snapshot.sensitive, primitive.filled)
-                    .background
-            }
-            LevelBarColors::Nodes(nodes) => *nodes
-                .get(primitive.node_index)
-                .ok_or(WidgetPaintError::LevelBarNodeColors)?,
-        };
-        fills.push(VectorFill {
-            path: primitive.path,
-            color,
-            rule: PathFillRule::NonZero,
-        });
-    }
-    let clips = vec![Some(clip); fills.len()];
-    Ok(WidgetPaint::new(snapshot, fills, Some(clips)))
-}
-
 // Place a square indicator vertically centered at the start edge (end edge for RTL); the
 // caption takes the remaining width after an optional gap.
-fn indicator_geometry(
-    content: PixelRect,
-    indicator: WidgetIndicatorSnapshot,
-    caption: bool,
-) -> Result<(PixelRect, PixelRect), WidgetPaintError> {
-    let metrics = indicator.metrics;
-    let gap = if caption { metrics.gap } else { 0 };
-    let occupied = metrics.size.checked_add(gap);
-    let caption_width = occupied.and_then(|occupied| content.width().checked_sub(occupied));
-    let (Some(occupied), Some(caption_width)) = (occupied, caption_width) else {
-        return Err(WidgetPaintError::IndicatorMetrics);
-    };
-    if metrics.size == 0
-        || u64::from(metrics.outline) * 2 > u64::from(metrics.size)
-        || u64::from(metrics.mark_inset) * 2 >= u64::from(metrics.size)
-        || metrics.size > content.height()
-    {
-        return Err(WidgetPaintError::IndicatorMetrics);
-    }
-    let y = content.y() + i64::from((content.height() - metrics.size) / INDICATOR_CENTER_PARTS);
-    let (indicator_x, caption_x) = match indicator.state.presentation.direction {
-        WidgetLayoutDirection::LeftToRight => (content.x(), content.x() + i64::from(occupied)),
-        WidgetLayoutDirection::RightToLeft => {
-            (content.right() - i64::from(metrics.size), content.x())
-        }
-    };
-    Ok((
-        PixelRect::new(indicator_x, y, metrics.size, metrics.size)?,
-        PixelRect::new(caption_x, content.y(), caption_width, content.height())?,
-    ))
-}
-
 // Plain indicator inputs are shared by real controls and non-Widget cell
 // renderers. CSS resolves the outer frame and independent inner dimensions.
 #[derive(Clone, Copy)]
@@ -5946,21 +4248,6 @@ pub(crate) fn paint_cell_indicator(
         fills.extend(paint_indicator_body(content, indicator, palette, flatten)?);
     }
     Ok(fills)
-}
-
-fn paint_indicator(
-    bounds: PixelRect,
-    indicator: WidgetIndicatorSnapshot,
-    palette: WidgetPaintPalette,
-    flatten: FlattenOptions,
-) -> Result<Vec<VectorFill>, WidgetPaintError> {
-    let indicator = CellIndicatorPaint {
-        kind: indicator.kind,
-        active: indicator.state.active,
-        inconsistent: indicator.state.presentation.inconsistent,
-        metrics: indicator.metrics,
-    };
-    paint_indicator_body(bounds, indicator, palette, flatten)
 }
 
 fn paint_indicator_body(
@@ -6093,74 +4380,9 @@ fn check_mark_fill(
     polygon_fill(&points, color, flatten)
 }
 
-/// Immutable actual scale presentation and layout, without a widget/formatter handle.
-#[derive(Clone, Debug)]
-pub struct ScalePaintSnapshot {
-    pub presentation: ScalePresentationSnapshot,
-    pub geometry: ScaleGeometry,
-}
-
-fn paint_scrollbar(
-    snapshot: WidgetPaintSnapshot,
-    scrollbar: ScrollbarPaintSnapshot,
-    style: WidgetPaintStyle,
-    flatten: FlattenOptions,
-) -> Result<WidgetPaint, WidgetPaintError> {
-    let geometry = scrollbar.geometry;
-    let widget_clip = VectorClipRect::from_rect(geometry.widget)?;
-    let thumb_clip = VectorClipRect::from_rect(geometry.trough)?.intersection(widget_clip);
-    let palette = style.palette(snapshot.sensitive, false);
-    let border = style.border_width;
-    let mut boxes = vec![(geometry.trough, palette.background, border, widget_clip)];
-    if let Some(fill) = geometry.fill_level {
-        boxes.push((
-            fill,
-            style.palette(snapshot.sensitive, true).background,
-            0,
-            thumb_clip,
-        ));
-    }
-    boxes.push((geometry.thumb, palette.text, border, thumb_clip));
-    let mut fills = Vec::new();
-    let mut clips = Some(Vec::new());
-    for (bounds, background, width, clip) in boxes {
-        if !bounds.is_empty() {
-            let added = framed_box(bounds, width, background, palette.border, flatten)?;
-            push_clipped(&mut fills, &mut clips, added, clip);
-        }
-    }
-    for stepper in geometry.steppers.iter().flatten() {
-        let palette = style.palette(snapshot.sensitive && stepper.sensitive, false);
-        let bounds = stepper.bounds;
-        if bounds.is_empty() {
-            continue;
-        }
-        let mut added = framed_box(bounds, border, palette.background, palette.border, flatten)?;
-        let content = inset(
-            inset(bounds, WidgetPaintPadding::uniform(border))?,
-            style.padding,
-        )?;
-        if !content.is_empty() {
-            let backward = matches!(
-                stepper.stepper,
-                ScrollbarStepper::BackwardLeading | ScrollbarStepper::BackwardTrailing
-            );
-            added.push(directional_arrow_fill(
-                content,
-                geometry.orientation,
-                backward,
-                palette.text,
-                flatten,
-            )?);
-        }
-        push_clipped(&mut fills, &mut clips, added, widget_clip);
-    }
-    Ok(WidgetPaint::new(snapshot, fills, clips))
-}
-
 pub(crate) fn directional_arrow_fill(
     bounds: PixelRect,
-    orientation: BoxOrientation,
+    orientation: crate::box_layout::BoxOrientation,
     backward: bool,
     color: ProfiledColor,
     flatten: FlattenOptions,
@@ -6176,97 +4398,20 @@ pub(crate) fn directional_arrow_fill(
     let center_x = x + width * DIRECTIONAL_ARROW_CENTER;
     let center_y = y + height * DIRECTIONAL_ARROW_CENTER;
     let points = match (orientation, backward) {
-        (BoxOrientation::Horizontal, true) => [(left, center_y), (right, top), (right, bottom)],
-        (BoxOrientation::Horizontal, false) => [(right, center_y), (left, bottom), (left, top)],
-        (BoxOrientation::Vertical, true) => [(center_x, top), (left, bottom), (right, bottom)],
-        (BoxOrientation::Vertical, false) => [(center_x, bottom), (right, top), (left, top)],
+        (crate::box_layout::BoxOrientation::Horizontal, true) => {
+            [(left, center_y), (right, top), (right, bottom)]
+        }
+        (crate::box_layout::BoxOrientation::Horizontal, false) => {
+            [(right, center_y), (left, bottom), (left, top)]
+        }
+        (crate::box_layout::BoxOrientation::Vertical, true) => {
+            [(center_x, top), (left, bottom), (right, bottom)]
+        }
+        (crate::box_layout::BoxOrientation::Vertical, false) => {
+            [(center_x, bottom), (right, top), (left, top)]
+        }
     };
     polygon_fill(&points, color, flatten)
-}
-
-// Scale paints trough, fill level, highlight and slider boxes, mark ticks and labels, then the
-// value label. Mark allocations may overflow in the source; this painter rejects them.
-fn paint_scale(
-    snapshot: WidgetPaintSnapshot,
-    scale: &ScalePaintSnapshot,
-    font: Arc<Font>,
-    style: WidgetPaintStyle,
-    flatten: FlattenOptions,
-    mode: PaintTextMode<'_>,
-) -> Result<WidgetPaint, WidgetPaintError> {
-    let normal = style.palette(snapshot.sensitive, false);
-    let selected = style.palette(snapshot.sensitive, true);
-    let geometry = &scale.geometry;
-    let mut fills = Vec::new();
-    for (bounds, palette, border) in [
-        (Some(geometry.trough), normal, true),
-        (geometry.fill_level, selected, false),
-        (geometry.highlight, selected, false),
-        (geometry.slider, selected, true),
-    ] {
-        let Some(bounds) = bounds else {
-            continue;
-        };
-        require_inside(snapshot.bounds, bounds)?;
-        if !bounds.is_empty() {
-            let width = if border { style.border_width } else { 0 };
-            fills.extend(framed_box(
-                bounds,
-                width,
-                palette.background,
-                palette.border,
-                flatten,
-            )?);
-        }
-    }
-    let caption = |bounds: PixelRect, text: &str, font: Arc<Font>| {
-        require_inside(snapshot.bounds, bounds)?;
-        // The same text-paint policy runs over the owned label bytes, without a live widget.
-        let caption = WidgetPaintSnapshot {
-            sensitive: snapshot.sensitive,
-            ..WidgetPaintSnapshot::bare(WidgetPaintKind::Label, bounds, text.to_owned())
-        };
-        caption.paint_text(
-            font,
-            style,
-            flatten,
-            mode,
-            WidgetMnemonicPolicy::Hidden,
-            None,
-        )
-    };
-    for mark_geometry in &geometry.marks {
-        require_inside(snapshot.bounds, mark_geometry.indicator)?;
-        if !mark_geometry.indicator.is_empty() {
-            fills.push(rectangle_fill(
-                mark_geometry.indicator,
-                normal.border,
-                flatten,
-            )?);
-        }
-        let label = scale
-            .presentation
-            .snapshot
-            .marks
-            .iter()
-            .find(|mark| mark.id == mark_geometry.id)
-            .and_then(|mark| mark.label.as_deref());
-        if let (Some(bounds), Some(text)) = (mark_geometry.label, label) {
-            fills.extend(caption(bounds, text, font.clone())?.fills);
-        }
-    }
-    let mut text_layout = None;
-    if let (Some(bounds), Some(text)) = (
-        geometry.value_label,
-        scale.presentation.value_text.as_deref(),
-    ) {
-        let paint = caption(bounds, text, font)?;
-        fills.extend(paint.fills);
-        text_layout = paint.text_layout;
-    }
-    let mut paint = WidgetPaint::new(snapshot, fills, None);
-    paint.text_layout = text_layout;
-    Ok(paint)
 }
 
 fn require_inside(outer: PixelRect, inner: PixelRect) -> Result<(), WidgetPaintError> {

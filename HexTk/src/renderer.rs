@@ -1,8 +1,5 @@
 //! Module: hex_toolkit::renderer
-//! Purpose: Select Vulkan automatically and apply output color and fractional scale.
-//! Created: 2026-10-05
-//! Architecture: Selects Vulkan transfer/compute or explicit CPU fallback, applying profiles
-//! and fractional scale. Owned headless frames report the backend actually used.
+//! Purpose: Parallel CPU vector and fill rendering with output color profiles and fractional scale.
 
 use crate::color::{ProfiledColor, RgbProfile};
 use crate::geometry::{GeometryError, PixelDimensions, PixelRect};
@@ -10,18 +7,10 @@ use crate::scaling::{ScaleFactor, ScalingError};
 use crate::surface::{CpuSurface, MAX_SURFACE_PIXELS, RgbaPixel, SurfaceError};
 use crate::vector_cpu::render_vector_cpu;
 use crate::vector_render::{VectorCompositing, VectorCoverage, VectorScene};
-#[cfg(target_os = "linux")]
-use crate::vulkan::dma_buf::{
-    VulkanDmaBufError, VulkanDmaBufFormat, VulkanDmaBufFrame, VulkanDmaBufIccOutput,
-};
-use crate::vulkan::{
-    MAX_VULKAN_JOBS, MAX_VULKAN_PAINT_JOBS, VulkanError, VulkanFillJob, VulkanInfo, VulkanPaintJob,
-    VulkanRenderer, VulkanShaderKind,
-};
 use std::thread;
 
-/// Maximum parallel software workers, bounded by the shared Vulkan job policy.
-pub const MAX_RENDER_WORKERS: usize = MAX_VULKAN_JOBS;
+/// Maximum parallel software workers.
+pub const MAX_RENDER_WORKERS: usize = 64;
 
 // A complete 256px icon, including its supersampled backing, fits in one
 // 256 KiB RGBA strip. Keep that work on the caller, including on HiDPI.
@@ -63,87 +52,45 @@ pub struct RenderFill {
     pub mode: FillMode,
 }
 
-/// The actual execution path used for a completed frame.
+/// Execution backend metadata for completed frames.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RenderBackend {
     Cpu,
-    /// A driver classified as hardware executed Vulkan work.
+    /// System Vulkan hardware GPU (`libvulkan.so.1`).
     VulkanHardware,
+    /// System Vulkan software driver (e.g., lavapipe).
     VulkanSoftware,
+    /// System OpenGL/EGL hardware GPU (`libEGL.so.1` + `libGLESv2.so.2`/`libGL.so.1`).
+    OpenGlHardware,
+    /// System OpenGL/EGL software driver (e.g., llvmpipe).
+    OpenGlSoftware,
 }
 
-/// Why an automatic frame used the CPU path.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum RenderFallback {
-    SoftwareRequested,
-    VulkanUnavailable(String),
-    UnsupportedVulkanFrame,
-    VulkanFrameFailed(String),
-}
-
-/// Explicit GPU operation failure; never substituted with CPU output.
-#[derive(Debug)]
-pub enum GpuRenderError<E> {
-    /// This renderer has no Vulkan owner, including explicit software selection.
-    Unavailable(RenderFallback),
-    /// Original Vulkan, shader, export or readback failure.
-    Native(E),
-}
-
-#[cfg(target_os = "linux")]
-pub type DmaBufRenderError = GpuRenderError<VulkanDmaBufError>;
-#[cfg(target_os = "linux")]
-pub type GpuIccRenderError = GpuRenderError<VulkanError>;
-pub type GpuShaderPreparationError = GpuRenderError<VulkanError>;
-
-impl<E: std::fmt::Display> std::fmt::Display for GpuRenderError<E> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Unavailable(reason) => {
-                write!(formatter, "Vulkan renderer unavailable: {reason:?}")
-            }
-            Self::Native(source) => source.fmt(formatter),
+impl RenderBackend {
+    pub fn from_gpu_info(info: &crate::gpu::GpuDeviceInfo) -> Self {
+        match (info.backend, info.hardware) {
+            (crate::gpu::GpuBackendKind::Vulkan, true) => Self::VulkanHardware,
+            (crate::gpu::GpuBackendKind::Vulkan, false) => Self::VulkanSoftware,
+            (crate::gpu::GpuBackendKind::OpenGl, true) => Self::OpenGlHardware,
+            (crate::gpu::GpuBackendKind::OpenGl, false) => Self::OpenGlSoftware,
+            (crate::gpu::GpuBackendKind::Cpu, _) => Self::Cpu,
         }
     }
 }
 
-impl<E: std::error::Error + 'static> std::error::Error for GpuRenderError<E> {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Native(source) => Some(source),
-            Self::Unavailable(_) => None,
-        }
-    }
-}
-
-/// GPU ICC readback: ICC-encoded straight RGBA pixels from the selected Vulkan device.
-#[cfg(target_os = "linux")]
-#[derive(Debug)]
-pub struct GpuIccVectorFrame {
-    pub surface: CpuSurface,
-    pub output_profile: std::sync::Arc<crate::icc::IccProfile>,
-    pub device: VulkanInfo,
-}
-
-/// The operation that actually generated pixels, independently of device type.
+/// The operation that generated pixels.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RenderTechnique {
-    /// Parallel Rust CPU rasterization, using double-precision color math.
+    /// Parallel Rust CPU rasterization using double-precision color math.
     CpuRaster,
-    /// Batched Vulkan transfers for disjoint replacement rectangles.
-    VulkanTransfer,
-    /// Vulkan compute shader with ordered painting and single-precision color math.
-    VulkanCompute,
 }
 
-/// Execution metadata. Successful Vulkan initialization is not a GPU-frame claim.
+/// Execution metadata for a rendered rectangle frame.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RenderReport {
     pub backend: RenderBackend,
     pub technique: RenderTechnique,
     pub workers: usize,
-    pub device_name: Option<String>,
-    pub fallback: Option<RenderFallback>,
     /// Number of source/background colors whose direct output conversion clipped.
     pub gamut_clipped_colors: usize,
 }
@@ -156,12 +103,10 @@ pub struct RenderedFrame {
     pub report: RenderReport,
 }
 
-/// Vector execution metadata independent of source preparation or driver selection.
+/// Vector execution metadata.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VectorRenderReport {
     pub backend: RenderBackend,
-    pub device_name: Option<String>,
-    pub fallback: Option<RenderFallback>,
     pub compositing: VectorCompositing,
 }
 
@@ -214,166 +159,39 @@ impl std::error::Error for RenderError {
     }
 }
 
-/// Automatic Vulkan renderer with explicit CPU fallback, owned on a render thread; disjoint
-/// replacements use transfers, overlap/blending uses f32 compute. Unsupported work uses CPU math.
-pub struct Renderer {
-    vulkan: Option<VulkanRenderer>,
-    unavailable: RenderFallback,
-}
-
-impl Default for Renderer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-fn vulkan_backend(vulkan: &VulkanRenderer) -> RenderBackend {
-    if vulkan.info().software_device {
-        RenderBackend::VulkanSoftware
-    } else {
-        RenderBackend::VulkanHardware
-    }
-}
+/// Frame renderer with CPU rasterization and system Vulkan/OpenGL GPU probe helpers.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Renderer;
 
 impl Renderer {
-    /// Probe Vulkan automatically; unavailable Vulkan keeps rendering operational.
-    pub fn new() -> Self {
-        match VulkanRenderer::new() {
-            Ok(vulkan) => Self {
-                vulkan: Some(vulkan),
-                unavailable: RenderFallback::SoftwareRequested,
-            },
-            Err(error) => Self {
-                vulkan: None,
-                unavailable: RenderFallback::VulkanUnavailable(error.to_string()),
-            },
-        }
+    pub const fn new() -> Self {
+        Self
     }
 
-    /// Choose a deterministic CPU-only renderer without loading a driver.
-    pub fn software() -> Self {
-        Self {
-            vulkan: None,
-            unavailable: RenderFallback::SoftwareRequested,
-        }
+    pub const fn software() -> Self {
+        Self
     }
 
-    /// Probes a fresh Vulkan owner, preserving this renderer on failure. May block.
-    pub fn retry_vulkan(&mut self) -> Result<(), VulkanError> {
-        self.vulkan = Some(VulkanRenderer::new()?);
-        self.unavailable = RenderFallback::SoftwareRequested;
-        Ok(())
+    /// Probes the preferred system GPU backend (Vulkan first, OpenGL/EGL fallback).
+    pub fn probe_gpu() -> Option<crate::gpu::GpuDeviceInfo> {
+        crate::gpu::probe_gpu(crate::gpu::gpu_preference())
     }
 
-    /// Borrow initialized driver selection metadata, without claiming frame execution.
-    pub fn vulkan_info(&self) -> Option<&VulkanInfo> {
-        self.vulkan.as_ref().map(VulkanRenderer::info)
-    }
-
-    fn gpu<E>(&self) -> Result<&VulkanRenderer, GpuRenderError<E>> {
-        self.vulkan
-            .as_ref()
-            .ok_or_else(|| GpuRenderError::Unavailable(self.unavailable.clone()))
-    }
-
-    /// Prepares a retained base pipeline before a frame needs it. Never substitutes CPU output.
-    pub fn prepare_vulkan_shader(
-        &self,
-        kind: VulkanShaderKind,
-    ) -> Result<(), GpuShaderPreparationError> {
-        self.gpu()?
-            .prepare_shader(kind)
-            .map_err(GpuRenderError::Native)
-    }
-
-    /// Exports completed RGBA vector output through this renderer's Vulkan owner.
-    #[cfg(target_os = "linux")]
-    pub fn render_vector_dma_buf(
-        &self,
-        scene: &VectorScene,
-    ) -> Result<VulkanDmaBufFrame, DmaBufRenderError> {
-        self.render_vector_dma_buf_with_format(scene, VulkanDmaBufFormat::Rgba8888)
-    }
-
-    /// Exports with an explicit native byte layout; failure never substitutes another format.
-    #[cfg(target_os = "linux")]
-    pub fn render_vector_dma_buf_with_format(
-        &self,
-        scene: &VectorScene,
-        format: VulkanDmaBufFormat,
-    ) -> Result<VulkanDmaBufFrame, DmaBufRenderError> {
-        self.gpu()?
-            .render_vector_dma_buf_with_format(scene, format)
-            .map_err(GpuRenderError::Native)
-    }
-
-    /// Applies the matrix/TRC ICC encoding on this Vulkan owner after working-profile composition.
-    #[cfg(target_os = "linux")]
-    pub fn render_vector_dma_buf_with_icc(
-        &self,
-        scene: &VectorScene,
-        format: VulkanDmaBufFormat,
-        output: &VulkanDmaBufIccOutput,
-    ) -> Result<VulkanDmaBufFrame, DmaBufRenderError> {
-        self.gpu()?
-            .render_vector_dma_buf_with_icc(scene, format, output)
-            .map_err(GpuRenderError::Native)
-    }
-
-    /// Runs the ICC final shader and reads back completed RGBA; no CPU ICC fallback.
-    #[cfg(target_os = "linux")]
-    pub fn render_vector_gpu_icc(
-        &self,
-        scene: &VectorScene,
-        output: &VulkanDmaBufIccOutput,
-    ) -> Result<GpuIccVectorFrame, GpuIccRenderError> {
-        let vulkan = self.gpu()?;
-        let surface = vulkan
-            .render_vector_gpu_icc(scene, output)
-            .map_err(GpuRenderError::Native)?;
-        Ok(GpuIccVectorFrame {
-            surface,
-            output_profile: output.profile_owner().clone(),
-            device: vulkan.info().clone(),
-        })
-    }
-
-    /// Renders a prepared physical-pixel scene preferring Vulkan; failed native dispatch
-    /// regenerates the whole result in Rust. GPU rounding can differ from CPU predicates.
+    /// Renders a prepared physical-pixel vector scene on the CPU.
     pub fn render_vector(&self, scene: &VectorScene) -> Result<VectorRenderedFrame, RenderError> {
-        let frame = |surface, report| VectorRenderedFrame {
+        let surface = render_vector_cpu(scene)?;
+        Ok(VectorRenderedFrame {
             surface,
             output_profile: scene.output_profile(),
             coverage: scene.coverage(),
-            report,
-        };
-        let fallback = match &self.vulkan {
-            Some(vulkan) => match vulkan.render_vector(scene) {
-                Ok(surface) => {
-                    let report = VectorRenderReport {
-                        backend: vulkan_backend(vulkan),
-                        device_name: Some(vulkan.info().device_name.clone()),
-                        fallback: None,
-                        compositing: scene.compositing(),
-                    };
-                    return Ok(frame(surface, report));
-                }
-                Err(error) => RenderFallback::VulkanFrameFailed(error.to_string()),
+            report: VectorRenderReport {
+                backend: RenderBackend::Cpu,
+                compositing: scene.compositing(),
             },
-            None => self.unavailable.clone(),
-        };
-        let surface = render_vector_cpu(scene)?;
-        let report = VectorRenderReport {
-            backend: RenderBackend::Cpu,
-            device_name: None,
-            fallback: Some(fallback),
-            compositing: scene.compositing(),
-        };
-        Ok(frame(surface, report))
+        })
     }
 
-    /// Renders a complete frame; input dimensions and rectangles are logical units. Scaling/color
-    /// validation precedes submission; returned frames are owned snapshots.
+    /// Renders a complete frame; input dimensions and rectangles are logical units.
     pub fn render(
         &self,
         logical_dimensions: PixelDimensions,
@@ -387,18 +205,13 @@ impl Renderer {
             .map_err(RenderError::Scaling)?;
         let dimensions =
             PixelDimensions::new(bounds.width(), bounds.height()).map_err(RenderError::Geometry)?;
-        // Validate the budget without allocating an unused CPU frame on Vulkan.
         if dimensions.pixel_count() > MAX_SURFACE_PIXELS {
             return Err(RenderError::Surface(SurfaceError::PixelLimitExceeded));
         }
         let background_conversion = background.convert(settings.profile);
         let background_pixel = background_conversion.color.to_pixel();
         let mut clipped_colors = usize::from(background_conversion.gamut_clipped);
-        let mut jobs = Vec::new();
-        let mut paint_jobs = Vec::new();
-        let mut cpu_jobs = Vec::new();
-        let mut gpu_supported = true;
-        let mut compute_supported = true;
+        let mut cpu_jobs = Vec::with_capacity(fills.len());
         for fill in fills {
             let physical = settings
                 .scale
@@ -409,96 +222,19 @@ impl Renderer {
             let Some(rectangle) = physical.intersection(dimensions.bounds()) else {
                 continue;
             };
-            if gpu_supported {
-                gpu_supported = jobs.len() < MAX_VULKAN_JOBS
-                    && fill.mode == FillMode::Replace
-                    && !jobs
-                        .iter()
-                        .any(|job: &VulkanFillJob| job.rectangle.intersection(rectangle).is_some());
-                if gpu_supported {
-                    jobs.push(VulkanFillJob {
-                        rectangle,
-                        pixel: conversion.color.to_pixel(),
-                    });
-                }
-            }
-            if compute_supported {
-                let opacity = fill.color.alpha();
-                let paint = if paint_jobs.len() >= MAX_VULKAN_PAINT_JOBS {
-                    None
-                } else if fill.mode == FillMode::Replace {
-                    Some(VulkanPaintJob::replace(
-                        rectangle,
-                        conversion.color.to_pixel(),
-                    ))
-                } else if opacity > 0.0 && opacity < f64::from(f32::MIN_POSITIVE) {
-                    None
-                } else {
-                    let linear = fill
-                        .color
-                        .linear_in(settings.profile)
-                        .map(|value| value as f32);
-                    VulkanPaintJob::source_over(rectangle, linear, opacity as f32).ok()
-                };
-                match paint {
-                    Some(job) => paint_jobs.push(job),
-                    None => compute_supported = false,
-                }
-            }
             cpu_jobs.push(RenderFill { rectangle, ..*fill });
         }
-        let report = |backend, technique, workers, device_name, fallback| RenderReport {
-            backend,
-            technique,
-            workers,
-            device_name,
-            fallback,
-            gamut_clipped_colors: clipped_colors,
-        };
-        let fallback = match &self.vulkan {
-            Some(vulkan) if gpu_supported || compute_supported => {
-                let result = if gpu_supported {
-                    vulkan
-                        .render(dimensions, background_pixel, &jobs)
-                        .map(|surface| (surface, RenderTechnique::VulkanTransfer, 1))
-                } else {
-                    vulkan
-                        .render_painted(dimensions, background_pixel, &paint_jobs)
-                        .map(|surface| (surface, RenderTechnique::VulkanCompute, 1))
-                };
-                match result {
-                    Ok((surface, technique, workers)) => {
-                        let device = Some(vulkan.info().device_name.clone());
-                        return Ok(RenderedFrame {
-                            surface,
-                            settings,
-                            report: report(
-                                vulkan_backend(vulkan),
-                                technique,
-                                workers,
-                                device,
-                                None,
-                            ),
-                        });
-                    }
-                    Err(error) => RenderFallback::VulkanFrameFailed(error.to_string()),
-                }
-            }
-            Some(_) => RenderFallback::UnsupportedVulkanFrame,
-            None => self.unavailable.clone(),
-        };
         let (surface, workers) =
             cpu_render(dimensions, background_pixel, &cpu_jobs, settings.profile)?;
         Ok(RenderedFrame {
             surface,
             settings,
-            report: report(
-                RenderBackend::Cpu,
-                RenderTechnique::CpuRaster,
+            report: RenderReport {
+                backend: RenderBackend::Cpu,
+                technique: RenderTechnique::CpuRaster,
                 workers,
-                None,
-                Some(fallback),
-            ),
+                gamut_clipped_colors: clipped_colors,
+            },
         })
     }
 }
@@ -552,7 +288,6 @@ fn cpu_render(
                 }
             }
         }
-        // Join every scoped worker before returning an error or dropping storage.
         let mut chunks = Vec::new();
         for worker in workers {
             match worker.join() {
@@ -568,16 +303,7 @@ fn cpu_render(
         failure.map_or(Ok(chunks), Err)
     })?;
     for (first, strip) in chunks {
-        for row in 0..strip.dimensions().height() {
-            for column in 0..dimensions.width() {
-                let pixel = strip
-                    .pixel(column, row)
-                    .expect("validated strip coordinate");
-                output
-                    .set_pixel(column, first + row, pixel)
-                    .map_err(RenderError::Surface)?;
-            }
-        }
+        output.replace_rows(&strip, first);
     }
     Ok((output, count))
 }

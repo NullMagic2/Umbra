@@ -775,20 +775,7 @@ impl Drop for EditableTextChangeBatch {
     }
 }
 
-pub(crate) struct EditableTextChangeBlock {
-    model: EditableModel,
-    handler: HandlerId,
-    previous: bool,
-}
 
-impl Drop for EditableTextChangeBlock {
-    fn drop(&mut self) {
-        self.model
-            .inner
-            .text_changed
-            .set_blocked(self.handler, self.previous);
-    }
-}
 
 /// Scalar-index cursor/selection over a shared buffer; application edits ignore the editable
 /// flag, user edits enforce it. Callbacks run outside borrows; use WeakEditableModel in them.
@@ -1111,14 +1098,6 @@ impl EditableModel {
         signal.emit_in(snapshot, &after, |_, ()| false, || false);
     }
 
-    pub(crate) fn block_text_changed(&self, handler: HandlerId) -> Option<EditableTextChangeBlock> {
-        let previous = self.inner.text_changed.replace_blocked(handler, true)?;
-        Some(EditableTextChangeBlock {
-            model: self.clone(),
-            handler,
-            previous,
-        })
-    }
 
     /// True while a buffer-relayed change is being delivered; its owner then leaves text
     /// property notifications to connect_buffer_notify.
@@ -1830,17 +1809,5 @@ pub trait EditableClipboard {
 impl EditableClipboard for Entry {
     fn clipboard_entry(&self) -> Entry {
         self.clone()
-    }
-}
-
-impl EditableClipboard for crate::spin_button::SpinButton {
-    fn clipboard_entry(&self) -> Entry {
-        self.entry()
-    }
-}
-
-impl EditableClipboard for crate::search_entry::SearchEntry {
-    fn clipboard_entry(&self) -> Entry {
-        self.entry().clone()
     }
 }

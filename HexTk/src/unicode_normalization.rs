@@ -93,10 +93,6 @@ pub fn compatibility_casefold(text: &str) -> String {
     full_casefold(&normalize(text, NormalizationForm::Nfkd))
 }
 
-/// A scalar with a nonzero canonical combining class: the nonspacing marks word splitting keeps.
-pub(crate) fn is_combining_mark(character: char) -> bool {
-    combining_class(u32::from(character)) != 0
-}
 
 fn combining_class(scalar: u32) -> u8 {
     let index = COMBINING_CLASSES.partition_point(|range| range.1 < scalar);

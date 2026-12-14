@@ -792,7 +792,8 @@ pub struct StylePropertyRegistry(Rc<StylePropertyRegistryData>);
 
 #[derive(Debug, Default)]
 struct StylePropertyRegistryData {
-    local: RefCell<BTreeMap<String, RegisteredStyleProperty>>,
+    // Shared between registries made by `sharing` until one of them installs a property.
+    local: RefCell<Rc<BTreeMap<String, RegisteredStyleProperty>>>,
     parent: Option<StylePropertyRegistry>,
 }
 
@@ -827,7 +828,7 @@ impl StylePropertyRegistry {
         if registry.contains_key(&specification.name) {
             return Err(StyleValueError::DuplicateProperty(specification.name));
         }
-        registry.insert(
+        Rc::make_mut(&mut registry).insert(
             specification.name.clone(),
             RegisteredStyleProperty {
                 identity: crate::identity::OwnerId::new(),
@@ -896,10 +897,7 @@ impl StylePropertyRegistry {
         let mut current = Some(self.clone());
         while let Some(registry) = current {
             for (name, property) in registry.0.local.borrow().iter() {
-                copied
-                    .0
-                    .local
-                    .borrow_mut()
+                Rc::make_mut(&mut copied.0.local.borrow_mut())
                     .entry(name.clone())
                     .or_insert_with(|| property.clone());
             }
@@ -910,8 +908,16 @@ impl StylePropertyRegistry {
 
     pub(crate) fn inherited(&self) -> Self {
         Self(Rc::new(StylePropertyRegistryData {
-            local: RefCell::new(BTreeMap::new()),
+            local: RefCell::default(),
             parent: Some(self.clone()),
+        }))
+    }
+
+    /// A registry of its own that starts with this one's properties.
+    pub(crate) fn sharing(&self) -> Self {
+        Self(Rc::new(StylePropertyRegistryData {
+            local: RefCell::new(self.0.local.borrow().clone()),
+            parent: self.0.parent.clone(),
         }))
     }
 
@@ -943,21 +949,13 @@ impl StylePropertyRegistry {
                 "secondary-cursor-color",
                 StyleValue::Object(StyleObject::new(None::<crate::gdk_values::GdkColor>)),
             ),
-            (
-                "text-handle-width",
-                StyleValue::Number(f64::from(crate::text_handle::DEFAULT_TEXT_HANDLE_WIDTH)),
-            ),
-            (
-                "text-handle-height",
-                StyleValue::Number(f64::from(crate::text_handle::DEFAULT_TEXT_HANDLE_HEIGHT)),
-            ),
             ("padding-left", StyleValue::Number(0.0)),
             ("padding-top", StyleValue::Number(0.0)),
             ("padding-right", StyleValue::Number(0.0)),
             ("padding-bottom", StyleValue::Number(0.0)),
         ];
         for (name, default) in defaults {
-            registry.0.local.borrow_mut().insert(
+            Rc::make_mut(&mut registry.0.local.borrow_mut()).insert(
                 name.to_owned(),
                 RegisteredStyleProperty {
                     identity: crate::identity::OwnerId::new(),

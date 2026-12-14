@@ -2,6 +2,13 @@ use super::*;
 use crate::model_changes::ModelChanges;
 type Snapshot = (String, Arc<ModelChanges>);
 use crate::{app::FindOptions, syntax::SyntaxEngine};
+use std::fmt::Write as _;
+
+pub(super) struct CachedTab {
+    buffer: tk::text_buffer::TextBuffer,
+    language: String,
+    scroll: (f64, f64),
+}
 
 #[derive(Default)]
 pub(super) struct Undo {
@@ -27,9 +34,9 @@ pub(super) fn clear(parent: &WidgetBox) -> Result {
 }
 pub(super) fn short(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
-        s.to_string()
+        s.to_owned()
     } else {
-        format!("{}…", s.chars().take(n - 1).collect::<String>())
+        crate::util::truncate_ellipsis(s, n.saturating_sub(1))
     }
 }
 impl Ui {
@@ -70,8 +77,13 @@ impl Ui {
         Ok(())
     }
     pub(super) fn new_tab(&mut self) -> Result {
+        self.save_active_tab_state()?;
         self.model.new_document();
-        self.load_tab()
+        self.load_tab()?;
+        if !self.model.has_open_project() {
+            self.refresh_files()?;
+        }
+        Ok(())
     }
     pub(super) fn open(&mut self, path: &Path) -> Result {
         if path.is_dir() || path.extension().is_some_and(|s| s == "umbra") {
@@ -93,11 +105,14 @@ impl Ui {
             self.refresh_files()?;
         } else {
             if let Some(i) = self.model.open_index(path) {
-                self.model.activate(i)?;
-            } else {
-                self.model.open_document(path)?;
+                return self.activate(i);
             }
+            self.save_active_tab_state()?;
+            self.model.open_document(path)?;
             self.load_tab()?;
+            if !self.model.has_open_project() {
+                self.refresh_files()?;
+            }
         }
         Ok(())
     }
@@ -349,10 +364,15 @@ impl Ui {
         }
     }
     fn discard(&mut self) -> Result {
-        self.history
-            .remove(&self.model.active_document().unwrap().id);
+        let id = self.model.active_document().unwrap().id;
+        self.history.remove(&id);
+        self.tab_cache.remove(&id);
         self.model.close_active()?;
-        self.load_tab()
+        self.load_tab_inner(true)?;
+        if !self.model.has_open_project() {
+            self.refresh_files()?;
+        }
+        Ok(())
     }
     pub(super) fn quit(&mut self) -> Result {
         if self.model.has_dirty_documents() {
@@ -457,32 +477,58 @@ impl Ui {
         }
         Ok(())
     }
+    fn save_active_tab_state(&mut self) -> Result {
+        self.sync()?;
+        if let Some(doc) = self.model.active_document() {
+            let scroll = (
+                self.editor.get_hadjustment().get_value(),
+                self.editor.get_vadjustment().get_value(),
+            );
+            let buffer = self.editor.get_buffer();
+            self.tab_cache.insert(
+                doc.id,
+                CachedTab {
+                    buffer,
+                    language: doc.language.clone(),
+                    scroll,
+                },
+            );
+        }
+        Ok(())
+    }
     pub(super) fn activate(&mut self, i: usize) -> Result {
+        if i == self.model.active_index() {
+            return Ok(());
+        }
+        self.save_active_tab_state()?;
         self.model.activate(i)?;
         self.expanded.clear();
-        self.load_tab()
+        self.load_tab_inner(true)
     }
     pub(super) fn line_numbers(&self) -> Result {
-        let count = self
-            .model
-            .active_document()
-            .unwrap()
-            .text
-            .split('\n')
-            .count();
+        let text = &self.model.active_document().unwrap().text;
+        let count = text.bytes().filter(|byte| *byte == b'\n').count() + 1;
         let buf = self.gutter.get_buffer();
-        if self.model.settings.show_line_numbers && buf.text().lines().count() != count {
+        // The gutter holds one number per line and no trailing newline.
+        let shown = if buf.character_count() == 0 {
+            0
+        } else {
+            buf.line_count()
+        };
+        if self.model.settings.show_line_numbers && shown != count {
             let width = count.to_string().len().max(2);
             self.gutter.widget().set_size_request(
                 (width as i32 + 1) * (self.model.settings.editor_font_size as i32 + 5) * 2 / 3 + 3,
                 -1,
             )?;
-            buf.set_text(
-                &(1..=count)
-                    .map(|i| format!("{i:>width$}"))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            )?;
+            let mut numbers = String::with_capacity(count * (width + 1));
+            for i in 1..=count {
+                if i > 1 {
+                    numbers.push('\n');
+                }
+                let _ = write!(numbers, "{i:>width$}");
+            }
+            buf.set_text(&numbers)?;
         }
         Ok(())
     }
@@ -499,6 +545,7 @@ impl Ui {
         let left = self.editor.get_hadjustment().get_value();
         let theme = SyntaxEngine::theme_for(&self.model.settings, &self.language.borrow());
         apply_style(&self.styles, &self.model.settings, &theme);
+        self.tab_cache.clear();
         self.load_tab()?;
         let buf = self.editor.get_buffer();
         buf.select_range(buf.iter_at_offset(cursor)?, buf.iter_at_offset(bound)?)?;
@@ -506,19 +553,40 @@ impl Ui {
         self.editor.get_hadjustment().set_value(left)?;
         Ok(())
     }
-    pub(super) fn load_tab(&mut self) -> Result {
-        self.refresh_tabs()?;
-        self.refresh_changes()?;
-        let doc = self.model.active_document().unwrap();
-        let previous = self.language.replace(doc.language.clone());
-        let buf = tk::text_buffer::TextBuffer::new();
-        buf.set_text(&doc.text)?;
-        let theme = SyntaxEngine::theme_for(&self.model.settings, &doc.language);
-        if !previous.is_empty() && previous != doc.language {
-            apply_style(&self.styles, &self.model.settings, &theme);
+    fn apply_syntax_tags(
+        buf: &tk::text_buffer::TextBuffer,
+        text: &str,
+        language: &str,
+        theme: &crate::syntax::Theme,
+    ) -> Result {
+        let spans: Vec<_> = SyntaxEngine::highlight_with_theme(language, text, theme)
+            .into_iter()
+            .take(1200)
+            .collect();
+        if spans.is_empty() {
+            return Ok(());
         }
-        let spans = SyntaxEngine::highlight_with_theme(&doc.language, &doc.text, &theme);
-        for span in spans.into_iter().take(1200) {
+        // Convert byte offsets to char offsets in a single O(N) pass rather than
+        // rescanning UTF-8 from byte 0 on every span.
+        let mut byte_pos = 0usize;
+        let mut char_pos = 0i64;
+        let mut chars = text.char_indices().peekable();
+        let mut byte_to_char = |target: usize| -> i64 {
+            let clamped = target.min(text.len());
+            if clamped < byte_pos {
+                return text[..clamped].chars().count() as i64;
+            }
+            while let Some(&(idx, _)) = chars.peek() {
+                if idx >= clamped {
+                    break;
+                }
+                chars.next();
+                char_pos += 1;
+            }
+            byte_pos = clamped;
+            char_pos
+        };
+        for span in spans {
             let name = format!("{:?}", span.kind);
             if buf.tag_table().lookup(&name).is_none() {
                 let style = theme.style(span.kind);
@@ -536,23 +604,74 @@ impl Ui {
                     continue;
                 }
             }
-            if let (Ok(a), Ok(b)) = (buf.iter_at_byte(span.start), buf.iter_at_byte(span.end)) {
+            let start = byte_to_char(span.start);
+            let end = byte_to_char(span.end);
+            if let (Ok(a), Ok(b)) = (buf.iter_at_offset(start), buf.iter_at_offset(end)) {
                 buf.apply_tag_by_name(&name, a, b)?;
             }
         }
-        buf.place_cursor(buf.iter_at_line(0))?;
-        let changed = self.changed.clone();
-        buf.connect_changed(move |c| {
-            if c.before.text() != c.after.text() {
-                changed.set(true)
-            }
-        });
+        Ok(())
+    }
+    pub(super) fn load_tab(&mut self) -> Result {
+        self.load_tab_inner(false)
+    }
+    fn load_tab_inner(&mut self, reuse_cache: bool) -> Result {
+        self.refresh_tabs()?;
+        self.refresh_changes()?;
+        let (doc_id, doc_lang, doc_text) = {
+            let doc = self.model.active_document().unwrap();
+            (doc.id, doc.language.clone(), doc.text.clone())
+        };
+        let previous = self.language.replace(doc_lang.clone());
+        let theme = SyntaxEngine::theme_for(&self.model.settings, &doc_lang);
+        if !previous.is_empty() && previous != doc_lang {
+            apply_style(&self.styles, &self.model.settings, &theme);
+        }
+        let cached = if reuse_cache {
+            self.tab_cache
+                .get(&doc_id)
+                .filter(|entry| {
+                    entry.language == doc_lang && entry.buffer.snapshot().text() == doc_text
+                })
+                .map(|entry| (entry.buffer.clone(), entry.scroll))
+        } else {
+            self.tab_cache.remove(&doc_id);
+            None
+        };
+        let (buf, restored_scroll) = if let Some((buf, scroll)) = cached {
+            (buf, Some(scroll))
+        } else {
+            let buf = tk::text_buffer::TextBuffer::new();
+            buf.set_text(&doc_text)?;
+            Self::apply_syntax_tags(&buf, &doc_text, &doc_lang, &theme)?;
+            buf.place_cursor(buf.iter_at_line(0))?;
+            let changed = self.changed.clone();
+            let tx = self.tx.clone();
+            buf.connect_changed(move |c| {
+                if c.before.text() != c.after.text() {
+                    changed.set(true);
+                    tx.wake();
+                }
+            });
+            self.tab_cache.insert(
+                doc_id,
+                CachedTab {
+                    buffer: buf.clone(),
+                    language: doc_lang,
+                    scroll: (0.0, 0.0),
+                },
+            );
+            (buf, None)
+        };
         self.editor.set_buffer(Some(buf))?;
+        if let Some((h, v)) = restored_scroll {
+            let _ = self.editor.get_hadjustment().set_value(h);
+            let _ = self.editor.get_vadjustment().set_value(v);
+        }
         self.changed.set(false);
         self.line_numbers()?;
         self.caret = None;
         self.update_position()?;
-        self.refresh_files()?;
         self.status("");
         if self.window.widget().is_visible() {
             self.window

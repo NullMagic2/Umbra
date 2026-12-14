@@ -109,8 +109,6 @@ pub(crate) const VECTOR_GRADIENT_BLUE_WORD: usize = 3;
 pub(crate) const VECTOR_GRADIENT_ALPHA_WORD: usize = 4;
 pub(crate) const VECTOR_RULE_WORD: usize = 6;
 pub(crate) const VECTOR_PAINT_FIRST_WORD: usize = 7;
-pub(crate) const VECTOR_PAINT_COUNT_WORD: usize = 8;
-pub(crate) const VECTOR_GRADIENT_OUTPUT_P3_WORD: usize = VECTOR_PAINT_COUNT_WORD + 1;
 pub(crate) const VECTOR_GRADIENT_PAD: u32 = 0;
 pub(crate) const VECTOR_GRADIENT_REPEAT: u32 = 1;
 pub(crate) const VECTOR_GRADIENT_REFLECT: u32 = 2;
@@ -1312,12 +1310,6 @@ impl VectorScene {
 
     pub const fn compositing(&self) -> VectorCompositing {
         self.compositing
-    }
-
-    // A weak upload reference never retains geometry after the scene drops.
-    // Arc::make_mut also retires it when the compositing word changes.
-    pub(crate) fn packed_geometry(&self) -> &Arc<Vec<u32>> {
-        &self.words
     }
 
     pub(crate) fn words(&self) -> &[u32] {

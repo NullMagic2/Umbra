@@ -16,8 +16,6 @@ use crate::entry::{
 use crate::geometry::PixelRect;
 use crate::identity::OwnerId;
 use crate::radio_button::{RadioButton, WeakRadioButton};
-use crate::spin_button::{SpinButton, SpinButtonError, WeakSpinButton};
-use crate::switch::{Switch, WeakSwitch};
 use crate::widget::{
     Button, Label, LabelPolicyError, LabelSelectionAction, ToggleButton, WeakButton, WeakLabel,
     WeakToggleButton, WidgetState,
@@ -47,7 +45,6 @@ pub enum InputError {
     NotTextTarget,
     Label(LabelPolicyError),
     Entry(EntryError),
-    Spin(SpinButtonError),
 }
 
 /// Editing actions: Commit follows selection/overwrite policy; cursor and delete run Entry
@@ -103,10 +100,8 @@ pub enum InputOutcome {
 #[derive(Clone)]
 enum Target {
     Label(WeakLabel),
-    Spin(WeakSpinButton),
     Check(WeakCheckButton),
     Radio(WeakRadioButton),
-    Switch(WeakSwitch),
     Entry(WeakEntry),
     Button(WeakButton),
     Toggle(WeakToggleButton),
@@ -115,10 +110,8 @@ enum Target {
 /// A strong handle that keeps one widget alive across user callbacks.
 enum LiveTarget {
     Label(Label),
-    Spin(SpinButton),
     Check(CheckButton),
     Radio(RadioButton),
-    Switch(Switch),
     Entry(TextEntry),
     Button(Button),
     Toggle(ToggleButton),
@@ -128,10 +121,8 @@ impl LiveTarget {
     fn widget(&self) -> WidgetState {
         match self {
             Self::Label(label) => label.widget().clone(),
-            Self::Spin(spin) => spin.widget(),
             Self::Check(check) => check.widget(),
             Self::Radio(radio) => radio.widget(),
-            Self::Switch(switch) => switch.widget(),
             Self::Entry(entry) => entry.widget(),
             Self::Button(button) => button.widget().clone(),
             Self::Toggle(toggle) => toggle.widget().clone(),
@@ -143,17 +134,11 @@ impl LiveTarget {
             && !matches!(self, Self::Label(label) if !label.selectable())
     }
 
-    /// Returns whether an activation was dispatched; Spin activation counts even when it fails.
     fn activate(&self) -> bool {
         match self {
             Self::Label(_) => false,
-            Self::Spin(spin) => {
-                let _ = spin.activate();
-                true
-            }
             Self::Check(check) => check.activate().is_ok(),
             Self::Radio(radio) => radio.activate().is_ok(),
-            Self::Switch(switch) => switch.activate().is_ok(),
             Self::Entry(entry) => entry.activate().is_ok(),
             Self::Button(button) => button.activate().is_ok(),
             Self::Toggle(toggle) => toggle.activate().is_ok(),
@@ -163,7 +148,6 @@ impl LiveTarget {
     fn entry(self) -> Result<TextEntry, InputError> {
         match self {
             Self::Entry(entry) => Ok(entry),
-            Self::Spin(spin) => Ok(spin.entry()),
             _ => Err(InputError::NotTextTarget),
         }
     }
@@ -173,10 +157,8 @@ impl Target {
     fn upgrade(&self) -> Option<LiveTarget> {
         match self {
             Self::Label(weak) => weak.upgrade().map(LiveTarget::Label),
-            Self::Spin(weak) => weak.upgrade().map(LiveTarget::Spin),
             Self::Check(weak) => weak.upgrade().map(LiveTarget::Check),
             Self::Radio(weak) => weak.upgrade().map(LiveTarget::Radio),
-            Self::Switch(weak) => weak.upgrade().map(LiveTarget::Switch),
             Self::Entry(weak) => weak.upgrade().map(LiveTarget::Entry),
             Self::Button(weak) => weak.upgrade().map(LiveTarget::Button),
             Self::Toggle(weak) => weak.upgrade().map(LiveTarget::Toggle),
@@ -305,14 +287,6 @@ impl InputRouter {
         self.register(Target::Toggle(toggle.downgrade()), bounds)
     }
 
-    pub fn register_switch(
-        &self,
-        switch: &Switch,
-        bounds: PixelRect,
-    ) -> Result<InputTargetId, InputError> {
-        self.register(Target::Switch(switch.downgrade()), bounds)
-    }
-
     pub fn register_check(
         &self,
         check: &CheckButton,
@@ -327,14 +301,6 @@ impl InputRouter {
         bounds: PixelRect,
     ) -> Result<InputTargetId, InputError> {
         self.register(Target::Radio(radio.downgrade()), bounds)
-    }
-
-    pub fn register_spin(
-        &self,
-        spin: &SpinButton,
-        bounds: PixelRect,
-    ) -> Result<InputTargetId, InputError> {
-        self.register(Target::Spin(spin.downgrade()), bounds)
     }
 
     pub fn register_entry(
@@ -534,14 +500,14 @@ impl InputRouter {
             (id, entry.target.upgrade())
         };
         match target {
-            Some(LiveTarget::Entry(_) | LiveTarget::Spin(_) | LiveTarget::Label(_)) | None => {
+            Some(LiveTarget::Entry(_) | LiveTarget::Label(_)) | None => {
                 InputOutcome::Ignored
             }
             Some(target) => self.activate(id, target),
         }
     }
 
-    /// Activate the focused target; Space does not activate Entry or Spin.
+    /// Activate the focused target; Space does not activate Entry.
     pub fn key_activate(&self, key: ActivationKey) -> InputOutcome {
         let (id, target) = {
             let state = self.state();
@@ -557,7 +523,7 @@ impl InputRouter {
             )
         };
         match target {
-            Some(LiveTarget::Entry(_) | LiveTarget::Spin(_)) if key == ActivationKey::Space => {
+            Some(LiveTarget::Entry(_)) if key == ActivationKey::Space => {
                 InputOutcome::Ignored
             }
             Some(target) => self.activate(id, target),
@@ -615,13 +581,6 @@ impl InputRouter {
                 let action = label_selection_action(action).ok_or(InputError::NotTextTarget)?;
                 label.selection_action(action).map_err(InputError::Label)
             }
-            LiveTarget::Spin(spin) => match action {
-                InputTextAction::Commit(text) => spin
-                    .replace_selection(text)
-                    .map(drop)
-                    .map_err(InputError::Spin),
-                _ => entry_text_action(&spin.entry(), action),
-            },
             LiveTarget::Entry(entry) => entry_text_action(&entry, action),
             _ => Err(InputError::NotTextTarget),
         };

@@ -9,16 +9,61 @@
 
 #![deny(unsafe_code)]
 
-use crate::builder::BuilderResources;
 use crate::image::{ImageResourceNamespace, ImageResourceProvider};
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::io::{self, Read};
 use std::rc::{Rc, Weak};
 
-/// Directory of libgtk's bundled gesture images (gtk.gresource.xml aliases them here).
-const BUILTIN_GESTURE_DIRECTORY: &str = "/org/gtk/libgtk/icons/64x64/actions/";
-const BUILTIN_GESTURE_SUFFIX: &str = ".symbolic.png";
+/// Error constructing an in-memory resource bundle.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ResourceError {
+    Invalid(String),
+    DuplicateId(String),
+}
+
+impl fmt::Display for ResourceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(msg) => write!(f, "invalid resource: {msg}"),
+            Self::DuplicateId(id) => write!(f, "duplicate resource path: {id}"),
+        }
+    }
+}
+
+impl std::error::Error for ResourceError {}
+
+/// In-memory text/UI/CSS resources addressed by absolute resource path.
+#[derive(Clone, Default)]
+pub struct BuilderResources(BTreeMap<String, Rc<str>>);
+
+impl BuilderResources {
+    pub fn new(entries: impl IntoIterator<Item = (String, String)>) -> Result<Self, ResourceError> {
+        let mut resources = BTreeMap::new();
+        for (path, text) in entries {
+            if !path.starts_with('/') || path.contains('\0') {
+                return Err(ResourceError::Invalid("resource path".into()));
+            }
+            if resources
+                .insert(path.clone(), Rc::<str>::from(text))
+                .is_some()
+            {
+                return Err(ResourceError::DuplicateId(path));
+            }
+        }
+        Ok(Self(resources))
+    }
+
+    pub fn get(&self, path: &str) -> Option<Rc<str>> {
+        self.0.get(path).cloned()
+    }
+
+    /// Absolute resource paths in this bundle, sorted.
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        self.0.keys().map(String::as_str)
+    }
+}
 
 #[derive(Clone)]
 enum ResourceBundle {
@@ -186,16 +231,9 @@ fn resource_children<'p>(
 }
 
 fn builtin_paths() -> Vec<String> {
-    crate::accelerator::builtin_gesture_artwork()
-        .map(|(name, _)| format!("{BUILTIN_GESTURE_DIRECTORY}{name}{BUILTIN_GESTURE_SUFFIX}"))
-        .collect()
+    Vec::new()
 }
 
-fn builtin_resource(path: &str) -> Option<&'static [u8]> {
-    let name = path
-        .strip_prefix(BUILTIN_GESTURE_DIRECTORY)?
-        .strip_suffix(BUILTIN_GESTURE_SUFFIX)?;
-    crate::accelerator::builtin_gesture_artwork()
-        .find(|(known, _)| *known == name)
-        .map(|(_, bytes)| bytes)
+fn builtin_resource(_path: &str) -> Option<&'static [u8]> {
+    None
 }

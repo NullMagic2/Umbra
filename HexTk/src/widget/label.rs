@@ -1865,11 +1865,6 @@ impl LabelRender {
     ) -> Result<(), LabelRenderError> {
         use crate::vector_render::{VectorClippedFill, VectorCompositing};
         let css = self.style.computed();
-        let fill = |rect, color| {
-            crate::widget_paint::rectangle_fill(rect, color, self.services.flatten)
-                .map(|fill| VectorClippedFill { fill, clip: None })
-        };
-        let mut fills = vec![fill(bounds, css.background).map_err(stage("background paint"))?];
         let context = WidgetDrawContext {
             clip: draw
                 .context
@@ -1878,46 +1873,30 @@ impl LabelRender {
                 .expect("visible bounds were checked above"),
             ..draw.context.clone()
         };
-        // CSS background layers (color and images) paint before the border and the text.
-        if css.background_image.is_some() {
-            let layers = css
-                .background_fills(bounds, None)
-                .map_err(stage("background image"))?;
-            context
-                .paint_vector_paints(&layers)
-                .map_err(stage("background image"))?;
-            fills.clear();
-        }
-        let border = css
-            .border_width
-            .min(bounds.width() / 2)
-            .min(bounds.height() / 2);
-        let inner_height = bounds.height() - border * 2;
-        for (x, y, width, height) in [
-            (bounds.x(), bounds.y(), bounds.width(), border),
-            (
-                bounds.x(),
-                bounds.bottom() - i64::from(border),
-                bounds.width(),
-                border,
-            ),
-            (
-                bounds.x(),
-                bounds.y() + i64::from(border),
-                border,
-                inner_height,
-            ),
-            (
-                bounds.right() - i64::from(border),
-                bounds.y() + i64::from(border),
-                border,
-                inner_height,
-            ),
-        ] {
-            if width != 0 && height != 0 {
-                let edge = crate::geometry::PixelRect::new(x, y, width, height)
-                    .map_err(stage("border bounds"))?;
-                fills.push(fill(edge, css.border).map_err(stage("border paint"))?);
+        let has_background = css.background.alpha() > 0.0 || css.background_image.is_some();
+        let has_border = css.border_width != 0 && css.border.alpha() > 0.0;
+        let mut fills = Vec::new();
+        if has_background || has_border {
+            if !css.border_radii.is_right_angled() || css.background_image.is_some() {
+                crate::css_paint::paint_css_box(&css, &context, bounds)
+                    .map_err(stage("background paint"))?;
+            } else {
+                let fill = |rect, color| {
+                    crate::widget_paint::rectangle_fill(rect, color, self.services.flatten)
+                        .map(|fill| VectorClippedFill { fill, clip: None })
+                };
+                if css.background.alpha() > 0.0 {
+                    fills.push(fill(bounds, css.background).map_err(stage("background paint"))?);
+                }
+                if has_border {
+                    for edge in crate::css_paint::border_strip_rects(bounds, css.border_width)
+                        .map_err(stage("border bounds"))?
+                        .into_iter()
+                        .flatten()
+                    {
+                        fills.push(fill(edge, css.border).map_err(stage("border paint"))?);
+                    }
+                }
             }
         }
         if !linear
@@ -5191,7 +5170,10 @@ impl Label {
     }
 
     pub(super) fn set_mnemonics_visible(&self, visible: bool) -> Result<(), WidgetError> {
-        if self.inner.mnemonics_visible.replace(visible) != visible {
+        // Only an underlined mnemonic looks different; a plain label is left alone.
+        if self.inner.mnemonics_visible.replace(visible) != visible
+            && self.mnemonic().is_some()
+        {
             self.widget().queue_resize()?;
             self.widget().queue_draw()?;
         }

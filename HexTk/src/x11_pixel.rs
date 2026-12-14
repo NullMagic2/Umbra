@@ -516,17 +516,6 @@ impl ImagePlan {
         let stride = self.format.stride(tile.width);
         let payload = stride * tile.height as usize;
         let length = PUT_IMAGE_BYTES + payload.div_ceil(WORD_BYTES) * WORD_BYTES;
-        bytes.clear();
-        bytes.extend([OPCODE_PUT_IMAGE, Z_PIXMAP]);
-        bytes.extend(((length / WORD_BYTES) as u16).to_le_bytes());
-        bytes.extend(window.to_le_bytes());
-        bytes.extend(context.to_le_bytes());
-        bytes.extend((tile.width as u16).to_le_bytes());
-        bytes.extend((tile.height as u16).to_le_bytes());
-        bytes.extend(tile.destination.x.to_le_bytes());
-        bytes.extend(tile.destination.y.to_le_bytes());
-        bytes.extend([0, self.format.visual.depth, 0, 0]);
-        bytes.resize(length, 0);
         let bytes_per_pixel = usize::from(self.format.pixmap.bits_per_pixel / BYTE_BITS);
         let input_width = self.width as usize;
         // The usual XRGB8888 visual only needs a channel shuffle. Keep the
@@ -539,6 +528,24 @@ impl ImagePlan {
                 self.format.green.mask,
                 self.format.blue.mask,
             ] == super::X11_RGBA_VISUAL_MASKS;
+        let mut header = [0; PUT_IMAGE_BYTES];
+        header[0] = OPCODE_PUT_IMAGE;
+        header[1] = Z_PIXMAP;
+        header[2..4].copy_from_slice(&((length / WORD_BYTES) as u16).to_le_bytes());
+        header[4..8].copy_from_slice(&window.to_le_bytes());
+        header[8..12].copy_from_slice(&context.to_le_bytes());
+        header[12..14].copy_from_slice(&(tile.width as u16).to_le_bytes());
+        header[14..16].copy_from_slice(&(tile.height as u16).to_le_bytes());
+        header[16..18].copy_from_slice(&tile.destination.x.to_le_bytes());
+        header[18..20].copy_from_slice(&tile.destination.y.to_le_bytes());
+        header[21] = self.format.visual.depth;
+        // XRGB rows have no padding and every payload byte is written below,
+        // so the previous tile's bytes are not zeroed first.
+        if !xrgb {
+            bytes.clear();
+        }
+        bytes.resize(length, 0);
+        bytes[..PUT_IMAGE_BYTES].copy_from_slice(&header);
         for row in 0..tile.height as usize {
             let input = (tile.source_y as usize + row) * input_width + tile.source_x as usize;
             let output = PUT_IMAGE_BYTES + row * stride;

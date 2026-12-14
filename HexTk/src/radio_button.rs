@@ -185,7 +185,6 @@ impl RadioButtonGroup {
 }
 
 struct Inner {
-    accessible: RefCell<Option<RadioButtonAccessible>>,
     key_controller: RefCell<Option<crate::event_controller::EventControllerKey>>,
     class: RefCell<Option<Rc<dyn RadioButtonClass>>>,
     changed_after: Signal<RadioGroupChange>,
@@ -302,7 +301,6 @@ impl RadioButton {
             .expect("fresh radio default policy");
         let radio = Self {
             inner: Rc::new(Inner {
-                accessible: RefCell::new(None),
                 key_controller: RefCell::new(None),
                 class: RefCell::new(None),
                 changed_after: Signal::new(),
@@ -823,6 +821,9 @@ struct RadioWidgetClass {
 }
 
 impl WidgetClass for RadioWidgetClass {
+    fn can_draw_directly(&self) -> bool {
+        true
+    }
     fn direction_changed(&self, widget: &WidgetState, previous: WidgetLayoutDirection) {
         self.parent.direction_changed(widget, previous)
     }
@@ -1012,102 +1013,5 @@ impl RadioButton {
             next.radio.set_active(true)?;
         }
         Ok(true)
-    }
-
-    pub fn accessible(&self) -> Result<RadioButtonAccessible, RadioButtonError> {
-        if let Some(accessible) = self.inner.accessible.borrow().as_ref() {
-            return Ok(accessible.clone());
-        }
-        self.live_group()?;
-        let association = crate::accessibility::Accessible::default();
-        association
-            .set_widget(Some(&self.widget()))
-            .map_err(|_| RadioButtonError::GroupUnavailable)?;
-        association
-            .connect_widget_destroyed()
-            .map_err(|_| RadioButtonError::GroupUnavailable)?;
-        let accessible = RadioButtonAccessible {
-            radio: self.downgrade(),
-            association,
-        };
-        *self.inner.accessible.borrow_mut() = Some(accessible.clone());
-        Ok(accessible)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RadioAccessibleRole {
-    RadioButton,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RadioAccessibleState {
-    pub defunct: bool,
-    pub checked: bool,
-    pub indeterminate: bool,
-    pub enabled: bool,
-    pub visible: bool,
-    pub focused: bool,
-}
-
-/// The association is weak and reflects current state; member relations keep group head order
-/// without retaining peers. Activation sends no accessibility events.
-#[derive(Clone)]
-pub struct RadioButtonAccessible {
-    radio: WeakRadioButton,
-    association: crate::accessibility::Accessible,
-}
-
-impl RadioButtonAccessible {
-    pub fn role(&self) -> RadioAccessibleRole {
-        RadioAccessibleRole::RadioButton
-    }
-
-    pub fn widget(&self) -> Option<WidgetState> {
-        self.association.get_widget()
-    }
-
-    pub fn connect_defunct_changed(&self, callback: impl Fn(&bool) + 'static) -> HandlerId {
-        self.association.connect_defunct_changed(callback)
-    }
-
-    pub fn disconnect(&self, handler: HandlerId) -> bool {
-        self.association.disconnect(handler)
-    }
-
-    pub fn state(&self) -> RadioAccessibleState {
-        let radio = self.radio.upgrade();
-        let live = radio
-            .as_ref()
-            .filter(|radio| !radio.widget().is_destroyed());
-        RadioAccessibleState {
-            defunct: live.is_none() || self.association.is_defunct(),
-            checked: live.is_some_and(RadioButton::is_active),
-            indeterminate: live.is_some_and(|radio| radio.presentation().inconsistent),
-            enabled: live.is_some_and(|radio| radio.widget().is_effectively_sensitive()),
-            visible: live.is_some_and(|radio| radio.widget().is_effectively_visible()),
-            focused: live.is_some_and(|radio| radio.widget().has_focus()),
-        }
-    }
-
-    pub fn name(&self) -> Option<String> {
-        self.radio
-            .upgrade()
-            .and_then(|radio| radio.button().caption_label())
-            .map(|label| label.text())
-    }
-
-    pub fn members(&self) -> Result<Vec<WeakRadioButton>, RadioButtonError> {
-        self.radio
-            .upgrade()
-            .ok_or(RadioButtonError::GroupUnavailable)?
-            .members()
-    }
-
-    pub fn activate(&self) -> Result<(), RadioButtonError> {
-        self.radio
-            .upgrade()
-            .ok_or(RadioButtonError::GroupUnavailable)?
-            .activate()
     }
 }

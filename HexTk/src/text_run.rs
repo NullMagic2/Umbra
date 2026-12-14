@@ -14,8 +14,8 @@ use crate::font::{ColorGlyph, ColorGlyphBitmap, Font, FontError, GlyphId};
 use crate::font_kerning::{FontKerningError, LegacyKerning};
 use crate::scaling::ScaleFactor;
 use crate::vector_path::{
-    FlattenOptions, PathBounds, PathBuilder, PathCommand, PathCoverageMask, PathError,
-    PathFillRule, PathPoint, PathSnapshot, PathSubpixelOrder,
+    FlattenOptions, FlattenedPath, PathBounds, PathBuilder, PathCommand, PathCoverageMask,
+    PathError, PathFillRule, PathPoint, PathSnapshot, PathSubpixelOrder,
 };
 use crate::vector_render::VectorFill;
 use crate::vector_transform::{VectorTransform, VectorTransformError};
@@ -71,7 +71,7 @@ pub enum GlyphAntialias {
 
 /// Outline grid fitting: Slight fits vertical positions only (FreeType's light target); Medium
 /// and Full fit both axes, and Full fits a subpixel stripe axis in thirds (the LCD target).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum GlyphHintStyle {
     #[default]
     None,
@@ -667,13 +667,18 @@ fn prepare_glyph_fills<'a>(
         tolerance: options.tolerance.min(GLYPH_FLATNESS),
         ..options
     };
-    let grids = raster.grids();
+    let screen_grids = raster.grids();
     let mut fitting: Option<(*const Font, GlyphGridFitting)> = None;
     let mut fills = Vec::new();
     for (font, font_to_logical, glyph, baseline, color) in placements {
         if font_to_logical == 0.0 {
             continue;
         }
+        let grids = if is_bold(font) && raster.antialias == GlyphAntialias::Gray {
+            [None, None]
+        } else {
+            screen_grids
+        };
         if grids != [None, None]
             && fitting
                 .as_ref()
@@ -708,28 +713,23 @@ fn prepare_glyph_fills<'a>(
             None => vec![(glyph, color)],
         };
         for (glyph, color) in layers {
-            let outline = font.glyph_outline(glyph)?;
-            let placed = match &fitting {
-                Some((_, fitting)) => fitting.fit(outline.path(), unit_scale, origin)?,
-                None => outline.path().transformed(VectorTransform::new(
-                    unit_scale,
-                    0.0,
-                    0.0,
-                    -unit_scale,
-                    origin[X_AXIS],
-                    origin[Y_AXIS],
-                )?)?,
+            // Fitted or not, outlines of one glyph differ only by their pen position.
+            // Decode, fit and flatten each once per size, then move the finished polygon.
+            let Some(shape) = cached_glyph_shape(
+                font,
+                glyph,
+                unit_scale,
+                options,
+                raster,
+                fitting
+                    .as_ref()
+                    .filter(|_| grids != [None, None])
+                    .map(|(_, fitting)| fitting),
+            )?
+            else {
+                continue;
             };
-            let mut path = placed
-                .flatten(options)?
-                .with_coverage_mask(raster.coverage_mask());
-            // Keep the pen exact. Only the final device-space paint may quantize a glyph.
-            if raster.antialias == GlyphAntialias::Gray
-                && !raster.hint_metrics
-                && grids[X_AXIS].is_none()
-            {
-                path.glyph_origin = Some(PathPoint::new(origin[X_AXIS], origin[Y_AXIS])?);
-            }
+            let path = shape.translated(origin[X_AXIS], origin[Y_AXIS])?;
             if path.fill_edge_count() == 0 {
                 continue;
             }
@@ -741,6 +741,103 @@ fn prepare_glyph_fills<'a>(
         }
     }
     Ok(fills)
+}
+
+// Bold text is drawn the macOS way: outlines keep their designed shape (no grid
+// fitting, which squashes the arches of small bold letters) and stems grow by
+// this many pixels per side in x and y, as antialiasing otherwise thins them.
+const BOLD_DARKEN: [f64; 2] = [0.15, 0.05];
+// Pixels per em up to which bold stems get the whole darkening, and where it ends.
+const BOLD_DARKEN_FULL: f64 = 18.0;
+const BOLD_DARKEN_END: f64 = 48.0;
+
+fn is_bold(font: &Font) -> bool {
+    font.weight_class().is_some_and(|weight| weight >= 600)
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct GlyphShapeKey {
+    font: u64,
+    glyph: GlyphId,
+    scale: u64,
+    tolerance: u64,
+    depth: u8,
+    mask: PathCoverageMask,
+    hint: GlyphHintStyle,
+}
+
+// Bounded by distinct (face, glyph, size) triples on screen; a size sweep
+// such as zooming cannot grow it without limit.
+const GLYPH_SHAPE_CACHE_LIMIT: usize = 16_384;
+
+thread_local! {
+    static GLYPH_SHAPES: std::cell::RefCell<
+        std::collections::HashMap<GlyphShapeKey, Option<Arc<FlattenedPath>>>,
+    > = std::cell::RefCell::default();
+}
+
+// The flattened outline at pen (0, 0), or None for a glyph without ink.
+fn cached_glyph_shape(
+    font: &Font,
+    glyph: GlyphId,
+    unit_scale: f64,
+    options: FlattenOptions,
+    raster: GlyphRasterOptions,
+    fitting: Option<&GlyphGridFitting>,
+) -> Result<Option<Arc<FlattenedPath>>, TextRunError> {
+    let mask = raster.coverage_mask();
+    static NEXT_SHAPE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let key = GlyphShapeKey {
+        font: font.id(),
+        glyph,
+        scale: unit_scale.to_bits(),
+        tolerance: options.tolerance.to_bits(),
+        depth: options.maximum_depth,
+        mask,
+        hint: raster.hint_style,
+    };
+    if let Some(known) = GLYPH_SHAPES.with(|shapes| shapes.borrow().get(&key).cloned()) {
+        return Ok(known);
+    }
+    let outline = font.glyph_outline(glyph)?;
+    let mut path = match fitting {
+        Some(fitting) => fitting.fit(outline.path(), unit_scale, [0.0, 0.0])?,
+        None => outline.path().transformed(VectorTransform::new(
+            unit_scale,
+            0.0,
+            0.0,
+            -unit_scale,
+            0.0,
+            0.0,
+        )?)?,
+    }
+    .flatten(options)?
+    .with_coverage_mask(mask);
+    if raster.antialias == GlyphAntialias::Gray && is_bold(font) {
+        let [dx, dy] = BOLD_DARKEN;
+        let size = unit_scale * f64::from(font.units_per_em());
+        let fade = ((BOLD_DARKEN_END - size) / (BOLD_DARKEN_END - BOLD_DARKEN_FULL)).clamp(0.0, 1.0);
+        if fade > 0.0 && path.fill_edge_count() != 0 {
+            path = path.emboldened(dx * fade, dy * fade)?;
+        }
+    }
+    let shape = if path.fill_edge_count() == 0 {
+        None
+    } else {
+        // Hinted or not, the same outline at the same subpixel phase paints the
+        // same coverage, so every cached shape can share its rasterized mask.
+        path.glyph_origin = Some(PathPoint::new(0.0, 0.0)?);
+        path.glyph_shape = NEXT_SHAPE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(Arc::new(path))
+    };
+    GLYPH_SHAPES.with(|shapes| {
+        let mut shapes = shapes.borrow_mut();
+        if shapes.len() >= GLYPH_SHAPE_CACHE_LIMIT {
+            shapes.clear();
+        }
+        shapes.insert(key, shape.clone());
+    });
+    Ok(shape)
 }
 
 // A COLR layer's palette colour, or the text colour for the foreground index.

@@ -633,6 +633,7 @@ pub struct FileChooserDirectoryListing {
     folder: FileLocation,
     files: Vec<FileChooserFile>,
     missing: Option<FileLocation>,
+    activate: Option<FileLocation>,
 }
 
 impl FileChooserDirectoryListing {
@@ -1127,6 +1128,7 @@ impl FileChooser {
         let preview_label = Label::new("");
         let location_entry = Entry::new("")?;
         let name_entry = Entry::new("")?;
+        name_entry.set_activates_default(true);
         let name_label = Label::new("Name:");
         let new_folder = FolderControls::new()?;
         let search_entry = Entry::new("")?;
@@ -1192,6 +1194,7 @@ impl FileChooser {
         paned
             .add_first(OwnedWidget::new(sidebar.clone()))
             .map_err(component)?;
+        browse.widget().set_visible(true)?;
         paned
             .add_second(OwnedWidget::new(browse))
             .map_err(component)?;
@@ -1201,6 +1204,7 @@ impl FileChooser {
         filter_box.widget().set_visible(false)?;
         preview_box.pack_start(OwnedWidget::new(preview_label.clone()), false, true, 0)?;
         preview_box.pack_start(OwnedWidget::new(preview_body.clone()), false, true, 0)?;
+        preview_box.widget().set_visible(false)?;
         preview_label.widget().set_visible(true)?;
         preview_body.widget().set_visible(true)?;
         save_box.widget().set_visible(is_saving(action))?;
@@ -1303,6 +1307,7 @@ impl FileChooser {
             }
         })?;
         chooser.0.destroy_handler.set(Some(handler));
+        chooser.sync_entry_clipboards()?;
         chooser.install_folder_controls()?;
         chooser.install_view()?;
         chooser.install_context_menu()?;
@@ -1353,7 +1358,10 @@ impl FileChooser {
                     .get_text()
                     .map_err(FileChooserError::from)
                     .and_then(|value| chooser.resolve_location_text(&value))
-                    .and_then(|folder| chooser.set_current_folder_file(&folder).map(drop));
+                    .and_then(|location| {
+                        let open = chooser.get_action() == FileChooserAction::Open;
+                        chooser.launch_listing(location, None, open).map(drop)
+                    });
                 chooser.store_result(result);
             }
         });
@@ -1939,7 +1947,7 @@ impl FileChooser {
         }
         self.set_folder_message("")?;
         self.0.folder_created.emit(target);
-        self.launch_listing(target.clone(), None)?;
+        self.launch_listing(target.clone(), None, false)?;
         Ok(())
     }
 
@@ -1976,7 +1984,7 @@ impl FileChooser {
 
     pub fn set_preview_widget_active(&self, active: bool) -> Result<(), FileChooserError> {
         self.live()?;
-        self.0.preview_box.widget().set_visible(active)?;
+        self.0.preview_box.widget().set_visible(active && self.get_preview_widget().is_some())?;
         self.0.state.borrow_mut().preview_active = active;
         self.notify(FileChooserProperty::PreviewWidgetActive);
         Ok(())
@@ -1993,6 +2001,7 @@ impl FileChooser {
     pub fn set_preview_widget(&self, widget: Option<&OwnedWidget>) -> Result<(), FileChooserError> {
         self.live()?;
         self.0.preview_body.set_center_widget(widget)?;
+        self.0.preview_box.widget().set_visible(widget.is_some() && self.get_preview_widget_active())?;
         self.notify(FileChooserProperty::PreviewWidget);
         Ok(())
     }
@@ -2309,7 +2318,7 @@ impl FileChooser {
         &self,
         folder: &FileLocation,
     ) -> Result<FileChooserDirectoryFuture, FileChooserError> {
-        self.begin_listing(folder.clone(), None)
+        self.begin_listing(folder.clone(), None, false)
     }
 
     // A folder listing supersedes any earlier one; a target joins the pending selection,
@@ -2318,6 +2327,7 @@ impl FileChooser {
         &self,
         folder: FileLocation,
         target: Option<(FileLocation, bool)>,
+        open_file: bool,
     ) -> Result<FileChooserDirectoryFuture, FileChooserError> {
         self.live()?;
         let request = {
@@ -2333,7 +2343,7 @@ impl FileChooser {
         let provider = self.0.provider.clone();
         let mime = self.0.mime.borrow().clone();
         let worker = spawn_worker("hex-file-chooser", move || {
-            read_listing(owner, request, folder, provider.as_deref(), &mime)
+            read_listing(owner, request, folder, provider.as_deref(), &mime, open_file)
         })?;
         Ok(FileChooserDirectoryFuture(worker))
     }
@@ -2342,8 +2352,9 @@ impl FileChooser {
         &self,
         folder: FileLocation,
         target: Option<(FileLocation, bool)>,
+        open_file: bool,
     ) -> Result<TaskId, FileChooserError> {
-        let future = self.begin_listing(folder, target)?;
+        let future = self.begin_listing(folder, target, open_file)?;
         let weak = self.downgrade();
         Ok(self.0.context.spawn_local(async move {
             let observed = future.await;
@@ -2369,7 +2380,7 @@ impl FileChooser {
         &self,
         folder: &FileLocation,
     ) -> Result<TaskId, FileChooserError> {
-        self.launch_listing(folder.clone(), None)
+        self.launch_listing(folder.clone(), None, false)
     }
 
     pub fn set_current_folder(&self, folder: &Path) -> Result<TaskId, FileChooserError> {
@@ -2412,7 +2423,7 @@ impl FileChooser {
             return Ok(None);
         }
         let folder = FileLocation::from_path(folder)?;
-        let task = self.launch_listing(folder, Some((file.clone(), false)))?;
+        let task = self.launch_listing(folder, Some((file.clone(), false)), false)?;
         Ok(Some(task))
     }
 
@@ -2523,6 +2534,10 @@ impl FileChooser {
         let pending = self.0.state.borrow_mut().pending_select.take();
         if let Some((target, exclusive)) = pending {
             self.show_and_select(&target, exclusive)?;
+        }
+        if let Some(file) = listing.activate {
+            self.show_and_select(&file, true)?;
+            return self.activate_file(&file).map(drop);
         }
         match listing.missing {
             Some(missing) => self.show_and_select(&missing, false),
@@ -2870,6 +2885,22 @@ impl FileChooser {
         self.0.widget_class.replace(class);
     }
 
+    fn sync_entry_clipboards(&self) -> Result<(), FileChooserError> {
+        let services = self.0.state.borrow().desktop.clipboard.clone().map(|clipboard| {
+            crate::entry::EntryClipboardServices {
+                clipboard,
+                context: self.0.context.clone(),
+            }
+        });
+        for entry in [
+            &self.0.location_entry, &self.0.name_entry, &self.0.search_entry,
+            &self.0.new_folder.name, &self.0.menu.rename_entry,
+        ] {
+            entry.set_clipboard_services(services.clone())?;
+        }
+        Ok(())
+    }
+
     pub fn set_desktop_settings(
         &self,
         settings: FileChooserDesktopSettings,
@@ -2883,6 +2914,7 @@ impl FileChooser {
             return Err(FileChooserError::InvalidValue);
         }
         self.0.state.borrow_mut().desktop = settings;
+        self.sync_entry_clipboards()?;
         self.cancel_paste_requests();
         self.watch_places()?;
         self.rebuild_sidebar()?;
@@ -3513,7 +3545,7 @@ impl FileChooser {
         if hidden {
             self.set_show_hidden(true)?;
         }
-        self.launch_listing(folder.clone(), child.map(|child| (child, true)))
+        self.launch_listing(folder.clone(), child.map(|child| (child, true)), false)
     }
 
     // One button per ancestor of the remembered path tip, root first.
@@ -5094,47 +5126,7 @@ impl FileChooserDialog {
         Ok(())
     }
 
-    // GTK setup_search: a header-bar dialog gets a search toggle bound both ways to search-mode
-    // and shows the chooser subtitle as the header subtitle.
     fn install_search_toggle(&self) -> Result<(), FileChooserError> {
-        let Some(header) = self.0.dialog.get_header_bar() else {
-            return Ok(());
-        };
-        let toggle = crate::widget::ToggleButton::new("Search");
-        toggle.widget().set_visible(true)?;
-        header
-            .pack_end(&OwnedWidget::new(toggle.clone()))
-            .map_err(component)?;
-        let chooser = self.chooser();
-        let weak = chooser.downgrade();
-        toggle.connect_toggled(move |change| {
-            let Some(chooser) = weak.upgrade() else {
-                return;
-            };
-            if chooser.get_search_mode() != change.current {
-                let result = chooser.set_search_mode(change.current);
-                chooser.store_result(result);
-            }
-        })?;
-        let weak_toggle = toggle.downgrade();
-        let weak = chooser.downgrade();
-        let handler = chooser.connect_widget_property_notify(move |event| {
-            let result = match &event.value {
-                FileChooserWidgetPropertyValue::SearchMode(active) => weak_toggle
-                    .upgrade()
-                    .filter(|toggle| toggle.is_active() != *active)
-                    .map_or(Ok(()), |toggle| {
-                        toggle.set_active(*active).map_err(Into::into)
-                    }),
-                FileChooserWidgetPropertyValue::Subtitle(subtitle) => {
-                    header.set_subtitle(subtitle.as_deref()).map_err(component)
-                }
-            };
-            if let Some(chooser) = weak.upgrade().filter(|_| result.is_err()) {
-                chooser.store_result(result);
-            }
-        });
-        self.0.handlers.borrow_mut().push(handler);
         Ok(())
     }
 
@@ -7059,6 +7051,7 @@ fn read_listing(
     mut folder: FileLocation,
     provider: Option<&dyn FileChooserMetadataProvider>,
     mime: &FilterMimeDatabase,
+    open_file: bool,
 ) -> Result<FileChooserDirectoryListing, FileChooserError> {
     let io_error = |path: &Path| {
         let path = path.to_path_buf();
@@ -7081,9 +7074,17 @@ fn read_listing(
             }
         }
     };
-    if !info.is_dir() {
+    // Ctrl+L accepts a file as well as a directory. Read its parent on
+    // this worker so activation uses the same checks as a double-click.
+    let activate = if info.is_dir() {
+        None
+    } else if open_file && info.is_file() && missing.is_none() {
+        let parent = folder.path.parent().ok_or(FileChooserError::WrongAction)?;
+        let parent = FileLocation::from_path(parent)?;
+        Some(std::mem::replace(&mut folder, parent))
+    } else {
         return Err(FileChooserError::WrongAction);
-    }
+    };
     let mut files = Vec::new();
     for entry in std::fs::read_dir(&folder.path).map_err(io_error(&folder.path))? {
         let entry = entry.map_err(io_error(&folder.path))?;
@@ -7102,6 +7103,7 @@ fn read_listing(
         folder,
         files,
         missing,
+        activate,
     })
 }
 

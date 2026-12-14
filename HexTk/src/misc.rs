@@ -6,7 +6,7 @@
 //! Provenance: GTK3.24.52 deprecated/gtkmisc.c and gtkarrow.c, LGPL-2.0-or-later.
 
 use crate::color::ProfiledColor;
-use crate::frame::FrameShadowType;
+use crate::widget_layout::FrameShadowType;
 use crate::geometry::GdkRectangle;
 use crate::signal::{HandlerId, Signal};
 use crate::vector_path::{FlattenOptions, PathBuilder, PathCommand, PathFillRule, PathPoint};

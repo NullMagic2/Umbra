@@ -686,7 +686,6 @@ impl GdkThreadLocks {
 pub const DEFAULT_IDLE_PRIORITY: i32 = 200;
 pub const DEFAULT_TIMEOUT_PRIORITY: i32 = 0;
 pub(crate) const HIGH_TIMEOUT_PRIORITY: i32 = -100;
-pub(crate) const HIGH_IDLE_PRIORITY: i32 = 100;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct MainSourceId {
@@ -2288,6 +2287,9 @@ impl EventRuntime {
                 propagate(&grab_widget)
             }
             T::EnterNotify | T::LeaveNotify => {
+                if kind == T::EnterNotify && self.try_switch_sibling_widget_menu(event_widget)? {
+                    return Ok(true);
+                }
                 if !grab_widget.is_effectively_sensitive() {
                     return Ok(false);
                 }
@@ -2305,12 +2307,17 @@ impl EventRuntime {
             | T::DropFinished
             | T::Setting
             | T::OwnerChange => Ok(false),
+            T::MotionNotify => {
+                if self.try_switch_sibling_widget_menu(event_widget)? {
+                    return Ok(true);
+                }
+                propagate(&grab_widget)
+            }
             T::Scroll
             | T::ButtonPress
             | T::DoubleButtonPress
             | T::TripleButtonPress
             | T::TouchBegin
-            | T::MotionNotify
             | T::ButtonRelease
             | T::ProximityIn
             | T::ProximityOut
@@ -2325,6 +2332,78 @@ impl EventRuntime {
             | T::PadStrip
             | T::PadGroupMode => propagate(&grab_widget),
         }
+    }
+
+    // When a widget-anchored popup menu is already open (e.g. a clicked menubar button),
+    // hovering a sibling control in the same container that owns an attached menu switches
+    // straight to that sibling's menu without requiring another click.
+    pub(crate) fn try_switch_sibling_widget_menu(
+        &self,
+        event_widget: &crate::widget::WidgetState,
+    ) -> Result<bool, EventRuntimeError> {
+        let Some(window) = event_widget
+            .containing_window()
+            .map_err(EventRuntimeError::Widget)?
+        else {
+            return Ok(false);
+        };
+        if !window.is_focused_for_input() {
+            return Ok(false);
+        }
+        let Some(active) = window.active_widget_menu() else {
+            return Ok(false);
+        };
+        let (Some(active_menu), Some(active_anchor)) =
+            (active.menu.upgrade(), active.anchor.upgrade())
+        else {
+            return Ok(false);
+        };
+        // A submenu belongs to its parent shell. Let normal menu motion
+        // select the next row and retire only the old child. Deactivating a
+        // child here would propagate up and dismiss the entire popup chain.
+        if active_menu.shell().get_parent_shell().is_some() {
+            return Ok(false);
+        }
+        if !active_menu.shell().is_active() {
+            return Ok(false);
+        }
+        let Some(bar) = active_anchor.container_parent() else {
+            return Ok(false);
+        };
+        let mut cursor = Some(event_widget.clone());
+        let candidate = loop {
+            let Some(widget) = cursor else {
+                break None;
+            };
+            if widget
+                .container_parent()
+                .is_some_and(|parent| parent.shares_state_with(&bar))
+            {
+                break Some(widget);
+            }
+            cursor = widget.container_parent();
+        };
+        let Some(candidate) = candidate else {
+            return Ok(false);
+        };
+        if candidate.shares_state_with(&active_anchor)
+            || !candidate.is_effectively_sensitive()
+            || !candidate.is_effectively_visible()
+        {
+            return Ok(false);
+        }
+        let Some(next_menu) = candidate.attached_menus().into_iter().find(|menu| {
+            !menu.widget().is_destroyed()
+                && !menu
+                    .widget()
+                    .shares_state_with(&active_menu.widget())
+        }) else {
+            return Ok(false);
+        };
+        let _ = active_menu.shell().deactivate();
+        let _ = active_menu.popdown();
+        let _ = next_menu.popup_at_widget(&candidate, active.widget_anchor, active.menu_anchor);
+        Ok(true)
     }
 
     // Key events make focus visible unless gtk-visible-focus is never; a bare Alt press schedules
@@ -2836,37 +2915,6 @@ impl RuntimeTimingService {
         self.timeout_full(DEFAULT_TIMEOUT_PRIORITY, milliseconds, callback)
     }
 
-    /// A one-shot idle at priority; dropping the returned timer removes it.
-    pub(crate) fn idle_full(
-        &self,
-        priority: i32,
-        mut callback: impl FnMut() + 'static,
-    ) -> Result<RuntimeTimer, ContextError> {
-        if !self.is_active() {
-            return Err(ContextError::Closed);
-        }
-        let weak = self.downgrade();
-        let identity = Rc::new(Cell::new(None));
-        let callback_identity = identity.clone();
-        let id = self.0.main_loop.idle_add_full(priority, move || {
-            let (Some(service), Some(id)) = (weak.upgrade(), callback_identity.get()) else {
-                return false;
-            };
-            service
-                .0
-                .sources
-                .borrow_mut()
-                .retain(|current| *current != id);
-            callback();
-            false
-        })?;
-        identity.set(Some(id));
-        self.0.sources.borrow_mut().push(id);
-        Ok(RuntimeTimer {
-            service: self.downgrade(),
-            id,
-        })
-    }
 
     pub(crate) fn timeout_full(
         &self,

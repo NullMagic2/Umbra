@@ -2805,24 +2805,7 @@ fn polygon_fill(
     color: ProfiledColor,
     flatten: FlattenOptions,
 ) -> Result<VectorFill, TextAttributeError> {
-    use crate::vector_path::{PathBuilder, PathCommand, PathFillRule};
-    let mut path = PathBuilder::new();
-    for (index, &(x, y)) in points.iter().enumerate() {
-        let point = point(x, y)?;
-        let command = if index == 0 {
-            PathCommand::Move(point)
-        } else {
-            PathCommand::Line(point)
-        };
-        path.push(command).map_err(shape_error)?;
-    }
-    path.push(PathCommand::Close).map_err(shape_error)?;
-    let flattened = path.snapshot().flatten(flatten);
-    Ok(VectorFill {
-        path: Arc::new(flattened.map_err(shape_error)?),
-        color,
-        rule: PathFillRule::NonZero,
-    })
+    crate::widget_paint::polygon_fill(points, color, flatten).map_err(shape_error)
 }
 
 fn text_rectangle(

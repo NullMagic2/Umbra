@@ -1311,12 +1311,30 @@ impl TextBufferSnapshot {
             .entries()
             .iter()
             .filter(|entry| {
-                self.intervals_for(entry.handle)
-                    .iter()
-                    .any(|interval| interval.range.start <= offset && offset < interval.range.end)
+                // One tag's ranges are sorted and never overlap.
+                let intervals = self.intervals_for(entry.handle);
+                let index = intervals.partition_point(|interval| interval.range.end <= offset);
+                intervals
+                    .get(index)
+                    .is_some_and(|interval| interval.range.start <= offset)
             })
             .cloned()
             .collect())
+    }
+
+    /// Scalar offsets of each paragraph's first character and of its delimiter, in order.
+    pub(crate) fn paragraph_bounds(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let document = &self.document;
+        let text = document.text.as_bytes();
+        (0..document.lines.len()).map(move |line| {
+            let start = document.lines[line];
+            let Some(&next) = document.lines.get(line + 1) else {
+                return (start, document.count());
+            };
+            let after = document.bytes[next];
+            let pair = next - start >= 2 && text[after - 1] == b'\n' && text[after - 2] == b'\r';
+            (start, next - if pair { 2 } else { 1 })
+        })
     }
 
     /// Resolve explicitly set attributes, with higher priorities winning conflicts.
@@ -2321,8 +2339,72 @@ impl TextBufferSnapshot {
         Ok(map)
     }
 
+    // Cursor positions of the paragraph holding `offset` and two on each side, as a map and
+    // the offset of its first scalar. The whole-document map costs a full Unicode boundary
+    // pass after every edit, yet a caret step or a backspace never leaves this window.
+    fn nearby_cursors(
+        &self,
+        offset: usize,
+    ) -> Result<(crate::text_boundaries::TextCursorMap, usize), TextBufferError> {
+        const REACH: usize = 2;
+        let document = &self.document;
+        let line = document.line_at(offset);
+        let first = line.saturating_sub(REACH);
+        let last = (line + REACH).min(document.lines.len() - 1);
+        let start = document.lines[first];
+        let starts: Vec<usize> = document.lines[first..=last]
+            .iter()
+            .map(|paragraph| paragraph - start)
+            .collect();
+        let map = crate::text_boundaries::TextCursorMap::for_gtk_paragraph_starts(
+            document.slice(start, document.line_end(last)),
+            usize::MAX,
+            &starts,
+        )
+        .map_err(TextBufferError::CursorBoundary)?;
+        Ok((map, start))
+    }
+
+    // Whether the window alone decides a position: its rim may still depend on the
+    // paragraph beyond it, unless the rim is an end of the document.
+    fn settled_nearby(&self, start: usize, size: usize, local: usize) -> bool {
+        (local > 0 || start == 0) && (local < size || start + size == self.character_count())
+    }
+
+    // `count` cursor steps from `offset` and whether backspace there deletes one scalar;
+    // None when only the whole-document map can tell.
+    fn nearby_cursor_step(
+        &self,
+        offset: usize,
+        count: i64,
+    ) -> Result<Option<(usize, bool)>, TextBufferError> {
+        if self.document.cursors.borrow().is_some() {
+            return Ok(None);
+        }
+        let (map, start) = self.nearby_cursors(offset)?;
+        let (local, size) = (offset - start, map.scalar_count());
+        if !self.settled_nearby(start, size, local) {
+            return Ok(None);
+        }
+        let boundary = TextBufferError::CursorBoundary;
+        let next = map.move_cursor(local, count).map_err(boundary)?.scalar_offset;
+        if !self.settled_nearby(start, size, next) {
+            return Ok(None);
+        }
+        let deletes = map.backspace_deletes_character(local).map_err(boundary)?;
+        Ok(Some((start + next, deletes)))
+    }
+
     pub fn is_cursor_position(&self, iter: TextIter) -> Result<bool, TextBufferError> {
         let offset = self.validate(iter)?;
+        if self.document.cursors.borrow().is_none() {
+            let (map, start) = self.nearby_cursors(offset)?;
+            if self.settled_nearby(start, map.scalar_count(), offset - start) {
+                return map
+                    .is_cursor_position(offset - start)
+                    .map_err(TextBufferError::CursorBoundary);
+            }
+        }
         self.cursor_map()?
             .is_cursor_position(offset)
             .map_err(TextBufferError::CursorBoundary)
@@ -2335,15 +2417,20 @@ impl TextBufferSnapshot {
         forward: bool,
         visible_only: bool,
     ) -> Result<(usize, bool), TextBufferError> {
-        let map = self.cursor_map()?;
         if !visible_only {
             let count = steps as i64;
-            let next = map
-                .move_cursor(origin, if forward { count } else { -count })
-                .map_err(TextBufferError::CursorBoundary)?
-                .scalar_offset;
+            let count = if forward { count } else { -count };
+            let next = match self.nearby_cursor_step(origin, count)? {
+                Some((next, _)) => next,
+                None => self
+                    .cursor_map()?
+                    .move_cursor(origin, count)
+                    .map_err(TextBufferError::CursorBoundary)?
+                    .scalar_offset,
+            };
             return Ok((next, next != origin && next < self.character_count()));
         }
+        let map = self.cursor_map()?;
         let visible = self.visible_ranges(self.iter(0), self.iter(self.character_count()))?;
         let is_visible = |offset| {
             let index = visible.partition_point(|range| range.end <= offset);
@@ -2753,34 +2840,18 @@ fn check_text(text: &str) -> Result<(), TextBufferError> {
     Ok(())
 }
 
-/// Scalar offsets just after each paragraph delimiter in text; CRLF counts as one delimiter.
-fn paragraph_ends(text: &str) -> Vec<usize> {
-    let mut ends = Vec::new();
-    let mut characters = text.chars().peekable();
-    let mut offset = 0;
-    while let Some(character) = characters.next() {
-        offset += 1;
-        if character == '\r' && characters.peek() == Some(&'\n') {
-            characters.next();
-            offset += 1;
-        }
-        if matches!(character, '\r' | '\n' | PARAGRAPH_SEPARATOR) {
-            ends.push(offset);
-        }
-    }
-    ends
-}
-
-/// Document with range replaced by text, plus the inserted scalar count. Paragraph starts are
-/// recomputed from the whole result: an edit next to a CR can split or join a CRLF delimiter.
+/// Document with range replaced by text, plus the inserted scalar count. Offsets before the
+/// edit are kept and those after it shifted; only the edited stretch is scanned again.
 fn edited_document(old: &Document, range: TextSelection, text: &str) -> (Document, usize) {
     let (first, last) = (old.bytes[range.start], old.bytes[range.end]);
     let inserted = text.chars().count();
     let result = [&old.text[..first], text, &old.text[last..]].concat();
-    let mut bytes: Vec<usize> = result.char_indices().map(|(byte, _)| byte).collect();
-    bytes.push(result.len());
-    let mut lines = vec![0];
-    lines.extend(paragraph_ends(&result));
+    let mut bytes = Vec::with_capacity(old.bytes.len() + inserted);
+    bytes.extend_from_slice(&old.bytes[..range.start]);
+    bytes.extend(text.char_indices().map(|(byte, _)| first + byte));
+    let moved = first + text.len();
+    bytes.extend(old.bytes[range.end..].iter().map(|byte| byte - last + moved));
+    let lines = edited_lines(&old.lines, range, inserted, &result, &bytes);
     let document = Document {
         text: result,
         bytes,
@@ -2789,6 +2860,48 @@ fn edited_document(old: &Document, range: TextSelection, text: &str) -> (Documen
         sentences: RefCell::new(None),
     };
     (document, inserted)
+}
+
+// Paragraph starts after an edit. A start depends on the delimiter before it, and a CR beside
+// the edit can join or leave a CRLF pair, so starts from range.start to just past the new text
+// are found again; earlier ones are kept and later ones move with the text.
+fn edited_lines(
+    old: &[usize],
+    range: TextSelection,
+    inserted: usize,
+    text: &str,
+    bytes: &[usize],
+) -> Vec<usize> {
+    let kept = old.partition_point(|start| *start < range.start);
+    let later = old.partition_point(|start| *start <= range.end);
+    let mut lines = Vec::with_capacity(old.len() + 8);
+    lines.extend_from_slice(&old[..kept]);
+    if range.start == 0 {
+        lines.push(0);
+    }
+    let scan = range.start.saturating_sub(1);
+    let end = range.start + inserted;
+    let mut characters = text[bytes[scan]..].chars().peekable();
+    let mut offset = scan;
+    while offset < end {
+        let Some(character) = characters.next() else {
+            break;
+        };
+        offset += 1;
+        if character == '\r' && characters.peek() == Some(&'\n') {
+            characters.next();
+            offset += 1;
+        }
+        // A pair that reaches past the new text ends where the old list already has a start.
+        if matches!(character, '\r' | '\n' | PARAGRAPH_SEPARATOR)
+            && offset >= range.start.max(1)
+            && offset <= end
+        {
+            lines.push(offset);
+        }
+    }
+    lines.extend(old[later..].iter().map(|start| start - range.end + end));
+    lines
 }
 
 /// Collapse a mark through the deleted range, then apply its gravity at the insertion.
@@ -4223,20 +4336,23 @@ impl TextBuffer {
     ) -> Result<bool, TextBufferError> {
         let image = self.current_tag_snapshot()?;
         let offset = image.validate(position)?;
-        let cursors = image.cursor_map()?;
-        let start = cursors
-            .move_cursor(offset, -1)
-            .map_err(TextBufferError::CursorBoundary)?
-            .scalar_offset;
+        let (start, deletes_character) = match image.nearby_cursor_step(offset, -1)? {
+            Some(step) => step,
+            None => {
+                let cursors = image.cursor_map()?;
+                let boundary = TextBufferError::CursorBoundary;
+                (
+                    cursors.move_cursor(offset, -1).map_err(boundary)?.scalar_offset,
+                    cursors.backspace_deletes_character(offset).map_err(boundary)?,
+                )
+            }
+        };
         if start == offset {
             return Ok(false);
         }
         let first = image.iter(start);
         let cluster = image.text_between(first, position)?;
-        let decompose = cursors
-            .backspace_deletes_character(offset)
-            .map_err(TextBufferError::CursorBoundary)?
-            && cluster != "\r\n";
+        let decompose = deletes_character && cluster != "\r\n";
         let edit = || {
             let (deleted, at) =
                 self.grouped(|| self.delete_editable_runs(first, position, default_editable))?;
@@ -5430,8 +5546,7 @@ impl TextBufferSnapshot {
         if start == end {
             return Ok(Vec::new());
         }
-        let mut cuts = Vec::with_capacity(self.intervals.len().saturating_mul(2) + 2);
-        cuts.extend([start, end]);
+        let mut cuts = vec![start, end];
         for interval in &self.intervals {
             for boundary in [interval.range.start, interval.range.end] {
                 if start < boundary && boundary < end {

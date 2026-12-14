@@ -1,99 +1,82 @@
 # HexTk
 
-**HexTk (Hex Toolkit)** is a GUI toolkit written in Rust, reimplementing GTK 3-style
-widgets and desktop behavior through native Rust APIs. It brings together widget layout,
-rendering, text, input and Linux desktop integration, with exact fractional scaling as a
-shared part of the toolkit.
+**HexTk (Hex Toolkit)** is a lightweight pure-Rust GUI toolkit implementing GTK 3-style
+widgets and desktop behavior on X11/XWayland, with direct system Vulkan and OpenGL/EGL 2D
+hardware acceleration, smooth CPU fallback, exact fractional HiDPI scaling, and lightweight
+PCM audio playback—with no native GTK dependency and no runtime shader-compiler crates.
 
-HexTk is in active development. GTK 3 behavioral compatibility, accessibility and platform
-coverage are still evolving. The current native desktop work targets X11.
+## Highlights in 0.5.1
 
-## What it provides
+- **Streamlined architecture:** Removed bundled window-manager, desktop-environment, full
+  ALSA/PulseAudio mixer, printing, and XML builder stacks (~55k+ lines of non-toolkit code)
+  and dropped heavy `ash`, `naga`, and `serde_json` dependencies.
+- **Hardware 2D GPU widget acceleration (Vulkan default → OpenGL/EGL → CPU):**
+  - Precompiled Vulkan 1.0 SPIR-V 2D pipeline (SDF rounded boxes, solid rectangles,
+    persistent `1024×1024` glyph atlas, and `2048×2048` RGBA image atlas) with partial-damage
+    dynamic scissor updates.
+  - Matching OpenGL/EGL 2D FBO renderer and fast analytical CPU fallback.
+- **Programmatic hardware acceleration API:** Switch backends live at runtime (globally or
+  per-window) without restarting via `set_gpu_preference`, `gpu_preference`,
+  `reset_gpu_preference`, `available_gpu_backends`, and `Window::set_gpu_preference`.
+- **Refined widget UX & paint latency:**
+  - Uniform rounded hover accents, focus-gated input triggers, instant blur dismissal for
+    popups, and seamless hover-switching across menubar menus.
+  - Immediate Frame-0 painting on map and CSS-synced X11 window backgrounds to eliminate
+    black/blank flashes during window and menu transitions.
+- **High DPI:** Rational per-output scales, logical/physical coordinate handling, and
+  density-aware rendering.
 
-- **Widgets and layouts:** windows, dialogs, menus, buttons, text controls, lists, trees,
-  containers and UI construction from XML.
-- **Styling and rendering:** CSS-based styling, fonts and text shaping, vector and image
-  composition, CPU rendering and a Vulkan renderer.
-- **High DPI:** rational per-output scales, logical and physical coordinate handling,
-  density-aware assets, live scale changes, output hotplug and coordinated desktop policy ownership.
-- **Desktop integration:** native X11 windows and input, clipboard and drag-and-drop,
-  D-Bus services, notifications and session integration.
-- **Desktop applications:** a display-scaling utility and a native component host for **Hexface**, an
-  Xfce-based desktop session, including panels, desktop icons, settings and notifications.
+## Programmatic GPU Acceleration
 
-The toolkit implementation and vendored shaping code are Rust. It uses operating-system
-services and graphics drivers at explicit platform boundaries.
+HexTk defaults to hardware **Vulkan**, falls back to hardware **OpenGL/EGL**, and falls back
+smoothly to **CPU** rendering when no hardware GPU is available. You can override the backend
+via `HEXTK_GPU=auto|vulkan|opengl|cpu` or programmatically at runtime:
 
-## Getting started
+```rust
+use hex_toolkit::{
+    available_gpu_backends, gpu_preference, reset_gpu_preference, set_gpu_preference,
+    GpuBackendKind, GpuPreference,
+};
 
-Install a current Rust toolchain with Cargo, then clone and build the project:
+// Switch process-wide at runtime (open windows switch on their next frame):
+set_gpu_preference(GpuPreference::Vulkan); // Vulkan (CPU fallback if unavailable)
+set_gpu_preference(GpuPreference::OpenGl); // OpenGL/EGL (CPU fallback if unavailable)
+set_gpu_preference(GpuPreference::Auto);   // Auto hardware GPU: Vulkan -> OpenGL/EGL -> CPU
+set_gpu_preference(GpuPreference::Cpu);    // Smooth CPU rendering
+reset_gpu_preference();                    // Return to HEXTK_GPU env / Auto
+
+// Inspect available backends or override a single window:
+let backends = available_gpu_backends();
+window.set_gpu_preference(Some(GpuPreference::OpenGl));
+let active: GpuBackendKind = window.active_gpu_backend();
+```
+
+## Getting Started
+
+Install Rust 1.85+ (Rust 2024 edition), then clone and build:
 
 ```sh
 git clone https://github.com/NullMagic2/HexTk.git
 cd HexTk
 cargo build --locked
+cargo test --locked
 ```
 
-The Cargo package is named `hex-toolkit`; its library is imported as `hex_toolkit`.
-[Cargo.toml](Cargo.toml) lists the dependencies, including the vendored `harfrust` source.
+The Cargo package is named `hex-toolkit`; its library crate is imported as `hex_toolkit`.
 
-Run a small console example of callbacks and asynchronous dialog responses:
+## Debian / Ubuntu Packaging (`libhextk-dev`)
+
+On Ubuntu 24.04 / 26.04, Linux Mint 22+, or Debian 13+, install `libhextk-dev_0.5.1-1_all.deb`
+from the [GitHub Releases](https://github.com/NullMagic2/HexTk/releases):
 
 ```sh
-cargo run --locked --example async_response
+sudo apt install ./libhextk-dev_0.5.1-1_all.deb
 ```
 
-Explore the native applications through their command-line help:
-
-```sh
-python3 tools/build_hexface.py
-apps/hexface/target/debug/hextk-display-scaling --help
-apps/hexface/target/debug/hextk-desktop-session --help
-```
-
-Hexface and its companion controller build separately against the installed
-`libhextk-dev 0.5.0-1` package. Their SDK and dependencies resolve offline from
-`/usr/share/hextk/rust-vendor`; the build helper checks Cargo's resolved source paths.
-Workspace binary commands forward to this separate build. Toolkit development remains in
-this repository's root package.
-
-Native GUI applications need an X11 display. The Hexface session uses HexTk's native
-Rust window manager together with `xfsettingsd` and `xfce4-session`. See the application guides for installation, session
-selection and the boundaries of compatibility with other toolkits.
-
-## Explore the project
-
-| Path | Contents |
-| --- | --- |
-| [src/](src/) | Toolkit, rendering and platform integration. |
-| [examples/](examples/) | Examples of toolkit APIs, rendering and desktop components. |
-| [Installed-SDK application](apps/hexface/Cargo.toml) | Hexface and companion binary build boundary. |
-| [Display scaling](apps/display_scaling/README.md) | Per-output settings, installation and optional Xfce settings bridge. |
-| [Hexface desktop session](apps/xfce_session/README.md) | Native desktop components and Hexface session setup. |
-| [tests/](tests/) | Behavioral, compatibility and native integration tests. |
-| [roadmaps/](roadmaps/) | Planned behavior and implementation progress. |
-| [reports/](reports/) | Detailed implementation reports, audits and recorded verification. |
-| [reference/](reference/) | Source provenance and third-party notices. |
-
-The [Hexface behavior report](reports/xfce-rust-behavior-matrix.html) maps the downloaded
-Xfce sources to remaining port work, including panel plugins, settings/device policy, window
-snapping, High DPI and unified color profiles. Percentages measure implementation only; tests
-are recorded separately.
-
-## Development
-
-[ARCHITECTURE.md](ARCHITECTURE.md) describes the module boundaries.
-[STYLE_GUIDE.md](STYLE_GUIDE.md) documents the coding and contribution conventions.
-
-Tests are organized under `tests/`. Native integration suites use private X servers and
-session buses; their host tools include Xvfb or dummy-video Xorg, D-Bus, X11 utilities and,
-for isolated desktop sessions, bubblewrap and Xfce services. Check each suite's prerequisites
-before running it. [tools/verify_contracts.py](tools/verify_contracts.py) provides the existing
-isolated verification workflow and report mapping.
+Copy `/usr/share/doc/libhextk-dev/examples/cargo-config.toml` into your project's
+`.cargo/config.toml` and add `hex-toolkit = "=0.5.1"` to `Cargo.toml` to build completely
+offline against `/usr/share/hextk/rust-vendor`.
 
 ## License
 
-HexTk is licensed under **LGPL-2.0-or-later**; see [LICENSE](LICENSE).
-The original license text is also retained in [COPYING](COPYING).
-Third-party notices and provenance are retained in [reference/](reference/) and
-[vendor/harfrust/](vendor/harfrust/).
+Licensed under the LGPL-2.0-or-later. See [LICENSE](LICENSE) and [COPYING](COPYING).

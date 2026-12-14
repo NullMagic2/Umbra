@@ -421,6 +421,12 @@ pub struct Settings {
     /// Extra sampling fields sent with every Strata chat request (see `default_strata_sampling`).
     pub strata_sampling: serde_json::Map<String, serde_json::Value>,
     pub autoscroll: bool,
+    /// Automatically compact older conversation turns when request tokens reach the threshold.
+    pub auto_compact: bool,
+    /// Automatic compaction threshold in thousands of tokens (e.g. 32 = 32,000 tokens).
+    pub compact_every_k_tokens: usize,
+    /// Number of most recent user turns kept verbatim when compacting.
+    pub compact_keep_recent_turns: usize,
     /// Idle time before the floating editor action bar appears.
     pub selection_toolbar_delay_ms: u64,
     pub system_prompt: String,
@@ -492,6 +498,9 @@ impl Default for Settings {
             ai_save_mode: SaveMode::default(),
             strata_sampling: default_strata_sampling(),
             autoscroll: true,
+            auto_compact: true,
+            compact_every_k_tokens: crate::compaction::DEFAULT_COMPACT_EVERY_K_TOKENS,
+            compact_keep_recent_turns: crate::compaction::DEFAULT_COMPACT_KEEP_RECENT_TURNS,
             selection_toolbar_delay_ms: 700,
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_owned(),
             report_prompt: crate::reports::DEFAULT_REPORT_PROMPT.to_owned(),
@@ -618,12 +627,11 @@ impl Settings {
     }
 
     pub fn active_model_key(&self) -> Option<&str> {
-        let per_backend = match self.ai_provider {
+        match self.ai_provider {
             AiProvider::UnslothStudio => self.unsloth_model.as_deref(),
             AiProvider::Strata => self.strata_model.as_deref(),
             AiProvider::LlamaCpp => self.llama_cpp_model.as_deref(),
-        };
-        per_backend.or(self.model_key.as_deref())
+        }
     }
 
     pub fn set_active_model_key(&mut self, model: Option<String>) {
@@ -692,6 +700,10 @@ impl Settings {
     }
 
     fn normalize(&mut self) {
+        // Older settings stored one model for the active provider.
+        if self.unsloth_model.is_none() && self.strata_model.is_none() && self.llama_cpp_model.is_none() {
+            self.set_active_model_key(self.model_key.clone());
+        }
         self.max_recent_files = self.max_recent_files.min(10);
         self.read_file_max_lines = self.read_file_max_lines.max(1);
         self.editor_font_size = self.editor_font_size.clamp(4, 100);
@@ -719,6 +731,14 @@ impl Settings {
             self.report_prompt = crate::reports::DEFAULT_REPORT_PROMPT.to_owned();
         }
         self.knowledge_base.max_entries = self.knowledge_base.max_entries.clamp(1, 20);
+        self.compact_every_k_tokens = self.compact_every_k_tokens.clamp(
+            crate::compaction::MIN_COMPACT_EVERY_K_TOKENS,
+            crate::compaction::MAX_COMPACT_EVERY_K_TOKENS,
+        );
+        self.compact_keep_recent_turns = self.compact_keep_recent_turns.clamp(
+            crate::compaction::MIN_COMPACT_KEEP_RECENT_TURNS,
+            crate::compaction::MAX_COMPACT_KEEP_RECENT_TURNS,
+        );
         self.knowledge_base.min_cosine = self.knowledge_base.min_cosine.clamp(0.0, 1.0);
         self.project_embeddings.max_results = self.project_embeddings.max_results.clamp(1, 30);
         self.project_embeddings.min_cosine = self.project_embeddings.min_cosine.clamp(-1.0, 1.0);
@@ -848,9 +868,10 @@ mod tests {
     #[test]
     fn migrates_useful_legacy_settings_without_chromadb_state() {
         let legacy = r#"{"smart_indent":4,"model_key":"local-model.gguf","active_themes":{"Python":"Harvest 78"},"boilerplate_languages":["Python","Rust"],"last_boilerplate_lang":"Rust","rag_items":[{"path":"C:\\work\\repo","type":"folder","enabled":true,"recursive":true}]}"#;
-        let s = Settings::from_legacy_json(legacy).unwrap();
+        let mut s = Settings::from_legacy_json(legacy).unwrap();
+        s.normalize();
         assert_eq!(s.smart_indent, IndentMode::Spaces(4));
-        assert_eq!(s.model_key.as_deref(), Some("local-model.gguf"));
+        assert_eq!(s.active_model_key(), Some("local-model.gguf"));
         assert_eq!(s.project_root, Some(PathBuf::from(r"C:\work\repo")));
         assert_eq!(s.project.entries.len(), 1);
     }
@@ -879,6 +900,7 @@ mod tests {
         s.set_active_model_key(Some("studio-qwen".into()));
 
         s.ai_provider = AiProvider::Strata;
+        assert_eq!(s.active_model_key(), None);
         assert_eq!(s.active_ai_url(), "http://127.0.0.1:8080");
         s.set_active_ai_url("http://127.0.0.1:47831".into());
         s.set_active_ai_api_key("sk-strata".into());

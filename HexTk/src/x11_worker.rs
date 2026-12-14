@@ -11,10 +11,6 @@
 #![deny(unsafe_code)]
 
 use crate::surface::CpuSurface;
-#[cfg(target_os = "linux")]
-use crate::vulkan::dma_buf::VulkanDmaBufFrame;
-#[cfg(target_os = "linux")]
-use crate::x11::X11Dri3Pixmap;
 use crate::x11::{
     X11Atom, X11AtomName, X11ClientDecoration, X11CloseButtonPolicy, X11Connection, X11Error,
     X11Event, X11EventMask, X11FocusDestination, X11FocusRevert, X11FocusTime, X11GpuProtocol,
@@ -114,7 +110,6 @@ pub type X11ObservedMessagePollReport = X11MessagePollReport<crate::x11::X11Obse
 /// They borrow no UI objects and establish no automatic event subscriptions.
 #[derive(Debug)]
 pub enum X11Operation {
-    ScalePolicy(crate::x11::scale_policy::ScalePolicyCommand),
     ConfigureCursorPolicy(crate::x11::X11CursorPolicy),
     QueryCursorCapabilities,
     CreateCursor(crate::x11::X11CursorImage),
@@ -294,33 +289,6 @@ pub enum X11Operation {
         /// Caller-selected storage bits per pixel.
         bits_per_pixel: u8,
     },
-    /// Actually negotiate both GPU protocols and qualify a fresh Complete/Idle
-    /// selection with exact root-format choice; no frame/device is created.
-    #[cfg(target_os = "linux")]
-    PrepareDri3Output(X11Window),
-    /// Imports a completed GPU frame; the original frame and native progress stay owned by its
-    /// result/error. Abandoning a result does not free the server pixmap.
-    #[cfg(target_os = "linux")]
-    ImportDri3Frame {
-        window: X11Window,
-        /// Once-owned actual completed GPU payload and device/profile metadata.
-        frame: VulkanDmaBufFrame,
-    },
-    /// Send FreePixmap and retire the exact local token after a complete write.
-    #[cfg(target_os = "linux")]
-    FreeDri3Pixmap(X11Dri3Pixmap),
-    /// Send synchronized PresentPixmap at origin; server observations remain
-    /// separate explicit reads, without automatic scheduling or image reuse.
-    #[cfg(target_os = "linux")]
-    PresentDri3Pixmap {
-        /// Active matching Complete+Idle event namespace.
-        selection: X11PresentSelection,
-        pixmap: X11Dri3Pixmap,
-        /// Caller-unique outstanding serial for the selected window.
-        serial: u32,
-        /// Validated raw server media-counter policy.
-        schedule: X11PresentMscSchedule,
-    },
     /// Actually select supported Present observations after same-connection negotiation.
     SelectPresentEvents {
         window: X11Window,
@@ -463,7 +431,6 @@ pub enum X11Operation {
 /// Owned typed output. Sent window requests are distinct from server acceptance.
 #[derive(Debug)]
 pub enum X11OperationResult {
-    ScalePolicy(crate::x11::scale_policy::ScalePolicyReport),
     CursorCapabilities(crate::x11::X11CursorCapabilities),
     CursorPolicyChanged {
         previous: crate::x11::X11CursorPolicy,
@@ -528,17 +495,6 @@ pub enum X11OperationResult {
     /// Negotiated extension version, or None when the extension is absent.
     GpuProtocolQueried(Option<X11GpuProtocolVersion>),
     Dri3ModifiersQueried(crate::x11::X11Dri3Modifiers),
-    #[cfg(target_os = "linux")]
-    Dri3OutputPrepared(crate::x11::X11Dri3OutputTarget),
-    /// Imported server pixmap; the worker releases its frame after the import.
-    #[cfg(target_os = "linux")]
-    Dri3FrameImported(X11Dri3Pixmap),
-    /// Complete FreePixmap write; external payload release remains unobserved.
-    #[cfg(target_os = "linux")]
-    Dri3PixmapFreed(X11Request),
-    /// Complete synchronized pixmap submission write, without display proof.
-    #[cfg(target_os = "linux")]
-    Dri3PixmapPresented(X11Request),
     PresentEventsSelected(X11PresentSelection),
     PresentEventsDeselected(X11Request),
     PresentMscRequested(X11Request),
@@ -1060,9 +1016,6 @@ fn execute(
             .window_hint_operation(window, operation)
             .map(|()| R::WindowHintSet),
         X11Operation::Desktop(operation) => connection.desktop_operation(operation).map(R::Desktop),
-        X11Operation::ScalePolicy(operation) => connection
-            .scale_policy_operation(operation)
-            .map(R::ScalePolicy),
         X11Operation::WindowCore { window, operation } => connection
             .window_core_operation(window, operation)
             .map(R::WindowCore),
@@ -1170,27 +1123,6 @@ fn execute(
         } => connection
             .query_dri3_modifiers(window, depth, bits_per_pixel)
             .map(R::Dri3ModifiersQueried),
-        #[cfg(target_os = "linux")]
-        X11Operation::PrepareDri3Output(window) => connection
-            .prepare_dri3_output(window)
-            .map(R::Dri3OutputPrepared),
-        #[cfg(target_os = "linux")]
-        X11Operation::ImportDri3Frame { window, frame } => connection
-            .import_dri3_frame(window, &frame)
-            .map(R::Dri3FrameImported),
-        #[cfg(target_os = "linux")]
-        X11Operation::FreeDri3Pixmap(pixmap) => {
-            connection.free_dri3_pixmap(pixmap).map(R::Dri3PixmapFreed)
-        }
-        #[cfg(target_os = "linux")]
-        X11Operation::PresentDri3Pixmap {
-            selection,
-            pixmap,
-            serial,
-            schedule,
-        } => connection
-            .present_dri3_pixmap(selection, pixmap, serial, schedule)
-            .map(R::Dri3PixmapPresented),
         X11Operation::SelectPresentEvents { window, mask } => connection
             .select_present_events(window, mask)
             .map(R::PresentEventsSelected),

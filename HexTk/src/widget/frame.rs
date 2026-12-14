@@ -229,79 +229,6 @@ impl WidgetState {
         Ok((raw, baseline))
     }
 
-    pub(crate) fn bind_size_group_registry(
-        &self,
-        registry: &crate::size_group::SizeGroupRegistry,
-        id: crate::size_group::SizeGroupWidgetId,
-    ) -> Result<(), WidgetError> {
-        self.ensure_live()?;
-        if let Some((known, known_id)) = self.inner.size_group.borrow().as_ref() {
-            if let Some(known) = known.upgrade() {
-                if !known.shares_registry_with(registry) {
-                    return Err(WidgetError::HierarchyUnavailable);
-                }
-                if *known_id == id {
-                    return Ok(());
-                }
-            }
-        }
-        *self.inner.size_group.borrow_mut() = Some((registry.downgrade(), id));
-        self.inner
-            .size_group_owner
-            .replace(Some(crate::size_group::SizeGroupWidgetOwner::new(
-                registry, id,
-            )));
-        Ok(())
-    }
-
-    pub(crate) fn retain_size_group_membership(
-        &self,
-        group: &crate::size_group::SizeGroup,
-    ) -> Result<(), WidgetError> {
-        self.ensure_live()?;
-        self.inner
-            .size_group_owner
-            .borrow_mut()
-            .as_mut()
-            .ok_or(WidgetError::HierarchyUnavailable)?
-            .retain(group)
-    }
-
-    pub(crate) fn release_size_group_membership(&self, id: crate::size_group::SizeGroupId) {
-        let _retired = self
-            .inner
-            .size_group_owner
-            .borrow_mut()
-            .as_mut()
-            .and_then(|owner| owner.release(id));
-    }
-
-    pub(crate) fn release_size_group_registry(&self, id: crate::size_group::SizeGroupWidgetId) {
-        let matched = self
-            .inner
-            .size_group
-            .borrow()
-            .as_ref()
-            .is_some_and(|(_, known)| *known == id);
-        if matched {
-            self.inner.size_group.replace(None);
-            self.inner.size_group_owner.replace(None);
-        }
-    }
-
-    fn size_group_binding(
-        &self,
-    ) -> Option<(
-        crate::size_group::SizeGroupRegistry,
-        crate::size_group::SizeGroupWidgetId,
-    )> {
-        self.inner
-            .size_group
-            .borrow()
-            .as_ref()
-            .and_then(|(registry, id)| registry.upgrade().map(|registry| (registry, *id)))
-    }
-
     fn ungrouped_request(
         &self,
         axis: WidgetLayoutAxis,
@@ -349,11 +276,13 @@ impl WidgetState {
             )?;
             constraint = allocation.size.max(allocation.request.minimum);
         }
+        let children = self.style_traversal();
         let (raw, baseline) = if axis == WidgetLayoutAxis::Vertical {
             self.preferred_content_height_and_baseline_for_width(constraint)?
         } else {
             (self.preferred_content_axis(axis, constraint)?, NO_BASELINES)
         };
+        drop(children);
         let adjusted = self.adjust_size_request(axis, raw)?;
         // Pinned GTK ignores malformed/decreasing size adjustments rather than
         // allowing them to reduce the concrete class's original requisition.
@@ -398,76 +327,15 @@ impl WidgetState {
                 NO_BASELINES,
             ));
         }
-        let size_group = |error| WidgetClassError::SizeGroup(Box::new(error));
-        let Some((registry, id)) = self.size_group_binding() else {
-            return self.ungrouped_request(axis, for_size);
-        };
-        if !registry.has_widget_memberships(id).map_err(size_group)? {
-            return self.ungrouped_request(axis, for_size);
-        }
-        for peer in registry.peers(id, axis).map_err(size_group)?.peers {
-            if let Some(peer) = peer.widget.upgrade() {
-                peer.ensure_computed_style()
-                    .map_err(|_| WidgetError::HierarchyUnavailable)?;
-            }
-        }
-        let mut provider_error = None;
-        let measured = registry.measure(id, axis, u32::try_from(for_size).ok(), &mut |query| {
-            let peer = query
-                .peer
-                .widget
-                .upgrade()
-                .ok_or(crate::size_group::SizeGroupError::DestroyedWidget)?;
-            match peer.ungrouped_request(query.axis, query.for_size.map_or(-1, |size| size as i32))
-            {
-                Ok((size, baselines)) => Ok(crate::size_group::SizeGroupRequest {
-                    size: RequestedSize::new(size.minimum as u32, size.natural as u32)?,
-                    baselines: (query.include_baselines
-                        && baselines.minimum >= 0
-                        && baselines.natural >= 0)
-                        .then_some(baselines),
-                }),
-                Err(error) => {
-                    provider_error = Some(error);
-                    Err(crate::size_group::SizeGroupError::ProviderRejected(
-                        "widget class request".into(),
-                    ))
-                }
-            }
-        });
-        let measured = match measured {
-            Ok(value) => value,
-            Err(error) => return Err(provider_error.unwrap_or_else(|| size_group(error))),
-        };
-        Ok((
-            WidgetAxisSize {
-                minimum: measured.size.minimum() as i32,
-                natural: measured.size.natural() as i32,
-            },
-            measured.baselines.unwrap_or(NO_BASELINES),
-        ))
+        self.ungrouped_request(axis, for_size)
     }
 
-    /// The size-group request of a member of a group covering the axis, margins included, for
-    /// containers that otherwise measure raw content; None when no group links this axis.
     pub(crate) fn grouped_request(
         &self,
-        axis: WidgetLayoutAxis,
-        for_size: i32,
+        _axis: WidgetLayoutAxis,
+        _for_size: i32,
     ) -> Result<Option<WidgetAxisSize>, WidgetClassError> {
-        let Some((registry, id)) = self.size_group_binding() else {
-            return Ok(None);
-        };
-        let size_group = |error| WidgetClassError::SizeGroup(Box::new(error));
-        if !registry.has_widget_memberships(id).map_err(size_group)? {
-            return Ok(None);
-        }
-        let peers = registry.peers(id, axis).map_err(size_group)?;
-        if peers.peers.len() < 2 {
-            return Ok(None);
-        }
-        self.measured_request(axis, for_size)
-            .map(|(size, _)| Some(size))
+        Ok(None)
     }
 
     pub fn preferred_axis(
@@ -718,9 +586,11 @@ impl WidgetState {
         }
         self.bump_layout_revision();
         self.inner.allocated_baseline.set(adjusted_baseline);
+        let children = self.style_traversal();
         self.inner
             .class
             .size_allocate(self, adjusted, adjusted_baseline)?;
+        drop(children);
         if self.allocation() == adjusted {
             frame
                 .committed_layout
@@ -1278,7 +1148,6 @@ type WidgetRendererOwner = Rc<WidgetRenderer>;
 
 #[derive(Default)]
 pub(super) struct WidgetRenderer {
-    backend: std::cell::OnceCell<crate::renderer::Renderer>,
     layers: RefCell<
         std::collections::VecDeque<(
             crate::vector_render::VectorScene,
@@ -1308,18 +1177,7 @@ impl WidgetRenderer {
                 return Ok(image);
             }
         }
-        // A small control should not initialize a Vulkan device. Honor an
-        // explicitly supplied renderer or reuse one already present.
-        let surface = if self.backend.get().is_none()
-            && scene.dimensions().pixel_count() <= crate::renderer::INLINE_RASTER_PIXELS
-        {
-            crate::vector_cpu::render_vector_cpu(&scene)?
-        } else {
-            self.backend
-                .get_or_init(crate::renderer::Renderer::new)
-                .render_vector(&scene)?
-                .into_surface()
-        };
+        let surface = crate::vector_cpu::render_vector_cpu(&scene)?;
         let image = crate::image::ImageSnapshot::from_pixels(Arc::new(
             crate::image::ImagePixels::new(surface, scene.output_profile()),
         ));
@@ -1431,6 +1289,8 @@ pub struct WidgetDrawContext {
     pub(super) native_frame: Option<crate::gdk_window::WeakGdkDrawingContext>,
     /// The event window of an unbuffered expose (gtk_cairo_set_event_window).
     pub(super) direct_window: Option<crate::gdk_window::WeakGdkWindow>,
+    pub(super) direct_surface: bool,
+    pub(super) gpu_list: Option<Rc<RefCell<crate::gpu::GpuDrawList>>>,
     pub clip: PixelRect,
     pub opacity: f64,
 }
@@ -1487,9 +1347,21 @@ impl WidgetDrawContext {
             renderer: Rc::default(),
             native_frame: None,
             direct_window: None,
+            direct_surface: false,
+            gpu_list: None,
             clip,
             opacity: 1.0,
         }
+    }
+
+    pub fn with_direct_surface(mut self, direct: bool) -> Self {
+        self.direct_surface = direct;
+        self
+    }
+
+    pub fn with_gpu_list(mut self, list: Rc<RefCell<crate::gpu::GpuDrawList>>) -> Self {
+        self.gpu_list = Some(list);
+        self
     }
 
     pub(crate) fn from_device_transform(
@@ -1603,11 +1475,8 @@ impl WidgetDrawContext {
         Ok(self)
     }
 
-    pub fn with_renderer(mut self, renderer: crate::renderer::Renderer) -> Self {
-        self.renderer = Rc::new(WidgetRenderer {
-            backend: std::cell::OnceCell::from(renderer),
-            ..WidgetRenderer::default()
-        });
+    pub fn with_renderer(mut self, _renderer: crate::renderer::Renderer) -> Self {
+        self.renderer = Rc::new(WidgetRenderer::default());
         self
     }
 
@@ -1759,6 +1628,30 @@ impl WidgetDrawContext {
             geometry.painted = None;
             return Ok(geometry);
         }
+        if let Some(gpu_list) = &self.gpu_list {
+            if let Some(area) = physical_image.intersection(physical_clip) {
+                let dims = crate::geometry::PixelDimensions::new(area.width(), area.height())?;
+                let mut local =
+                    crate::surface::CpuSurface::new(dims, crate::surface::RgbaPixel::TRANSPARENT)?;
+                let shifted_image = physical_image.translated(-area.x(), -area.y())?;
+                let shifted_clip = PixelRect::new(0, 0, area.width(), area.height())?;
+                image.paint_region(
+                    &mut local,
+                    shifted_image,
+                    shifted_clip,
+                    self.output_profile,
+                    opacity,
+                )?;
+                gpu_list.borrow_mut().push(crate::gpu::GpuDrawOp::ImageQuad {
+                    rect: area,
+                    clip: area,
+                    src_w: area.width(),
+                    src_h: area.height(),
+                    pixels: local.pixels().to_vec(),
+                });
+            }
+            return Ok(geometry);
+        }
         image.paint_region(
             &mut self.target.borrow_mut(),
             physical_image,
@@ -1767,6 +1660,73 @@ impl WidgetDrawContext {
             opacity,
         )?;
         Ok(geometry)
+    }
+
+    pub(crate) fn direct_physical_target(
+        &self,
+        logical_bounds: PixelRect,
+    ) -> Result<Option<(crate::scaling::ScaleFactor, PixelRect)>, crate::image::ImageError> {
+        if self.basis.is_some()
+            || self.sample_clip.is_some()
+            || self.checked_opacity()? != 1.0
+        {
+            return Ok(None);
+        }
+        let physical = self.device_rectangle(logical_bounds)?;
+        Ok((!physical.is_empty()).then_some((self.scale, physical)))
+    }
+
+    pub(crate) fn paint_physical_image(
+        &self,
+        image: &crate::image::ImageSnapshot,
+        logical_bounds: PixelRect,
+    ) -> Result<(), crate::image::ImageError> {
+        let Some(logical_clip) = logical_bounds
+            .intersection(self.clip)
+            .and_then(|r| {
+                let dims = self.target.borrow().dimensions();
+                self.logical_surface_bounds(dims).ok().and_then(|b| r.intersection(b))
+            })
+        else {
+            return Ok(());
+        };
+        let physical_image = self.device_rectangle(logical_bounds)?;
+        let physical_clip = self.device_clip_rectangle(logical_clip)?;
+        if physical_image.is_empty() || physical_clip.is_empty() {
+            return Ok(());
+        }
+        if let Some(gpu_list) = &self.gpu_list {
+            if let Some(area) = physical_image.intersection(physical_clip) {
+                let dims = crate::geometry::PixelDimensions::new(area.width(), area.height())?;
+                let mut local =
+                    crate::surface::CpuSurface::new(dims, crate::surface::RgbaPixel::TRANSPARENT)?;
+                let shifted_image = physical_image.translated(-area.x(), -area.y())?;
+                let shifted_clip = PixelRect::new(0, 0, area.width(), area.height())?;
+                image.paint_region(
+                    &mut local,
+                    shifted_image,
+                    shifted_clip,
+                    self.output_profile,
+                    1.0,
+                )?;
+                gpu_list.borrow_mut().push(crate::gpu::GpuDrawOp::ImageQuad {
+                    rect: area,
+                    clip: area,
+                    src_w: area.width(),
+                    src_h: area.height(),
+                    pixels: local.pixels().to_vec(),
+                });
+            }
+            return Ok(());
+        }
+        image.paint_region(
+            &mut self.target.borrow_mut(),
+            physical_image,
+            physical_clip,
+            self.output_profile,
+            1.0,
+        )?;
+        Ok(())
     }
 
     // A transformed image/scalar operation samples source data in destination-primary linear light;
@@ -1896,23 +1856,105 @@ impl WidgetDrawContext {
             return Ok(true);
         };
         // Native child windows carry a fractional clip even at integral scale.
+        // Only the device-space clip is range-checked: a scrolled document's
+        // own coordinates can lie far outside the renderer's limit.
         let [x0, y0, x1, y1] = self.effective_clip().bounds;
-        let logical =
-            crate::vector_render::VectorClipRect::new(x0, y0, x1, y1).map_err(E::Prepare)?;
-        let Ok(physical) = transform.apply_clip(logical) else {
+        let [sx, kx, ky, sy, dx, dy] = transform.coefficients();
+        if kx != 0.0 || ky != 0.0 || sx < 0.0 || sy < 0.0 {
             return Ok(false);
-        };
+        }
+        let physical = crate::vector_render::VectorClipRect::new(
+            sx * x0 + dx,
+            sy * y0 + dy,
+            sx * x1 + dx,
+            sy * y1 + dy,
+        )
+        .map_err(E::Prepare)?;
         // Follow WebKit FontCascadeCoreText::drawGlyphs for axis-aligned integer
         // scales. Four horizontal phases are HexTk's choice, independent of RGB order.
         const GLYPH_PHASES: f64 = 4.0;
+        // Vertical positions closer than this share one cached mask.
+        const GLYPH_ROW_PHASES: f64 = 64.0;
         let [xx, xy, yx, yy, ..] = transform.coefficients();
         let quantize = xy == 0.0 && yx == 0.0 && xx.fract() == 0.0 && yy.fract() == 0.0;
-        let mut masks = Vec::with_capacity(text.len());
+        // A glyph is either a finished mask from an earlier frame or an outline
+        // that still has to be rasterized (and is then remembered by its key).
+        struct Pending {
+            item: crate::vector_render::VectorClippedFill,
+            shift: f64,
+            key: Option<(GlyphMaskKey, i64, i64)>,
+        }
+        struct Job {
+            mask: Rc<GlyphMask>,
+            area: PixelRect,
+            visible: PixelRect,
+            clip: [f64; 4],
+            color: crate::surface::RgbaPixel,
+            pending: Option<Pending>,
+        }
+        let mut jobs: Vec<Job> = Vec::with_capacity(text.len());
         for item in text {
             if item.fill.path.coverage_mask() != PathCoverageMask::Area
                 || item.fill.rule != PathFillRule::NonZero
             {
                 return Ok(false);
+            }
+            let item_clip = match item.clip {
+                Some(own) => transform
+                    .apply_clip(own)
+                    .map_err(E::Transform)?
+                    .intersection(physical),
+                None => physical,
+            }
+            .bounds();
+            let color = item
+                .fill
+                .color
+                .convert(self.output_profile)
+                .color
+                .to_pixel();
+            // The same outline at the same subpixel phase always produces the
+            // same coverage. Look it up before touching any geometry.
+            let key = match (item.fill.path.glyph_shape, item.fill.path.glyph_origin) {
+                (shape, Some(origin)) if shape != 0 && quantize => {
+                    let origin = transform.apply(origin).map_err(E::Transform)?;
+                    let snapped = (origin.x() * GLYPH_PHASES).round() / GLYPH_PHASES;
+                    let column = snapped.floor();
+                    let row = origin.y().floor();
+                    let key = GlyphMaskKey {
+                        shape,
+                        scale: [xx.to_bits(), yy.to_bits()],
+                        phase: ((snapped - column) * GLYPH_PHASES) as u8,
+                        row_phase: ((origin.y() - row) * GLYPH_ROW_PHASES).round() as u8,
+                    };
+                    Some((key, column as i64, row as i64))
+                }
+                _ => None,
+            };
+            if let Some((key, column, row)) = key
+                && let Some(mask) = GLYPH_MASKS.with(|masks| masks.borrow().get(&key).cloned())
+            {
+                let Some(mask) = mask else {
+                    continue;
+                };
+                let area = PixelRect::new(
+                    column + i64::from(mask.left),
+                    row + i64::from(mask.top),
+                    mask.width,
+                    mask.height,
+                )
+                .map_err(E::Geometry)?;
+                if let Some(visible) = area.intersection(clip) {
+                    jobs.push(Job {
+                        mask,
+                        area,
+                        visible,
+                        clip: item_clip,
+                        color,
+                        pending: None,
+                    });
+                }
+                continue;
             }
             let item = item
                 .transformed(transform)
@@ -1959,70 +2001,142 @@ impl WidgetDrawContext {
                 return Ok(false);
             }
             if width <= 0.0 || height <= 0.0 {
+                if let Some((key, ..)) = key {
+                    remember_glyph_mask(key, None);
+                }
                 continue;
             }
             let area = PixelRect::new(x as i64, y as i64, width as u32, height as u32)
                 .map_err(E::Geometry)?;
-            if let Some(visible) = area.intersection(clip) {
-                masks.push((item, area, visible, shift));
+            // A cached mask must hold the whole glyph, so rasterize it even
+            // when this particular placement is clipped away.
+            let visible = area.intersection(clip);
+            if visible.is_none() && key.is_none() {
+                continue;
             }
+            jobs.push(Job {
+                mask: Rc::new(GlyphMask::default()),
+                area,
+                visible: visible.unwrap_or(PixelRect::new(0, 0, 0, 0).map_err(E::Geometry)?),
+                clip: item_clip,
+                color,
+                pending: Some(Pending { item, shift, key }),
+            });
         }
         if !background.is_empty() {
             self.paint_vector_fills(background)?;
         }
-        let mut target = self.target.borrow_mut();
-        let mut mask = Rasterizer::new(0, 0);
-        for (item, area, visible, shift) in masks {
-            let [left, top, right, bottom] = item.clip.unwrap_or(physical).bounds();
-            let color = item
-                .fill
-                .color
-                .convert(self.output_profile)
-                .color
-                .to_pixel();
-            mask.reset(area.width() as usize, area.height() as usize);
-            let local = |p: PathPoint| {
-                point(
-                    (p.x() + shift - area.x() as f64) as f32,
-                    (p.y() - area.y() as f64) as f32,
-                )
-            };
-            for edge in item.fill.path.fill_edges() {
-                mask.draw_line(local(edge.start), local(edge.end));
+        let mut raster = Rasterizer::new(0, 0);
+        let mut target = if self.gpu_list.is_none() {
+            Some(self.target.borrow_mut())
+        } else {
+            None
+        };
+        for mut job in jobs {
+            let area = job.area;
+            if let Some(Pending { item, shift, key }) = job.pending.take() {
+                raster.reset(area.width() as usize, area.height() as usize);
+                let local = |p: PathPoint| {
+                    point(
+                        (p.x() + shift - area.x() as f64) as f32,
+                        (p.y() - area.y() as f64) as f32,
+                    )
+                };
+                for edge in item.fill.path.fill_edges() {
+                    raster.draw_line(local(edge.start), local(edge.end));
+                }
+                let mut coverage = vec![0u8; area.width() as usize * area.height() as usize];
+                let stride = area.width() as usize;
+                raster.for_each_pixel_2d(|col, row, value| {
+                    // Preserve integrated ink across fractional positions. A contrast
+                    // curve makes the same stem heavier or lighter as its phase changes.
+                    coverage[row as usize * stride + col as usize] =
+                        (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+                });
+                let (left, top) = key.map_or((0, 0), |(_, column, row)| {
+                    ((area.x() - column) as i32, (area.y() - row) as i32)
+                });
+                job.mask = Rc::new(GlyphMask {
+                    id: next_glyph_mask_id(),
+                    left,
+                    top,
+                    width: area.width(),
+                    height: area.height(),
+                    coverage: Rc::from(coverage),
+                });
+                if let Some((key, ..)) = key {
+                    remember_glyph_mask(key, Some(job.mask.clone()));
+                }
             }
+            let visible = job.visible;
+            if visible.is_empty() || job.color.alpha == 0 {
+                continue;
+            }
+            let [left, top, right, bottom] = job.clip;
+            if let Some(gpu_list) = &self.gpu_list {
+                let cx0 = left.floor() as i64;
+                let cy0 = top.floor() as i64;
+                let cx1 = right.ceil() as i64;
+                let cy1 = bottom.ceil() as i64;
+                let glyph_clip = if cx1 > cx0 && cy1 > cy0 {
+                    PixelRect::new(cx0, cy0, (cx1 - cx0) as u32, (cy1 - cy0) as u32)
+                        .ok()
+                        .and_then(|c| visible.intersection(c))
+                } else {
+                    None
+                };
+                if let Some(glyph_clip) = glyph_clip {
+                    gpu_list.borrow_mut().push(crate::gpu::GpuDrawOp::GlyphQuad {
+                        key: job.mask.id,
+                        rect: area,
+                        clip: glyph_clip,
+                        color: job.color,
+                        mask_w: job.mask.width,
+                        mask_h: job.mask.height,
+                        coverage: job.mask.coverage.clone(),
+                    });
+                }
+                continue;
+            }
+            let target = target.as_mut().expect("CPU target active");
             // Most glyphs fit entirely inside the sample clip. Only glyphs
             // straddling a fractional edge need per-pixel overlap math.
             let whole = left <= visible.x() as f64
                 && top <= visible.y() as f64
                 && right >= visible.right() as f64
                 && bottom >= visible.bottom() as f64;
-            mask.for_each_pixel_2d(|col, row, coverage| {
-                let x = area.x() + i64::from(col);
-                let y = area.y() + i64::from(row);
-                if coverage <= 0.0
-                    || x < visible.x()
-                    || x >= visible.right()
-                    || y < visible.y()
-                    || y >= visible.bottom()
-                {
-                    return;
-                }
-                let overlap =
-                    |pos: f64, low: f64, high: f64| ((pos + 1.0).min(high) - pos.max(low)).max(0.0);
-                let clip = if whole {
-                    1.0
-                } else {
-                    overlap(x as f64, left, right) * overlap(y as f64, top, bottom)
+            let overlap =
+                |pos: f64, low: f64, high: f64| ((pos + 1.0).min(high) - pos.max(low)).max(0.0);
+            let stride = job.mask.width as usize;
+            let color = job.color;
+            for y in visible.y()..visible.bottom() {
+                let row = (y - area.y()) as usize * stride;
+                let first = (visible.x() - area.x()) as usize;
+                let width = visible.width() as usize;
+                let coverage = &job.mask.coverage[row + first..row + first + width];
+                let Some(pixels) = target.row_mut(visible.x() as u32, y as u32, width) else {
+                    continue;
                 };
-                // Preserve integrated ink across fractional positions. A contrast
-                // curve makes the same stem heavier or lighter as its phase changes.
-                let ink = f64::from(coverage).min(1.0);
-                let mut pixel = color;
-                pixel.alpha = (ink * clip * f64::from(color.alpha)).round() as u8;
-                if pixel.alpha != 0 {
-                    target.composite_pixel(x as u32, y as u32, pixel);
+                for (offset, (destination, &ink)) in pixels.iter_mut().zip(coverage).enumerate() {
+                    if ink == 0 {
+                        continue;
+                    }
+                    let mut alpha = u32::from(ink) * u32::from(color.alpha);
+                    if !whole {
+                        let x = (visible.x() + offset as i64) as f64;
+                        let part = overlap(x, left, right) * overlap(y as f64, top, bottom);
+                        alpha = (f64::from(alpha) * part).round() as u32;
+                    }
+                    // Rounded division by 255.
+                    let alpha = alpha + 128;
+                    let alpha = (alpha + (alpha >> 8)) >> 8;
+                    if alpha != 0 {
+                        let mut pixel = color;
+                        pixel.alpha = alpha as u8;
+                        *destination = pixel.source_over(*destination);
+                    }
                 }
-            });
+            }
         }
         Ok(true)
     }
@@ -2082,6 +2196,29 @@ impl WidgetDrawContext {
         if fills.is_empty() || opacity <= 0.0 {
             return Ok(());
         }
+        // Fast path: when every fill in the batch is a pixel-aligned solid rectangle
+        // (e.g. Entry chrome/borders/selection/carets, CheckButton boxes), fill directly
+        // into the target surface instead of running the tiled 4x MSAA vector pipeline.
+        if self.basis.is_none()
+            && self.scale.denominator() == 1
+            && opacity == 1.0
+            && self
+                .effective_clip()
+                .bounds
+                .iter()
+                .all(|edge| edge.fract() == 0.0)
+        {
+            if let Some(rects) =
+                extract_aligned_solid_rects(fills, compositing)
+            {
+                for (rect, pixel) in rects {
+                    if !rect.is_empty() && pixel.alpha != 0 {
+                        let _ = self.fill(rect, pixel).map_err(E::Widget)?;
+                    }
+                }
+                return Ok(());
+            }
+        }
         let Some(physical_clip) = self
             .device_clip_rectangle(clip)
             .map_err(E::Geometry)?
@@ -2132,6 +2269,27 @@ impl WidgetDrawContext {
             .checked_opacity()
             .map_err(crate::image::ImageError::from)
             .map_err(E::Image)?;
+        if let Some(gpu_list) = &self.gpu_list {
+            let mut local = crate::surface::CpuSurface::new(
+                local_dimensions,
+                crate::surface::RgbaPixel::TRANSPARENT,
+            )
+            .map_err(crate::image::ImageError::from)
+            .map_err(E::Image)?;
+            let local_rect = PixelRect::new(0, 0, physical_clip.width(), physical_clip.height())
+                .map_err(E::Geometry)?;
+            image
+                .paint_region(&mut local, local_rect, local_rect, self.output_profile, opacity)
+                .map_err(E::Image)?;
+            gpu_list.borrow_mut().push(crate::gpu::GpuDrawOp::ImageQuad {
+                rect: physical_clip,
+                clip: physical_clip,
+                src_w: physical_clip.width(),
+                src_h: physical_clip.height(),
+                pixels: local.pixels().to_vec(),
+            });
+            return Ok(());
+        }
         image
             .paint_region(
                 &mut self.target.borrow_mut(),
@@ -2177,7 +2335,189 @@ impl WidgetDrawContext {
                 .convert(self.output_profile)
                 .color
                 .to_pixel();
-            self.target.borrow_mut().fill_rect(area, pixel);
+            if let Some(gpu_list) = &self.gpu_list {
+                gpu_list.borrow_mut().push(crate::gpu::GpuDrawOp::FillRect {
+                    rect: area,
+                    color: pixel,
+                });
+            } else {
+                self.target.borrow_mut().fill_rect(area, pixel);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Paints a uniform rounded box (with optional border) using the GPU SDF shader when
+    /// available or the fast analytical CPU fallback otherwise.
+    pub fn fill_rounded_box(
+        &self,
+        bounds: PixelRect,
+        radius: f64,
+        fill: crate::surface::RgbaPixel,
+        border_width: u32,
+        border: crate::surface::RgbaPixel,
+    ) -> Result<bool, WidgetError> {
+        let opacity = self.checked_opacity()?;
+        if self.basis.is_some()
+            || self.scale.denominator() != 1
+            || opacity != 1.0
+            || self.output_profile != crate::color::RgbProfile::Srgb
+            || self
+                .effective_clip()
+                .bounds
+                .iter()
+                .any(|edge| edge.fract() != 0.0)
+        {
+            return Ok(false);
+        }
+        let (Ok(rect), Ok(clip)) = (
+            self.device_rectangle(bounds),
+            self.device_clip_rectangle(self.clip),
+        ) else {
+            return Ok(false);
+        };
+        let target_bounds = self.target.borrow().dimensions().bounds();
+        let Some(visible) = rect
+            .intersection(clip)
+            .and_then(|area| area.intersection(target_bounds))
+        else {
+            return Ok(true);
+        };
+        let scale = f64::from(self.scale.numerator());
+        let w = f64::from(rect.width());
+        let h = f64::from(rect.height());
+        let r = (radius.max(0.0) * scale).min(w * 0.5).min(h * 0.5);
+        let radii = [r; 4];
+        let bw = (f64::from(border_width) * scale).min(w * 0.5).min(h * 0.5);
+        if fill.alpha == 0 && (bw <= 0.0 || border.alpha == 0) {
+            return Ok(true);
+        }
+        if let Some(gpu_list) = &self.gpu_list {
+            gpu_list.borrow_mut().push(crate::gpu::GpuDrawOp::RoundedBox {
+                rect,
+                clip: visible,
+                radii: radii.map(|v| v as f32),
+                fill,
+                border_width: bw as f32,
+                border_color: border,
+            });
+        } else {
+            let mut target = self.target.borrow_mut();
+            rasterize_rounded_box_cpu(&mut target, rect, visible, radii, fill, bw, border);
+        }
+        Ok(true)
+    }
+
+    /// Fast analytical rounded CSS box painter (background + uniform border).
+    /// Returns `Ok(true)` when handled directly without allocating a `VectorScene`.
+    pub(crate) fn paint_rounded_css_box(
+        &self,
+        bounds: PixelRect,
+        style: &crate::css::CssComputedStyle,
+    ) -> Result<bool, WidgetError> {
+        if style.background_image.is_some()
+            || style.background_clip != crate::css::CssBackgroundBox::Border
+            || self.basis.is_some()
+            || self.scale.denominator() != 1
+            || self.checked_opacity()? != 1.0
+            || self.output_profile != crate::color::RgbProfile::Srgb
+            || self
+                .effective_clip()
+                .bounds
+                .iter()
+                .any(|edge| edge.fract() != 0.0)
+        {
+            return Ok(false);
+        }
+        let (Ok(rect), Ok(clip)) = (
+            self.device_rectangle(bounds),
+            self.device_clip_rectangle(self.clip),
+        ) else {
+            return Ok(false);
+        };
+        let mut target = self.target.borrow_mut();
+        let Some(visible) = rect
+            .intersection(clip)
+            .and_then(|area| area.intersection(target.dimensions().bounds()))
+        else {
+            return Ok(true);
+        };
+        let scale = f64::from(self.scale.numerator());
+        let w = f64::from(rect.width());
+        let h = f64::from(rect.height());
+        let resolve = |corner: crate::css::CssCornerRadius| -> (f64, f64) {
+            let rx = corner.x.resolve(f64::from(bounds.width())) * scale;
+            let ry = corner.y.resolve(f64::from(bounds.height())) * scale;
+            (rx.max(0.0), ry.max(0.0))
+        };
+        let tl = resolve(style.border_radii.top_left);
+        let tr = resolve(style.border_radii.top_right);
+        let br = resolve(style.border_radii.bottom_right);
+        let bl = resolve(style.border_radii.bottom_left);
+        // Keep exact circular corners on this fast analytical path; elliptical corners fall back.
+        if (tl.0 - tl.1).abs() > 1e-3
+            || (tr.0 - tr.1).abs() > 1e-3
+            || (br.0 - br.1).abs() > 1e-3
+            || (bl.0 - bl.1).abs() > 1e-3
+        {
+            return Ok(false);
+        }
+        let mut radii = [tl.0, tr.0, br.0, bl.0];
+        let mut factor = 1.0_f64;
+        for (sum, span) in [
+            (radii[0] + radii[1], w),
+            (radii[3] + radii[2], w),
+            (radii[0] + radii[3], h),
+            (radii[1] + radii[2], h),
+        ] {
+            if sum > span && sum > 0.0 {
+                factor = factor.min(span / sum);
+            }
+        }
+        for r in &mut radii {
+            *r *= factor;
+        }
+        let bg = style
+            .background
+            .convert(self.output_profile)
+            .color
+            .to_pixel();
+        let bw = (f64::from(style.border_width) * scale)
+            .min(w * 0.5)
+            .min(h * 0.5);
+        let border = if bw > 0.0 && style.border.alpha() > 0.0 {
+            style
+                .border
+                .convert(self.output_profile)
+                .color
+                .to_pixel()
+        } else {
+            crate::surface::RgbaPixel::TRANSPARENT
+        };
+        let has_border = bw > 0.0 && border.alpha != 0;
+        let has_bg = bg.alpha != 0;
+        if !has_bg && !has_border {
+            return Ok(true);
+        }
+        if let Some(gpu_list) = &self.gpu_list {
+            drop(target);
+            if !has_border && radii.iter().all(|&r| r <= 0.0) {
+                gpu_list.borrow_mut().push(crate::gpu::GpuDrawOp::FillRect {
+                    rect: visible,
+                    color: bg,
+                });
+            } else {
+                gpu_list.borrow_mut().push(crate::gpu::GpuDrawOp::RoundedBox {
+                    rect,
+                    clip: visible,
+                    radii: radii.map(|v| v as f32),
+                    fill: bg,
+                    border_width: bw as f32,
+                    border_color: border,
+                });
+            }
+        } else {
+            rasterize_rounded_box_cpu(&mut target, rect, visible, radii, bg, bw, border);
         }
         Ok(true)
     }
@@ -2234,6 +2574,15 @@ impl WidgetDrawContext {
             return Ok(0);
         };
         color.alpha = (f64::from(color.alpha) * opacity).round() as u8;
+        if let Some(gpu_list) = &self.gpu_list {
+            if color.alpha != 0 {
+                gpu_list.borrow_mut().push(crate::gpu::GpuDrawOp::FillRect {
+                    rect,
+                    color,
+                });
+            }
+            return Ok(rect.width() as usize * rect.height() as usize);
+        }
         Ok(self.target.borrow_mut().composite_rect(rect, color))
     }
 }
@@ -2619,12 +2968,6 @@ impl WidgetState {
                 request.allocate |= own_allocate;
                 request.allocate_child = true;
             }
-            if let Some((registry, id)) = widget.size_group_binding().filter(|_| resize) {
-                let peers = registry
-                    .resize_peers(id)
-                    .map_err(|_| WidgetError::HierarchyUnavailable)?;
-                pending.extend(peers.iter().filter_map(WeakWidgetState::upgrade));
-            }
             visited.push(widget.clone());
             let resize_queue = match widget.tagged_container() {
                 Some(container) => {
@@ -2680,6 +3023,7 @@ impl WidgetState {
             widget: self.clone(),
             context,
         };
+        let _children = self.style_traversal();
         let mut handled = self.inner.frame.draw.emit_handled(&event).is_some();
         if !handled && !self.is_destroyed() {
             handled = self.inner.class.draw_checked(&event)?;
@@ -2702,7 +3046,9 @@ impl WidgetState {
             .device_clip_rectangle(context.clip)
             .map_err(drawing)?;
         let clipped = device_clip.intersection(dimensions.bounds());
-        let native = context.native_frame.is_some() || context.direct_window.is_some();
+        let native = context.native_frame.is_some()
+            || context.direct_window.is_some()
+            || context.direct_surface;
         if native {
             let Some(area) = clipped else {
                 return Ok(false);
@@ -2716,9 +3062,9 @@ impl WidgetState {
                 return Ok(false);
             }
         }
-        // Realization and style validation already committed the native frame's alpha.
+        // Measuring and style validation already committed the native frame's alpha.
         // A draw handler can still change a later child's style during this frame.
-        if context.native_frame.is_none() || self.inner.styling.pending_update.get().is_some() {
+        if context.native_frame.is_none() || !self.style_is_validated() {
             self.refresh_css_opacity()
                 .map_err(|error| WidgetClassError::Style(Box::new(error)))?;
             if !self.is_effectively_visible() {
@@ -2730,7 +3076,6 @@ impl WidgetState {
         if native
             && revision.is_none()
             && context.opacity == 1.0
-            && self.inner.frame.draw.is_empty()
             && self.inner.class.can_draw_directly()
             && self.drawing_effective_opacity(context.native_frame.is_some())? == 1.0
         {
@@ -2748,11 +3093,35 @@ impl WidgetState {
                 let opacity = self.drawing_effective_opacity(context.native_frame.is_some())?
                     * context.opacity.clamp(0.0, 1.0);
                 let source = clip.translated(-bounds.x(), -bounds.y()).map_err(drawing)?;
-                context
-                    .target
-                    .borrow_mut()
-                    .blit_with_opacity(pixels, source, clip.x(), clip.y(), opacity)
-                    .map_err(|error| WidgetClassError::Drawing(Box::new(error)))?;
+                if let Some(gpu_list) = &context.gpu_list {
+                    let mut out = Vec::with_capacity(clip.width() as usize * clip.height() as usize);
+                    for row in 0..source.height() {
+                        let y = source.y() as u32 + row;
+                        for col in 0..source.width() {
+                            let x = source.x() as u32 + col;
+                            let mut px = pixels
+                                .pixel(x, y)
+                                .unwrap_or(crate::surface::RgbaPixel::TRANSPARENT);
+                            if opacity < 1.0 {
+                                px.alpha = (f64::from(px.alpha) * opacity).round() as u8;
+                            }
+                            out.push(px);
+                        }
+                    }
+                    gpu_list.borrow_mut().push(crate::gpu::GpuDrawOp::ImageQuad {
+                        rect: clip,
+                        clip,
+                        src_w: clip.width(),
+                        src_h: clip.height(),
+                        pixels: out,
+                    });
+                } else {
+                    context
+                        .target
+                        .borrow_mut()
+                        .blit_with_opacity(pixels, source, clip.x(), clip.y(), opacity)
+                        .map_err(|error| WidgetClassError::Drawing(Box::new(error)))?;
+                }
             }
             Ok(())
         };
@@ -2796,6 +3165,7 @@ impl WidgetState {
                 .transpose()
                 .map_err(drawing)?,
             native_damage: None,
+            gpu_list: None,
             ..context.clone()
         })?;
         blit(&group.borrow(), area)?;
@@ -2884,19 +3254,70 @@ impl WidgetState {
             .and_then(|bounds| scale.inverse().damage_rect(bounds).ok())
             .and_then(|bounds| bounds.translated(origin[0], origin[1]).ok())
             .ok_or(GdkWindowError::CoordinateRange)?;
+        let gpu_2d = if let Some(frame) = output.frame() {
+            let has_alpha = output.has_alpha().unwrap_or(true);
+            target
+                .begin_gpu_2d_frame(dimensions.width(), dimensions.height(), has_alpha)
+                .map(|needs_full| (frame, needs_full))
+        } else {
+            None
+        };
+        let (bounds, logical_clip, native_damage) = if let Some((_, true)) = &gpu_2d {
+            let full = dimensions.bounds();
+            let full_logical = full
+                .translated(offset[0], offset[1])
+                .ok()
+                .and_then(|b| scale.inverse().damage_rect(b).ok())
+                .and_then(|b| b.translated(origin[0], origin[1]).ok())
+                .ok_or(GdkWindowError::CoordinateRange)?;
+            (full, full_logical, None)
+        } else {
+            (
+                bounds,
+                logical_clip,
+                (gpu_2d.is_none() && clip.rectangles().len() > 1).then(|| Rc::new(clip.clone())),
+            )
+        };
+        if !self.is_toplevel() && target.get_background_pattern().is_none() {
+            self.sync_window_background_from_css(&target);
+        }
+        let clear_bg = if target.get_background_pattern().is_some()
+            || !output.has_alpha().unwrap_or(true)
+        {
+            Some(target.opaque_clear_pixel())
+        } else {
+            None
+        };
+        let gpu_list = gpu_2d.as_ref().map(|_| {
+            let mut list = crate::gpu::GpuDrawList::new(
+                dimensions.width(),
+                dimensions.height(),
+                bounds,
+            );
+            if let Some(color) = clear_bg {
+                list.push(crate::gpu::GpuDrawOp::FillRect {
+                    rect: bounds,
+                    color,
+                });
+            }
+            Rc::new(RefCell::new(list))
+        });
         // Take ownership before callbacks. A nested paint or retained draw
         // context must never borrow or overwrite another frame's pixels.
         let cache = &self.inner.frame.native_pixels;
+        let cpu_clear = clear_bg.unwrap_or(crate::surface::RgbaPixel::TRANSPARENT);
         let pixels = match cache
             .take()
             .filter(|pixels| pixels.dimensions() == dimensions)
         {
             Some(mut pixels) => {
-                pixels.fill_rect(bounds, crate::surface::RgbaPixel::TRANSPARENT);
+                if gpu_list.is_none() {
+                    pixels.fill_rect(bounds, cpu_clear);
+                }
                 pixels
             }
             None => {
-                crate::surface::CpuSurface::new(dimensions, crate::surface::RgbaPixel::TRANSPARENT)
+                crate::surface::CpuSurface::new(dimensions, cpu_clear)
                     .map_err(GdkWindowError::Surface)?
             }
         };
@@ -2905,7 +3326,7 @@ impl WidgetState {
             origin,
             device_offset: offset,
             device_clip: Some(bounds),
-            native_damage: (clip.rectangles().len() > 1).then(|| Rc::new(clip.clone())),
+            native_damage,
             scale,
             renderer: self
                 .frame_owner()?
@@ -2917,12 +3338,24 @@ impl WidgetState {
                 .clone(),
             native_frame: output.frame().map(|frame| frame.downgrade()),
             direct_window: output.frame().is_none().then(|| target.downgrade()),
+            gpu_list: gpu_list.clone(),
             ..WidgetDrawContext::new(target_pixels.clone(), logical_clip)
         };
         let handled = self
             .draw_checked(&context)
             .map_err(|error| WidgetNativeError::Class(Box::new(error)))?;
         drop(context);
+        if let (Some((frame, _)), Some(list)) = (gpu_2d, gpu_list) {
+            let list = match Rc::try_unwrap(list) {
+                Ok(cell) => cell.into_inner(),
+                Err(rc) => rc.borrow().clone(),
+            };
+            frame.set_gpu_draw_list(list);
+            if let Ok(pixels) = Rc::try_unwrap(target_pixels) {
+                cache.replace(Some(pixels.into_inner()));
+            }
+            return Ok(handled);
+        }
         let replace_alpha_group = self.get_has_window()
             && target.shares_object_with(&widget_window)
             && output.has_alpha().map_err(drawing)?;
@@ -3473,19 +3906,37 @@ impl WidgetState {
     fn validate_frame_styles(&self, tree: &[WidgetState]) -> Result<(), WidgetError> {
         let work: Vec<_> = tree
             .iter()
-            .filter_map(|widget| {
-                let epoch = widget.inner.styling.pending_update.get()?;
-                Some((widget, epoch))
-            })
+            .map(|widget| (widget, widget.inner.styling.pending_update.get()))
             .collect();
-        for (widget, epoch) in work {
-            if widget.is_effectively_visible() {
-                widget.validate_style_update(Some(epoch)).map_err(|error| {
-                    self.retain_frame_class_error(WidgetClassError::Style(Box::new(error)))
-                })?;
-            }
+        if work.iter().all(|(_, epoch)| epoch.is_none()) {
+            return Ok(());
         }
-        Ok(())
+        // The widgets above the one being validated, outermost first: its style continues
+        // from its parent's path, as in the other walks down the tree.
+        let mut above: Vec<(&WidgetState, Option<crate::style_context::StyleTraversal>)> =
+            Vec::new();
+        let mut result = Ok(());
+        for (widget, epoch) in work {
+            let parent = widget.container_parent();
+            while above.last().is_some_and(|(top, _)| {
+                !parent
+                    .as_ref()
+                    .is_some_and(|parent| parent.shares_state_with(top))
+            }) {
+                above.pop();
+            }
+            if let Some(epoch) = epoch.filter(|_| widget.is_effectively_visible()) {
+                result = widget.validate_style_update(Some(epoch)).map(drop);
+                if result.is_err() {
+                    break;
+                }
+            }
+            above.push((widget, widget.style_traversal()));
+        }
+        while above.pop().is_some() {}
+        result.map_err(|error| {
+            self.retain_frame_class_error(WidgetClassError::Style(Box::new(error)))
+        })
     }
 
     // Layout flags are consumed before allocation; a failed pass restores them so the next
@@ -4001,4 +4452,379 @@ fn raster_allocation_offset(chain: &[WidgetState]) -> Option<(i64, i64)> {
         }
     }
     Some(offset)
+}
+
+
+// One rasterized glyph: 8-bit coverage and its offset from the integer pen cell.
+#[derive(Default)]
+struct GlyphMask {
+    id: u64,
+    left: i32,
+    top: i32,
+    width: u32,
+    height: u32,
+    coverage: Rc<[u8]>,
+}
+
+fn next_glyph_mask_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct GlyphMaskKey {
+    shape: u64,
+    scale: [u64; 2],
+    phase: u8,
+    row_phase: u8,
+}
+
+// A page of source uses a few hundred masks. The limit only guards against
+// unbounded growth across many fonts and sizes in one long session.
+const GLYPH_MASK_CACHE_LIMIT: usize = 32_768;
+
+thread_local! {
+    static GLYPH_MASKS: RefCell<std::collections::HashMap<GlyphMaskKey, Option<Rc<GlyphMask>>>> =
+        RefCell::default();
+}
+
+fn remember_glyph_mask(key: GlyphMaskKey, mask: Option<Rc<GlyphMask>>) {
+    GLYPH_MASKS.with(|masks| {
+        let mut masks = masks.borrow_mut();
+        if masks.len() >= GLYPH_MASK_CACHE_LIMIT {
+            masks.clear();
+        }
+        masks.insert(key, mask);
+    });
+}
+
+fn aligned_contour_bounds(
+    pts: &[crate::vector_path::PathPoint],
+) -> Option<(f64, f64, f64, f64)> {
+    let pts = if pts.len() == 5 && pts[0] == pts[4] {
+        &pts[..4]
+    } else {
+        pts
+    };
+    if pts.len() != 4 {
+        return None;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for i in 0..4 {
+        let a = pts[i];
+        let b = pts[(i + 1) % 4];
+        if a.x().fract() != 0.0 || a.y().fract() != 0.0 {
+            return None;
+        }
+        let horiz = a.y() == b.y();
+        let vert = a.x() == b.x();
+        if horiz == vert {
+            return None;
+        }
+        min_x = min_x.min(a.x());
+        max_x = max_x.max(a.x());
+        min_y = min_y.min(a.y());
+        max_y = max_y.max(a.y());
+    }
+    Some((min_x, min_y, max_x, max_y))
+}
+
+fn push_clipped_aligned_rect(
+    out: &mut Vec<(PixelRect, crate::surface::RgbaPixel)>,
+    mut min_x: f64,
+    mut min_y: f64,
+    mut max_x: f64,
+    mut max_y: f64,
+    clip: Option<crate::vector_render::VectorClipRect>,
+    pixel: crate::surface::RgbaPixel,
+) -> Option<()> {
+    if let Some(clip) = clip {
+        let [cx0, cy0, cx1, cy1] = clip.bounds();
+        if cx0.fract() != 0.0 || cy0.fract() != 0.0 || cx1.fract() != 0.0 || cy1.fract() != 0.0 {
+            return None;
+        }
+        min_x = min_x.max(cx0);
+        min_y = min_y.max(cy0);
+        max_x = max_x.min(cx1);
+        max_y = max_y.min(cy1);
+    }
+    if max_x <= min_x || max_y <= min_y {
+        return Some(());
+    }
+    let w = u32::try_from((max_x - min_x) as i64).ok()?;
+    let h = u32::try_from((max_y - min_y) as i64).ok()?;
+    let rect = PixelRect::new(min_x as i64, min_y as i64, w, h).ok()?;
+    out.push((rect, pixel));
+    Some(())
+}
+
+fn extract_aligned_solid_rects(
+    fills: &[crate::vector_render::VectorClippedPaintFill],
+    compositing: crate::vector_render::VectorCompositing,
+) -> Option<Vec<(PixelRect, crate::surface::RgbaPixel)>> {
+    use crate::vector_path::PathFillRule;
+    use crate::vector_render::{VectorCompositing, VectorPaint};
+    let mut out = Vec::with_capacity(fills.len());
+    for item in fills {
+        let VectorPaint::Solid(color) = item.fill.paint else {
+            return None;
+        };
+        let pixel = color
+            .convert(crate::color::RgbProfile::Srgb)
+            .color
+            .to_pixel();
+        if pixel.alpha == 0 {
+            continue;
+        }
+        // Keep translucent LinearSamples on the linear-light vector path for exact gamma blending.
+        if pixel.alpha < u8::MAX && compositing == VectorCompositing::LinearSamples {
+            return None;
+        }
+        match item.fill.path.contours().len() {
+            1 => {
+                let (min_x, min_y, max_x, max_y) =
+                    aligned_contour_bounds(item.fill.path.contour_points(0)?)?;
+                push_clipped_aligned_rect(&mut out, min_x, min_y, max_x, max_y, item.clip, pixel)?;
+            }
+            2 if item.fill.rule == PathFillRule::EvenOdd => {
+                let a = aligned_contour_bounds(item.fill.path.contour_points(0)?)?;
+                let b = aligned_contour_bounds(item.fill.path.contour_points(1)?)?;
+                let (outer, inner) = if a.0 <= b.0 && a.1 <= b.1 && a.2 >= b.2 && a.3 >= b.3 {
+                    (a, b)
+                } else if b.0 <= a.0 && b.1 <= a.1 && b.2 >= a.2 && b.3 >= a.3 {
+                    (b, a)
+                } else {
+                    return None;
+                };
+                // Decompose rectangular even-odd border ring into 4 non-overlapping edge rects.
+                push_clipped_aligned_rect(
+                    &mut out, outer.0, outer.1, outer.2, inner.1, item.clip, pixel,
+                )?;
+                push_clipped_aligned_rect(
+                    &mut out, outer.0, inner.3, outer.2, outer.3, item.clip, pixel,
+                )?;
+                push_clipped_aligned_rect(
+                    &mut out, outer.0, inner.1, inner.0, inner.3, item.clip, pixel,
+                )?;
+                push_clipped_aligned_rect(
+                    &mut out, inner.2, inner.1, outer.2, inner.3, item.clip, pixel,
+                )?;
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+#[inline]
+fn blend_pixel_over(
+    dst: crate::surface::RgbaPixel,
+    src: crate::surface::RgbaPixel,
+    cov: f64,
+) -> crate::surface::RgbaPixel {
+    let a = ((f64::from(src.alpha) * cov).round() as i32).clamp(0, 255) as u32;
+    if a == 0 {
+        return dst;
+    }
+    if a == 255 {
+        return crate::surface::RgbaPixel::new(src.red, src.green, src.blue, 255);
+    }
+    let inv = 255 - a;
+    let out_a = a + (u32::from(dst.alpha) * inv + 127) / 255;
+    if out_a == 0 {
+        return crate::surface::RgbaPixel::TRANSPARENT;
+    }
+    let mix = |sc: u8, dc: u8| -> u8 {
+        let num = u32::from(sc) * a + (u32::from(dc) * u32::from(dst.alpha) * inv + 127) / 255;
+        ((num + out_a / 2) / out_a).min(255) as u8
+    };
+    crate::surface::RgbaPixel::new(
+        mix(src.red, dst.red),
+        mix(src.green, dst.green),
+        mix(src.blue, dst.blue),
+        out_a.min(255) as u8,
+    )
+}
+
+fn rasterize_rounded_box_cpu(
+    target: &mut crate::surface::CpuSurface,
+    rect: PixelRect,
+    visible: PixelRect,
+    radii: [f64; 4], // [tl, tr, br, bl]
+    bg: crate::surface::RgbaPixel,
+    bw: f64,
+    border: crate::surface::RgbaPixel,
+) {
+    let rx0 = rect.x();
+    let ry0 = rect.y();
+    let rx1 = rect.right();
+    let ry1 = rect.bottom();
+    let bw_i = bw.ceil() as i64;
+    let top_band = radii[0].max(radii[1]).ceil().max(bw) as i64;
+    let bot_band = radii[2].max(radii[3]).ceil().max(bw) as i64;
+
+    let fill_clamped = |surface: &mut crate::surface::CpuSurface,
+                        x0: i64,
+                        y0: i64,
+                        x1: i64,
+                        y1: i64,
+                        color: crate::surface::RgbaPixel| {
+        if color.alpha == 0 {
+            return;
+        }
+        let cx0 = x0.max(visible.x());
+        let cy0 = y0.max(visible.y());
+        let cx1 = x1.min(visible.right());
+        let cy1 = y1.min(visible.bottom());
+        if cx1 <= cx0 || cy1 <= cy0 {
+            return;
+        }
+        if let Ok(area) = PixelRect::new(cx0, cy0, (cx1 - cx0) as u32, (cy1 - cy0) as u32) {
+            if color.alpha == u8::MAX {
+                surface.fill_rect(area, color);
+            } else {
+                for y in cy0..cy1 {
+                    for x in cx0..cx1 {
+                        if let Some(dst) = surface.pixel(x as u32, y as u32) {
+                            let _ = surface.set_pixel(
+                                x as u32,
+                                y as u32,
+                                blend_pixel_over(dst, color, 1.0),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    // Fast straight middle band (between top and bottom corner bands).
+    let mid_y0 = (ry0 + top_band).min(ry1);
+    let mid_y1 = (ry1 - bot_band).max(mid_y0);
+    if mid_y1 > mid_y0 {
+        if bw_i > 0 && border.alpha != 0 {
+            fill_clamped(target, rx0, mid_y0, (rx0 + bw_i).min(rx1), mid_y1, border);
+            fill_clamped(target, (rx1 - bw_i).max(rx0), mid_y0, rx1, mid_y1, border);
+        }
+        let ix0 = (rx0 + bw_i).min(rx1);
+        let ix1 = (rx1 - bw_i).max(ix0);
+        fill_clamped(target, ix0, mid_y0, ix1, mid_y1, bg);
+    }
+
+    // Top and bottom bands: flat center strips + exact analytical AA on the 4 corner squares.
+    let paint_band = |surface: &mut crate::surface::CpuSurface,
+                      y0: i64,
+                      y1: i64,
+                      left_r: f64,
+                      right_r: f64,
+                      is_top: bool| {
+        let cy0 = y0.max(visible.y());
+        let cy1 = y1.min(visible.bottom());
+        if cy1 <= cy0 {
+            return;
+        }
+        let left_w = left_r.ceil().max(bw) as i64;
+        let right_w = right_r.ceil().max(bw) as i64;
+        let flat_x0 = (rx0 + left_w).min(rx1);
+        let flat_x1 = (rx1 - right_w).max(flat_x0);
+        if flat_x1 > flat_x0 {
+            if is_top {
+                if bw_i > 0 && border.alpha != 0 {
+                    fill_clamped(surface, flat_x0, y0, flat_x1, (y0 + bw_i).min(y1), border);
+                }
+                fill_clamped(surface, flat_x0, (y0 + bw_i).min(y1), flat_x1, y1, bg);
+            } else {
+                let by0 = (y1 - bw_i).max(y0);
+                fill_clamped(surface, flat_x0, y0, flat_x1, by0, bg);
+                if bw_i > 0 && border.alpha != 0 {
+                    fill_clamped(surface, flat_x0, by0, flat_x1, y1, border);
+                }
+            }
+        }
+        let corner_ranges = [
+            (rx0, flat_x0, left_r, true),
+            (flat_x1, rx1, right_r, false),
+        ];
+        for (x0, x1, radius, is_left) in corner_ranges {
+            let cx0 = x0.max(visible.x());
+            let cx1 = x1.min(visible.right());
+            if cx1 <= cx0 {
+                continue;
+            }
+            let cx = if is_left {
+                rx0 as f64 + radius
+            } else {
+                rx1 as f64 - radius
+            };
+            let cy = if is_top {
+                ry0 as f64 + radius
+            } else {
+                ry1 as f64 - radius
+            };
+            let inner_r = (radius - bw).max(0.0);
+            for y in cy0..cy1 {
+                let py = y as f64 + 0.5;
+                let dy = if is_top {
+                    (cy - py).max(0.0)
+                } else {
+                    (py - cy).max(0.0)
+                };
+                for x in cx0..cx1 {
+                    let px = x as f64 + 0.5;
+                    let dx = if is_left {
+                        (cx - px).max(0.0)
+                    } else {
+                        (px - cx).max(0.0)
+                    };
+                    let outer_cov = if radius > 0.0 && dx > 0.0 && dy > 0.0 {
+                        let d = (dx * dx + dy * dy).sqrt() - radius;
+                        (0.5 - d).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    if outer_cov <= 0.0 {
+                        continue;
+                    }
+                    let mut dst = surface
+                        .pixel(x as u32, y as u32)
+                        .unwrap_or(crate::surface::RgbaPixel::TRANSPARENT);
+                    if bw > 0.0 && border.alpha != 0 {
+                        let inner_cov = if inner_r > 0.0 && dx > 0.0 && dy > 0.0 {
+                            let d = (dx * dx + dy * dy).sqrt() - inner_r;
+                            (0.5 - d).clamp(0.0, 1.0)
+                        } else {
+                            let edge_x = if is_left {
+                                px - rx0 as f64
+                            } else {
+                                rx1 as f64 - px
+                            };
+                            let edge_y = if is_top {
+                                py - ry0 as f64
+                            } else {
+                                ry1 as f64 - py
+                            };
+                            (edge_x.min(edge_y) - bw + 0.5).clamp(0.0, 1.0)
+                        };
+                        let bg_cov = inner_cov.min(outer_cov);
+                        let border_cov = (outer_cov - bg_cov).max(0.0);
+                        if bg_cov > 0.0 && bg.alpha != 0 {
+                            dst = blend_pixel_over(dst, bg, bg_cov);
+                        }
+                        if border_cov > 0.0 {
+                            dst = blend_pixel_over(dst, border, border_cov);
+                        }
+                    } else if bg.alpha != 0 {
+                        dst = blend_pixel_over(dst, bg, outer_cov);
+                    }
+                    let _ = surface.set_pixel(x as u32, y as u32, dst);
+                }
+            }
+        }
+    };
+
+    paint_band(target, ry0, mid_y0, radii[0], radii[1], true);
+    paint_band(target, mid_y1, ry1, radii[3], radii[2], false);
 }

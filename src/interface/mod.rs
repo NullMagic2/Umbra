@@ -1,3 +1,4 @@
+mod reference;
 mod theme_controls;
 #[cfg(target_os = "linux")]
 mod hex;

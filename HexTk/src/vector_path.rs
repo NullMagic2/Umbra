@@ -631,7 +631,7 @@ impl FlattenWork {
 }
 
 /// Physical order of a display's color stripes for subpixel coverage, horizontal or vertical.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PathSubpixelOrder {
     Rgb,
     Bgr,
@@ -641,7 +641,7 @@ pub enum PathSubpixelOrder {
 
 /// Per-path coverage policy: Area follows the scene sampling, Center samples each pixel center
 /// once (aliased glyphs) and Subpixel filters stripe coverage into separate color channels.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum PathCoverageMask {
     #[default]
     Area,
@@ -659,6 +659,9 @@ pub struct FlattenedPath {
     bounds: Option<PathBounds>,
     coverage_mask: PathCoverageMask,
     pub(crate) glyph_origin: Option<PathPoint>,
+    // Nonzero for an unmodified cached glyph outline: equal ids at equal scale
+    // and subpixel phase rasterize to the same coverage mask.
+    pub(crate) glyph_shape: u64,
 }
 
 impl FlattenedPath {
@@ -671,7 +674,85 @@ impl FlattenedPath {
             bounds: None,
             coverage_mask: PathCoverageMask::Area,
             glyph_origin: None,
+            glyph_shape: 0,
         }
+    }
+
+    /// The same contours moved by a whole-path offset. Bounds move with the points, so a
+    /// cached glyph outline can be placed without flattening its curves again.
+    pub(crate) fn translated(&self, dx: f64, dy: f64) -> Result<Self, PathError> {
+        let move_point = |point: &PathPoint| PathPoint::new(point.x + dx, point.y + dy);
+        let mut points = Vec::with_capacity(self.points.len());
+        for point in &self.points {
+            points.push(move_point(point)?);
+        }
+        let bounds = match &self.bounds {
+            Some(bounds) => Some(PathBounds {
+                minimum: move_point(&bounds.minimum)?,
+                maximum: move_point(&bounds.maximum)?,
+            }),
+            None => None,
+        };
+        Ok(Self {
+            points,
+            contours: self.contours.clone(),
+            edge_count: self.edge_count,
+            tolerance: self.tolerance,
+            bounds,
+            coverage_mask: self.coverage_mask,
+            glyph_origin: self.glyph_origin.as_ref().map(move_point).transpose()?,
+            glyph_shape: self.glyph_shape,
+        })
+    }
+
+    /// Every closed contour grown outward by dx and dy on each side (holes shrink), as
+    /// FT_Outline_EmboldenXY does: vertices move along the bisector of their two edges.
+    pub(crate) fn emboldened(&self, dx: f64, dy: f64) -> Result<Self, PathError> {
+        let contour_points =
+            |contour: &PathContour| &self.points[contour.first..contour.first + contour.count];
+        let mut twice = 0.0;
+        for contour in &self.contours {
+            let points = contour_points(contour);
+            for (index, point) in points.iter().enumerate() {
+                let next = points[(index + 1) % points.len()];
+                twice += point.x * next.y - next.x * point.y;
+            }
+        }
+        // The larger (outer) contours decide which side of an edge is outside.
+        let side = if twice >= 0.0 { 1.0 } else { -1.0 };
+        let unit = |from: PathPoint, to: PathPoint| {
+            let (x, y) = (to.x - from.x, to.y - from.y);
+            let length = x.hypot(y);
+            (length > 0.0).then(|| (x / length, y / length))
+        };
+        let mut path = Self::empty(self.tolerance).with_coverage_mask(self.coverage_mask);
+        path.points.reserve_exact(self.points.len());
+        for contour in &self.contours {
+            let points = contour_points(contour);
+            let count = points.len();
+            for (index, point) in points.iter().enumerate() {
+                let incoming = (1..count)
+                    .find_map(|step| unit(points[(index + count - step) % count], *point));
+                let outgoing =
+                    (1..count).find_map(|step| unit(*point, points[(index + step) % count]));
+                let moved = match (incoming, outgoing) {
+                    (Some(a), Some(b)) if contour.closed => {
+                        // Exact mitre up to a right-angle spike, shortened beyond it.
+                        let reach = side / (1.0 + a.0 * b.0 + a.1 * b.1).max(0.5);
+                        PathPoint::new(
+                            point.x + (a.1 + b.1) * reach * dx,
+                            point.y - (a.0 + b.0) * reach * dy,
+                        )?
+                    }
+                    _ => *point,
+                };
+                path.push_point(moved);
+            }
+        }
+        path.contours.clone_from(&self.contours);
+        path.edge_count = self.edge_count;
+        path.glyph_origin = self.glyph_origin;
+        Ok(path)
     }
 
     /// The same geometry carrying a rasterizer coverage policy; transforms and clips keep it.
@@ -719,6 +800,7 @@ impl FlattenedPath {
             path.push_point(transform.apply(*point)?);
         }
         path.glyph_origin = self.glyph_origin.map(|p| transform.apply(p)).transpose()?;
+        path.glyph_shape = self.glyph_shape;
         path.contours.clone_from(&self.contours);
         path.edge_count = self.edge_count;
         Ok(path)

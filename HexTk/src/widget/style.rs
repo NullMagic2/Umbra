@@ -316,9 +316,6 @@ pub(super) struct WidgetStyleClassInner {
     /// Set once an instance uses the class; GTK's later CSS renames reach only new instances,
     /// so a used class keeps its name (a subclass alone does not stop a rename).
     pub(super) instantiated: Cell<bool>,
-    pub(super) accessible_type: RefCell<crate::accessibility::AccessibleType>,
-    pub(super) accessible_role: Cell<crate::accessibility::AccessibleRole>,
-    pub(super) template: RefCell<Option<WidgetTemplateDefinition>>,
 }
 
 impl WidgetStyleClass {
@@ -335,7 +332,7 @@ impl WidgetStyleClass {
             parent.0.frozen.set(true);
         }
         let registry = parent.map_or_else(
-            crate::style_values::StylePropertyRegistry::with_paint_properties,
+            || WIDGET_PROPERTIES.with(crate::style_values::StylePropertyRegistry::sharing),
             |parent| parent.0.registry.inherited(),
         );
         let number_properties: &[(&str, f64)] = match name {
@@ -343,24 +340,6 @@ impl WidgetStyleClass {
                 BUTTON_IMAGE_SPACING_STYLE_PROPERTY,
                 DEFAULT_BUTTON_IMAGE_SPACING as f64,
             )],
-            "GtkToolButton" => &[(
-                crate::tool_item::TOOL_ICON_SPACING_PROPERTY,
-                crate::tool_item::DEFAULT_TOOL_ICON_SPACING as f64,
-            )],
-            "GtkToolbar" => &[(
-                crate::tool_item::TOOLBAR_MAX_CHILD_EXPAND_PROPERTY,
-                crate::tool_item::DEFAULT_TOOLBAR_MAX_CHILD_EXPAND as f64,
-            )],
-            "GtkToolItemGroup" => &[
-                (
-                    crate::tool_item::TOOL_GROUP_EXPANDER_SIZE_PROPERTY,
-                    crate::tool_item::DEFAULT_TOOL_GROUP_EXPANDER_SIZE as f64,
-                ),
-                (
-                    crate::tool_item::TOOL_GROUP_HEADER_SPACING_PROPERTY,
-                    crate::tool_item::DEFAULT_TOOL_GROUP_HEADER_SPACING as f64,
-                ),
-            ],
             "GtkMenuItem" => &[
                 (
                     crate::menu::MENU_ITEM_TOGGLE_SPACING_PROPERTY,
@@ -369,30 +348,6 @@ impl WidgetStyleClass {
                 (
                     crate::menu::MENU_ITEM_HORIZONTAL_PADDING_PROPERTY,
                     crate::menu::DEFAULT_MENU_ITEM_HORIZONTAL_PADDING as f64,
-                ),
-            ],
-            "GtkCalendar" => &[
-                (
-                    crate::calendar::CALENDAR_INNER_BORDER_PROPERTY,
-                    crate::calendar::DEFAULT_CALENDAR_INNER_BORDER as f64,
-                ),
-                (
-                    crate::calendar::CALENDAR_VERTICAL_SEPARATION_PROPERTY,
-                    crate::calendar::DEFAULT_CALENDAR_SEPARATION as f64,
-                ),
-                (
-                    crate::calendar::CALENDAR_HORIZONTAL_SEPARATION_PROPERTY,
-                    crate::calendar::DEFAULT_CALENDAR_SEPARATION as f64,
-                ),
-            ],
-            "GtkNotebook" => &[
-                (
-                    crate::notebook::NOTEBOOK_SCROLL_ARROW_HLENGTH_PROPERTY,
-                    crate::notebook::DEFAULT_NOTEBOOK_SCROLL_ARROW_LENGTH as f64,
-                ),
-                (
-                    crate::notebook::NOTEBOOK_SCROLL_ARROW_VLENGTH_PROPERTY,
-                    crate::notebook::DEFAULT_NOTEBOOK_SCROLL_ARROW_LENGTH as f64,
                 ),
             ],
             "GtkScrolledWindow" => &[(
@@ -417,19 +372,6 @@ impl WidgetStyleClass {
                 default: crate::style_values::StyleValue::Number(*value),
             })?;
         }
-        if name == "GtkNotebook" {
-            for (property, value) in crate::notebook::NOTEBOOK_STEPPER_PROPERTIES {
-                registry.register_property(crate::style_values::StylePropertySpec {
-                    name: property.to_owned(),
-                    default: crate::style_values::StyleValue::Bool(value),
-                })?;
-            }
-        }
-        if parent.is_none() {
-            for property in gtk_widget_style_properties() {
-                registry.register_property(property)?;
-            }
-        }
         Ok(Self(Rc::new(WidgetStyleClassInner {
             parent: parent.cloned(),
             type_,
@@ -437,40 +379,7 @@ impl WidgetStyleClass {
             registry,
             frozen: Cell::new(false),
             instantiated: Cell::new(false),
-            accessible_type: RefCell::new(
-                parent
-                    .map(|parent| parent.0.accessible_type.borrow().clone())
-                    .unwrap_or_else(crate::accessibility::AccessibleType::base),
-            ),
-            accessible_role: Cell::new(
-                parent.map_or(crate::accessibility::AccessibleRole::INVALID, |parent| {
-                    parent.0.accessible_role.get()
-                }),
-            ),
-            template: RefCell::new(None),
         })))
-    }
-
-    pub fn accessible_type(&self) -> crate::accessibility::AccessibleType {
-        self.0.accessible_type.borrow().clone()
-    }
-
-    pub fn set_accessible_type(
-        &self,
-        type_: &crate::accessibility::AccessibleType,
-    ) -> Result<(), WidgetAccessibleError> {
-        if !type_.is_a(&self.0.accessible_type.borrow()) {
-            return Err(WidgetAccessibleError::InvalidSubtype);
-        }
-        self.0.accessible_type.replace(type_.clone());
-        self.0
-            .accessible_role
-            .set(crate::accessibility::AccessibleRole::INVALID);
-        Ok(())
-    }
-
-    pub fn set_accessible_role(&self, role: crate::accessibility::AccessibleRole) {
-        self.0.accessible_role.set(role);
     }
 
     pub fn get_type_name(&self) -> String {
@@ -545,6 +454,19 @@ impl WidgetStyleClass {
     }
 }
 
+thread_local! {
+    // What every root class starts with, built once: each widget has its own root class.
+    static WIDGET_PROPERTIES: crate::style_values::StylePropertyRegistry = {
+        let registry = crate::style_values::StylePropertyRegistry::with_paint_properties();
+        for property in gtk_widget_style_properties() {
+            registry
+                .register_property(property)
+                .expect("fixed GtkWidget style properties");
+        }
+        registry
+    };
+}
+
 /// GtkWidget's own style properties that the paint registry does not already hold
 /// (gtk_widget_class_init installs these with these defaults in GTK 3.24).
 fn gtk_widget_style_properties() -> Vec<crate::style_values::StylePropertySpec> {
@@ -573,315 +495,6 @@ fn gtk_widget_style_properties() -> Vec<crate::style_values::StylePropertySpec> 
         default,
     })
     .collect()
-}
-
-// Composite CSS order is independent of layout order. The owning class retires
-// this order on drop; style contexts keep weak references, never class cycles.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct WidgetCssChildId(pub(super) OwnerId);
-
-struct WidgetCssChild {
-    id: WidgetCssChildId,
-    widget: WeakWidgetState,
-}
-
-struct WidgetCssOrderInner {
-    root: WeakWidgetState,
-    active: Cell<bool>,
-    children: RefCell<Vec<WidgetCssChild>>,
-}
-
-impl WidgetCssOrderInner {
-    fn remove(&self, id: WidgetCssChildId) -> bool {
-        let mut children = self.children.borrow_mut();
-        let Some(index) = children.iter().position(|entry| entry.id == id) else {
-            return false;
-        };
-        children.remove(index);
-        true
-    }
-}
-
-pub(crate) struct WidgetCssChildrenOwner(Rc<WidgetCssOrderInner>);
-
-/// Removes its child from the order when retired or dropped.
-pub(crate) struct WidgetCssChildLease {
-    order: Weak<WidgetCssOrderInner>,
-    id: WidgetCssChildId,
-    armed: Cell<bool>,
-}
-
-impl WidgetCssChildLease {
-    pub(crate) fn id(&self) -> WidgetCssChildId {
-        self.id
-    }
-
-    pub(crate) fn retire(&self) {
-        if self.armed.replace(false) {
-            if let Some(order) = self.order.upgrade() {
-                order.remove(self.id);
-            }
-        }
-    }
-}
-
-impl Drop for WidgetCssChildLease {
-    fn drop(&mut self) {
-        self.retire();
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct WidgetCssOrder(Rc<WidgetCssOrderInner>);
-
-#[derive(Clone)]
-pub(crate) struct WeakWidgetCssOrder(Weak<WidgetCssOrderInner>);
-
-/// Sibling nodes and position of one child among the visible ordered children.
-#[derive(Clone, Eq, PartialEq)]
-pub(crate) struct WidgetCssOrderObservation {
-    pub(crate) target: Option<WidgetCssChildId>,
-    pub(crate) position: Option<crate::css::CssSiblingPosition>,
-    pub(crate) nodes: Vec<crate::css::CssNode>,
-}
-
-impl WeakWidgetCssOrder {
-    pub(crate) fn upgrade(&self) -> Option<WidgetCssOrder> {
-        self.0
-            .upgrade()
-            .filter(|order| order.active.get())
-            .map(WidgetCssOrder)
-    }
-}
-
-impl Drop for WidgetCssChildrenOwner {
-    fn drop(&mut self) {
-        self.retire();
-    }
-}
-
-impl WidgetCssChildrenOwner {
-    pub(crate) fn retire(&self) {
-        self.0.active.set(false);
-        self.0.children.borrow_mut().clear();
-    }
-
-    fn live_root(&self) -> Result<WidgetState, WidgetError> {
-        if !self.0.active.get() {
-            return Err(WidgetError::HierarchyUnavailable);
-        }
-        let root = self
-            .0
-            .root
-            .upgrade()
-            .ok_or(WidgetError::HierarchyUnavailable)?;
-        root.ensure_live()?;
-        Ok(root)
-    }
-
-    fn position_after(&self, previous: Option<WidgetCssChildId>) -> Result<usize, WidgetError> {
-        match previous {
-            Some(previous) => self
-                .0
-                .children
-                .borrow()
-                .iter()
-                .position(|entry| entry.id == previous)
-                .map(|index| index + 1)
-                .ok_or(WidgetError::HierarchyUnavailable),
-            None => Ok(0),
-        }
-    }
-
-    fn insert_at(
-        &self,
-        child: &WidgetState,
-        position: usize,
-    ) -> Result<WidgetCssChildId, WidgetError> {
-        if self.live_root()?.shares_state_with(child) {
-            return Err(WidgetError::ParentCycle);
-        }
-        child.ensure_live()?;
-        let weak = child.downgrade();
-        let mut children = self.0.children.borrow_mut();
-        if children
-            .iter()
-            .any(|entry| Weak::ptr_eq(&entry.widget.inner, &weak.inner))
-        {
-            return Err(WidgetError::AlreadyParented);
-        }
-        let id = WidgetCssChildId(OwnerId::new());
-        children.insert(position, WidgetCssChild { id, widget: weak });
-        Ok(id)
-    }
-
-    pub(crate) fn insert_after(
-        &self,
-        child: &WidgetState,
-        previous: Option<WidgetCssChildId>,
-    ) -> Result<WidgetCssChildId, WidgetError> {
-        let position = self.position_after(previous)?;
-        self.insert_at(child, position)
-    }
-
-    pub(crate) fn append(&self, child: &WidgetState) -> Result<WidgetCssChildId, WidgetError> {
-        let position = self.0.children.borrow().len();
-        self.insert_at(child, position)
-    }
-
-    pub(crate) fn move_after(
-        &self,
-        id: WidgetCssChildId,
-        previous: Option<WidgetCssChildId>,
-    ) -> Result<(), WidgetError> {
-        self.live_root()?;
-        if previous == Some(id) {
-            return Ok(());
-        }
-        let target = self.position_after(previous)?;
-        let mut children = self.0.children.borrow_mut();
-        let source = children
-            .iter()
-            .position(|entry| entry.id == id)
-            .ok_or(WidgetError::HierarchyUnavailable)?;
-        let target = if target > source { target - 1 } else { target };
-        let entry = children.remove(source);
-        children.insert(target, entry);
-        Ok(())
-    }
-
-    pub(crate) fn remove(&self, id: WidgetCssChildId) -> bool {
-        self.0.remove(id)
-    }
-
-    fn lease(&self, id: WidgetCssChildId) -> WidgetCssChildLease {
-        WidgetCssChildLease {
-            order: Rc::downgrade(&self.0),
-            id,
-            armed: Cell::new(true),
-        }
-    }
-
-    pub(crate) fn admit_after(
-        &self,
-        child: &WidgetState,
-        previous: Option<WidgetCssChildId>,
-    ) -> Result<WidgetCssChildLease, WidgetError> {
-        Ok(self.lease(self.insert_after(child, previous)?))
-    }
-
-    pub(crate) fn admit_append(
-        &self,
-        child: &WidgetState,
-    ) -> Result<WidgetCssChildLease, WidgetError> {
-        Ok(self.lease(self.append(child)?))
-    }
-}
-
-impl WidgetCssOrder {
-    pub(crate) fn observe(
-        &self,
-        child: Option<&WidgetState>,
-    ) -> Result<WidgetCssOrderObservation, WidgetError> {
-        let target = match child {
-            Some(child) => {
-                let weak = child.downgrade();
-                let id = self
-                    .0
-                    .children
-                    .borrow()
-                    .iter()
-                    .find(|entry| Weak::ptr_eq(&entry.widget.inner, &weak.inner))
-                    .map(|entry| entry.id)
-                    .ok_or(WidgetError::HierarchyUnavailable)?;
-                Some(id)
-            }
-            None => None,
-        };
-        self.observe_target(target)
-    }
-
-    // Counts visible children plus the target itself when it is live but hidden.
-    pub(crate) fn observe_target(
-        &self,
-        target: Option<WidgetCssChildId>,
-    ) -> Result<WidgetCssOrderObservation, WidgetError> {
-        let root = self
-            .0
-            .root
-            .upgrade()
-            .ok_or(WidgetError::HierarchyUnavailable)?;
-        root.ensure_live()?;
-        if !self.0.active.get() {
-            return Err(WidgetError::HierarchyUnavailable);
-        }
-        let Some(target) = target else {
-            return Ok(WidgetCssOrderObservation {
-                target: None,
-                position: None,
-                nodes: Vec::new(),
-            });
-        };
-        let children: Vec<_> = self
-            .0
-            .children
-            .borrow()
-            .iter()
-            .map(|entry| (entry.id, entry.widget.upgrade()))
-            .collect();
-        let mut index = None;
-        let mut nodes = Vec::new();
-        for (id, widget) in children {
-            let Some(widget) = widget.filter(|widget| !widget.is_destroyed()) else {
-                continue;
-            };
-            if widget.is_visible() || id == target {
-                if id == target {
-                    index = Some(nodes.len());
-                }
-                nodes.push(widget.css_sibling_node()?);
-            }
-        }
-        let index = index.ok_or(WidgetError::HierarchyUnavailable)?;
-        let position = crate::css::CssSiblingPosition::new(
-            u32::try_from(index).map_err(|_| WidgetError::HierarchyUnavailable)?,
-            u32::try_from(nodes.len()).map_err(|_| WidgetError::HierarchyUnavailable)?,
-        )
-        .map_err(|_| WidgetError::HierarchyUnavailable)?;
-        Ok(WidgetCssOrderObservation {
-            target: Some(target),
-            position: Some(position),
-            nodes,
-        })
-    }
-}
-
-impl WidgetState {
-    pub(crate) fn own_css_children(&self) -> Result<WidgetCssChildrenOwner, WidgetError> {
-        self.ensure_live()?;
-        if self.css_order_owner().is_some() {
-            return Err(WidgetError::HierarchyUnavailable);
-        }
-        let order = Rc::new(WidgetCssOrderInner {
-            root: self.downgrade(),
-            active: Cell::new(true),
-            children: RefCell::new(Vec::new()),
-        });
-        self.inner
-            .styling
-            .css_children
-            .replace(Some(WeakWidgetCssOrder(Rc::downgrade(&order))));
-        Ok(WidgetCssChildrenOwner(order))
-    }
-
-    pub(crate) fn css_order_owner(&self) -> Option<WidgetCssOrder> {
-        self.inner
-            .styling
-            .css_children
-            .borrow()
-            .as_ref()
-            .and_then(WeakWidgetCssOrder::upgrade)
-    }
 }
 
 /// A retained Rust text context owns font/style inputs independently of the widget; the cached
@@ -1529,24 +1142,14 @@ pub(super) struct WidgetStyling {
     pub(super) font_map: RefCell<Option<crate::font_chooser::FontMap>>,
     label_render_services: RefCell<Option<Rc<LabelRenderServices>>>,
     raster_services: RefCell<Option<RasterServices>>,
-    pub(super) templates: RefCell<Vec<WidgetTemplateInstance>>,
-    pub(super) template_error: RefCell<Option<crate::builder::BuilderError>>,
-    pub(super) creating_template: Cell<bool>,
-    pub(super) accessible: RefCell<Option<crate::accessibility::Accessible>>,
-    pub(super) creating_accessible: Cell<bool>,
     pub(super) class: RefCell<Option<WidgetStyleClass>>,
     pub(super) builtin_class: Cell<bool>,
     pub(super) context: RefCell<Option<crate::style_context::StyleContext>>,
-    legacy: RefCell<Option<crate::legacy_style::LegacyStyle>>,
-    legacy_defaults: RefCell<Option<crate::legacy_style::LegacyStyleDefaults>>,
-    legacy_initialized: Cell<bool>,
-    rc_modifier: RefCell<Option<crate::legacy_style::RcStyle>>,
     attached_windows: RefCell<BTreeMap<OwnerId, crate::window::WeakWindow>>,
     pub(super) button: RefCell<Option<WeakButton>>,
     css_node_name: RefCell<Option<String>>,
     paned: RefCell<Option<crate::paned::WeakPaned>>,
     widget_box: RefCell<Option<crate::widget_box::WeakWidgetBox>>,
-    css_children: RefCell<Option<WeakWidgetCssOrder>>,
     creating: Cell<bool>,
     style_parent: RefCell<Option<WeakWidgetState>>,
     pub(super) pending_update: Cell<Option<OwnerId>>,
@@ -1554,7 +1157,6 @@ pub(super) struct WidgetStyling {
     frame_validation_depth: Cell<usize>,
     last_updated_style: RefCell<Option<WidgetValidatedStyle>>,
     pub(super) changed: Signal<WidgetState>,
-    pub(super) set: Signal<Option<crate::legacy_style::LegacyStyle>>,
     /// A style change applied by a lookup outside a frame: GTK computes the style there and
     /// emits style-set/style-updated only when the frame validates the widget.
     deferred_delivery: Cell<bool>,
@@ -1934,6 +1536,13 @@ impl WidgetState {
         self.inner.styling.context.borrow().clone()
     }
 
+    /// Held while this widget measures, places, realizes or draws its children: their style
+    /// captures continue from this widget's path.
+    pub(crate) fn style_traversal(&self) -> Option<crate::style_context::StyleTraversal> {
+        self.retained_style_context()
+            .map(|context| context.enter_children())
+    }
+
     fn watch_style_context(
         &self,
         context: &crate::style_context::StyleContext,
@@ -2162,49 +1771,13 @@ impl WidgetState {
         Ok(())
     }
 
-    /// gtk_widget_ensure_style: the initial default style becomes NULL with style-set(NULL),
-    /// for a widget without legacy defaults too (GTK's default style is process-wide).
     pub fn ensure_style(&self) -> Result<(), WidgetStyleError> {
         self.ensure_live()?;
-        if !self.inner.styling.legacy_initialized.get() && self.legacy_style_defaults()?.is_none() {
-            self.inner.styling.legacy_initialized.set(true);
-            self.dispatch_style_set(None);
-            return Ok(());
-        }
-        self.drop_default_style()
-    }
-
-    // Internal style preparation leaves a lone widget's implicit default style alone.
-    fn drop_default_style(&self) -> Result<(), WidgetStyleError> {
-        self.ensure_live()?;
-        // Once dropped, there is no legacy style to compare against the display default.
-        if self.inner.styling.legacy_initialized.get()
-            && self.inner.styling.legacy.borrow().is_none()
-        {
-            return Ok(());
-        }
-        self.initialize_legacy_style()?;
-        let Some(defaults) = self.legacy_style_defaults()? else {
-            return Ok(());
-        };
-        let default = defaults.get_default_style();
-        let is_default = self
-            .inner
-            .styling
-            .legacy
-            .borrow()
-            .as_ref()
-            .is_some_and(|style| style.shares_style_with(&default));
-        if is_default {
-            self.inner.styling.legacy.replace(None);
-            self.dispatch_style_set(None);
-        }
         Ok(())
     }
 
     pub(crate) fn ensure_computed_style(&self) -> Result<(), WidgetStyleError> {
         self.validate_pending_style()?;
-        self.drop_default_style()?;
         self.get_style_context()?.capture()?;
         Ok(())
     }
@@ -2213,7 +1786,6 @@ impl WidgetState {
     /// context; the measuring class captures what it needs, so no ancestry capture is taken.
     pub(crate) fn prepare_style_for_request(&self) -> Result<(), WidgetStyleError> {
         self.validate_pending_style()?;
-        self.drop_default_style()?;
         let context = self.get_style_context()?;
         self.record_style_baseline(&context)
     }
@@ -2228,6 +1800,7 @@ impl WidgetState {
             return Ok(());
         }
         let (font, capture) = context.font_and_capture(context.get_state(), false)?;
+        self.commit_effective_opacity(capture.opacity())?;
         let signature = WidgetValidatedStyle {
             css: capture.validation_snapshot()?,
             font,
@@ -2237,6 +1810,12 @@ impl WidgetState {
             .last_updated_style
             .replace(Some(signature));
         Ok(())
+    }
+
+    /// Whether the style the widget last validated, opacity included, is still its style.
+    pub(super) fn style_is_validated(&self) -> bool {
+        self.inner.styling.pending_update.get().is_none()
+            && self.inner.styling.last_updated_style.borrow().is_some()
     }
 
     /// Applies a queued style update outside the frame style pass; a changed style queues the
@@ -2300,7 +1879,6 @@ impl WidgetState {
     // Compares computed CSS and font with the last style; a lookup (deliver false) applies it
     // silently and the frame validating the widget emits the signals (GTK's CSS widget node).
     fn apply_style_update(&self, deliver: bool) -> Result<bool, WidgetStyleError> {
-        self.drop_default_style()?;
         let context = self.get_style_context()?;
         let (font, capture) = context.font_and_capture(context.get_state(), false)?;
         let (changed, effects) = match self.inner.styling.last_updated_style.borrow().as_ref() {
@@ -2313,6 +1891,17 @@ impl WidgetState {
                 }
                 (font_changed || !before.css.matches(&capture)?, effects)
             }
+            // A first style on a widget that was never placed: no layout was made with an
+            // earlier one, so there is none to redo.
+            None if self.allocation().x == -1 && self.allocation().y == -1 => (
+                true,
+                Some(crate::css::CssStyleChange {
+                    redraw: true,
+                    alpha: true,
+                    font: true,
+                    ..Default::default()
+                }),
+            ),
             None => (true, None),
         };
         if effects.is_none_or(|effect| effect.alpha) {
@@ -2336,70 +1925,6 @@ impl WidgetState {
             self.defer_style_delivery()?;
         }
         Ok(changed)
-    }
-
-    pub fn legacy_style_defaults(
-        &self,
-    ) -> Result<Option<crate::legacy_style::LegacyStyleDefaults>, WidgetStyleError> {
-        Ok(self.inherited(|widget| widget.inner.styling.legacy_defaults.borrow().clone())?)
-    }
-
-    fn initialize_legacy_style(&self) -> Result<(), WidgetStyleError> {
-        if self.inner.styling.legacy_initialized.get() {
-            return Ok(());
-        }
-        if let Some(defaults) = self.legacy_style_defaults()? {
-            let style = defaults.get_default_style();
-            if self.inner.styling.legacy.borrow().is_none() {
-                self.inner.styling.legacy.replace(Some(style));
-            }
-            self.inner.styling.legacy_initialized.set(true);
-        }
-        Ok(())
-    }
-
-    pub fn bind_legacy_style_defaults(
-        &self,
-        defaults: Option<&crate::legacy_style::LegacyStyleDefaults>,
-    ) -> Result<(), WidgetStyleError> {
-        self.ensure_live()?;
-        let same = match (
-            self.inner.styling.legacy_defaults.borrow().as_ref(),
-            defaults,
-        ) {
-            (None, None) => true,
-            (Some(old), Some(new)) => old.shares_service_with(new),
-            _ => false,
-        };
-        if same {
-            return Ok(());
-        }
-        let previous = self.legacy_style_defaults()?;
-        let replace_default = !self.inner.styling.legacy_initialized.get()
-            || self
-                .inner
-                .styling
-                .legacy
-                .borrow()
-                .as_ref()
-                .is_some_and(|style| {
-                    previous
-                        .as_ref()
-                        .is_some_and(|defaults| defaults.owns_style(style))
-                });
-        self.inner
-            .styling
-            .legacy_defaults
-            .replace(defaults.cloned());
-        if replace_default {
-            let current = self.legacy_style_defaults()?;
-            let initial = current
-                .as_ref()
-                .map(|defaults| defaults.get_default_style());
-            self.inner.styling.legacy_initialized.set(current.is_some());
-            self.inner.styling.legacy.replace(initial);
-        }
-        Ok(())
     }
 
     // Keeps the deferred signals for the next frame validation of this widget.
@@ -2444,38 +1969,9 @@ impl WidgetState {
     }
 
     fn deliver_style_signals(&self) -> Result<(), WidgetStyleError> {
-        let current = self.inner.styling.legacy.borrow().clone();
-        if let Some(style) = current {
-            let is_default = self
-                .legacy_style_defaults()?
-                .is_some_and(|defaults| defaults.owns_style(&style));
-            if !is_default {
-                self.dispatch_style_set(Some(style));
-            }
-        }
         self.inner.class.style_updated(self);
         self.inner.styling.changed.emit(self);
         Ok(())
-    }
-
-    fn dispatch_style_set(&self, current: Option<crate::legacy_style::LegacyStyle>) {
-        self.inner.class.style_set(self, current.as_ref());
-        self.inner.styling.set.emit(&current);
-    }
-
-    pub fn get_style(&self) -> Result<crate::legacy_style::LegacyStyle, WidgetStyleError> {
-        self.ensure_live()?;
-        self.initialize_legacy_style()?;
-        if let Some(style) = self.inner.styling.legacy.borrow().clone() {
-            return Ok(style);
-        }
-        let context = self.get_style_context()?;
-        let style = crate::legacy_style::LegacyStyle::with_context(&context);
-        self.inner.styling.legacy.replace(Some(style.clone()));
-        self.inner.styling.legacy_initialized.set(true);
-        // GTK announces the style it creates here with style-set (probe legacy_style).
-        self.dispatch_style_set(Some(style.clone()));
-        Ok(style)
     }
 
     /// Resolves a stock ID through the Widget style context; unknown IDs return None, known sets
@@ -2515,16 +2011,6 @@ impl WidgetState {
     ) -> Result<Option<Arc<crate::image::ImagePixels>>, WidgetStyleError> {
         self.ensure_style()?;
         self.render_icon_pixbuf(stock_id, size, services)
-    }
-
-    // GTK3 deliberately ignores this deprecated setter; style context providers
-    // and the widget's modifier provider retain independent lifetimes.
-    pub fn set_style(
-        &self,
-        _style: Option<&crate::legacy_style::LegacyStyle>,
-    ) -> Result<(), WidgetStyleError> {
-        self.ensure_live()?;
-        Ok(())
     }
 
     pub fn style_get_property(
@@ -2594,23 +2080,9 @@ impl WidgetState {
         font: Option<&crate::text_attributes::TextFontDescriptionValue>,
     ) -> Result<(), WidgetStyleError> {
         self.ensure_live()?;
-        let needs_dpi = font.is_some_and(|font| {
-            font.is_set(crate::text_attributes::TextAttributeKey::Size)
-                && !font.description.absolute_size
-        });
         let context = self.get_style_context()?;
         context.modifier_properties()?;
-        let mut dpi = crate::style_values::STYLE_FONT_DEFAULT_DPI;
-        if needs_dpi {
-            if let Some(resolution) = self
-                .legacy_style_defaults()?
-                .and_then(|defaults| defaults.font_resolution())
-                .filter(|resolution| resolution.is_finite() && *resolution > 0.0)
-            {
-                dpi = resolution;
-            }
-        }
-        context.set_modifier_font(font, dpi)?;
+        context.set_modifier_font(font, crate::style_values::STYLE_FONT_DEFAULT_DPI)?;
         Ok(())
     }
 
@@ -2697,69 +2169,6 @@ impl WidgetState {
         )?;
         context.invalidate();
         Ok(())
-    }
-
-    pub fn get_modifier_style(&self) -> Result<crate::legacy_style::RcStyle, WidgetStyleError> {
-        self.ensure_live()?;
-        if let Some(style) = self.inner.styling.rc_modifier.borrow().clone() {
-            return Ok(style);
-        }
-        let style = crate::legacy_style::RcStyle::new();
-        *self.inner.styling.rc_modifier.borrow_mut() = Some(style.clone());
-        Ok(style)
-    }
-
-    pub fn modify_style(
-        &self,
-        style: &crate::legacy_style::RcStyle,
-    ) -> Result<(), WidgetStyleError> {
-        self.ensure_live()?;
-        let copy = style
-            .copy()
-            .map_err(|error| WidgetStyleError::RcStyle(error.to_string()))?;
-        self.inner.styling.rc_modifier.replace(Some(copy));
-        Ok(())
-    }
-
-    pub fn modify_text(
-        &self,
-        state: WidgetLegacyState,
-        color: Option<crate::gdk_values::GdkColor>,
-    ) -> Result<(), WidgetStyleError> {
-        self.modify_rc_color(state, color, 2)
-    }
-
-    pub fn modify_base(
-        &self,
-        state: WidgetLegacyState,
-        color: Option<crate::gdk_values::GdkColor>,
-    ) -> Result<(), WidgetStyleError> {
-        self.modify_rc_color(state, color, 3)
-    }
-
-    // component indexes the RcStyle color row: 2 is text, 3 is base.
-    fn modify_rc_color(
-        &self,
-        state: WidgetLegacyState,
-        color: Option<crate::gdk_values::GdkColor>,
-        component: usize,
-    ) -> Result<(), WidgetStyleError> {
-        self.ensure_live()?;
-        let index = match state {
-            WidgetLegacyState::Normal => 0,
-            WidgetLegacyState::Active => 1,
-            WidgetLegacyState::Prelight => 2,
-            WidgetLegacyState::Selected => 3,
-            WidgetLegacyState::Insensitive => 4,
-            _ => return Err(crate::style_values::StyleValueError::InvalidNumber.into()),
-        };
-        let source = self.get_modifier_style()?;
-        let mut data = source.data();
-        data.colors[index][component] = color;
-        source
-            .set_data(data)
-            .map_err(|error| WidgetStyleError::RcStyle(error.to_string()))?;
-        self.modify_style(&source)
     }
 
     pub fn modify_fg(
@@ -2881,16 +2290,8 @@ impl WidgetState {
         Ok(self.inner.styling.changed.connect(callback))
     }
 
-    pub fn connect_style_set(
-        &self,
-        callback: impl Fn(&Option<crate::legacy_style::LegacyStyle>) + 'static,
-    ) -> Result<HandlerId, WidgetStyleError> {
-        self.ensure_live()?;
-        Ok(self.inner.styling.set.connect(callback))
-    }
-
     pub fn disconnect_style(&self, handler: HandlerId) -> bool {
-        self.inner.styling.changed.disconnect(handler) || self.inner.styling.set.disconnect(handler)
+        self.inner.styling.changed.disconnect(handler)
     }
 
     pub fn take_style_error(&self) -> Option<WidgetStyleError> {

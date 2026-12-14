@@ -737,14 +737,6 @@ impl GdkEvent {
         Self::native(window, GdkEventType::FocusChange, payload, device, false)
     }
 
-    // Synthetic configure on a widget window, as windowed widgets send after allocation.
-    pub(crate) fn native_configure(
-        window: &GdkWindow,
-        geometry: GdkRectangle,
-    ) -> Result<Self, GdkWindowError> {
-        let payload = GdkEventPayload::Configure(geometry);
-        Self::native(window, GdkEventType::Configure, payload, None, true)
-    }
 
     pub(crate) fn native_motion(
         window: &GdkWindow,

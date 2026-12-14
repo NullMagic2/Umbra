@@ -479,7 +479,9 @@ impl AgentPanel {
 
     fn refresh_image_status(&mut self) {
         self.clear_images_btn.enable(!self.pending_images.is_empty());
-        let label = if !self.vision_enabled {
+        let label = if !self.vision_enabled && self.model_choice.get_selection().is_none() {
+            "Images: no model selected".to_owned()
+        } else if !self.vision_enabled {
             "Images: unavailable (model does not support vision)".to_owned()
         } else if self.pending_images.is_empty() {
             "Images: ready (click image icon or Ctrl+V to paste)".to_owned()

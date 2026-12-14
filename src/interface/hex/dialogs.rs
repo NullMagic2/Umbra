@@ -1,7 +1,10 @@
 use super::*;
 use crate::settings;
+mod picker;
 mod preferences;
+use picker::Picker;
 use tk::CheckButton;
+use tk::file_chooser::FileChooserAction;
 
 fn field(group: &WidgetBox, name: &str) -> Result<WidgetBox> {
     let line = row();
@@ -25,6 +28,7 @@ impl Ui {
             clipboard: self.clipboard.clipboard.clone(),
             context: self.runtime.context(),
         }))?;
+        picker::entry_menu(&input, &self.window)?;
         add(line, input.clone(), true)?;
         Ok(input)
     }
@@ -168,65 +172,61 @@ impl Ui {
         })
     }
     pub(super) fn path_dialog(&mut self, title: &'static str) -> Result {
-        let (w, root) = self.dialog(title, 670, 174)?;
-        let path = self.folder.join("");
-        let entry = self.entry(&root, &path.to_string_lossy())?;
-        let focus = entry.clone();
-        label(
-            &root,
-            "Enter a path relative to the current folder, or an absolute path.",
-            true,
-        )?;
-        self.footer(
-            &w,
-            &root,
-            if title.starts_with("Save") {
-                "Save"
-            } else {
-                "Open"
-            },
-            move || {
-                let input = entry.get_text()?;
-                if input.trim().is_empty() {
-                    return Err("Enter a path".into());
+        use FileChooserAction::*;
+        let project = Path::new("Project.umbra");
+        let (action, suggested) = match title {
+            "Open folder" => (SelectFolder, None),
+            "Save as" => (
+                Save,
+                self.model.active_document().and_then(|d| d.path.as_deref()),
+            ),
+            "Save project as" => (
+                Save,
+                Some(
+                    self.model
+                        .settings
+                        .active_project_file
+                        .as_deref()
+                        .unwrap_or(project),
+                ),
+            ),
+            _ => (Open, None),
+        };
+        let tx = self.tx.clone();
+        Picker::new(self, &self.window).choose(title, action, suggested, move |path| {
+            let _ = tx.send(Box::new(move |ui| match title {
+                "Open project" if !path.extension().is_some_and(|s| s == "umbra") => {
+                    Err("Choose an .umbra project".into())
                 }
-                Ok(Box::new(move |ui| {
-                    let path = ui.folder.join(input.trim());
-                    match title {
-                        "Open project" if !path.extension().is_some_and(|s| s == "umbra") => {
-                            Err("Choose an .umbra project".into())
-                        }
-                        "Save project as" => {
-                            let path = path.with_extension("umbra");
-                            if path.exists() {
-                                ui.confirm(
-                                    "Replace project?",
-                                    &path.display().to_string(),
-                                    move |ui| Ok(ui.model.save_umbra_project(&path)?),
-                                )
-                            } else {
-                                Ok(ui.model.save_umbra_project(&path)?)
-                            }
-                        }
-                        "Save as" if path.exists() => {
-                            ui.confirm("Replace file?", &path.display().to_string(), move |ui| {
-                                ui.save_as(path)
-                            })
-                        }
-                        "Save as" => ui.save_as(path),
-                        "Attach image" => {
-                            ui.images.push(ImageAttachment::from_file(&path)?);
-                            ui.update_model()?;
-                            Ok(())
-                        }
-                        "Open folder" if !path.is_dir() => Err("Choose a folder".into()),
-                        _ => ui.open(&path),
+                "Save project as" => {
+                    let path = path.with_extension("umbra");
+                    if path.exists() {
+                        ui.confirm("Replace project?", &path.display().to_string(), move |ui| {
+                            Ok(ui.model.save_umbra_project(&path)?)
+                        })
+                    } else {
+                        Ok(ui.model.save_umbra_project(&path)?)
                     }
-                }))
-            },
-        )?;
-        w.set_focus(Some(&OwnedWidget::new(focus)))?;
-        Ok(())
+                }
+                "Save as" if path.exists() => {
+                    ui.confirm("Replace file?", &path.display().to_string(), move |ui| {
+                        ui.save_as(path)
+                    })
+                }
+                "Save as" => ui.save_as(path),
+                "Attach image" => {
+                    let att = ImageAttachment::from_file(&path)?;
+                    let label = att.label.clone();
+                    ui.images.push(att);
+                    ui.update_model()?;
+                    ui.status(&format!("Attached image: {label}"));
+                    Ok(())
+                }
+                "Open folder" if !path.is_dir() => Err("Choose a folder".into()),
+                _ => ui.open(&path),
+            }));
+            Ok(())
+        })
     }
     fn save_as(&mut self, path: PathBuf) -> Result {
         self.model.save_active_as(path)?;
@@ -300,7 +300,7 @@ impl Ui {
         })
     }
     pub(super) fn documents_dialog(&mut self) -> Result {
-        let (w, root) = self.dialog("Documents", 700, 420)?;
+        let (w, root) = self.dialog("Documents", 740, 465)?;
         let kb = &self.model.settings.knowledge_base;
         let url = self.entry(&field(&root, "Chroma URL")?, &kb.chroma_url)?;
         let collection = self.entry(&field(&root, "Collection")?, &kb.collection_name)?;
@@ -309,12 +309,33 @@ impl Ui {
         let key = self.entry(&field(&root, "Embedding API key")?, &kb.embedding_api_key)?;
         key.set_visibility(false);
         let sources = text_view(&self.clipboard, false, true)?;
-        label(
-            &root,
-            "Document files and folders, one path per line",
-            false,
-        )?;
+        let actions = row();
+        label(&actions, "Documents · one path per line", true)?;
         let buf = sources.get_buffer();
+        for (title, action) in [
+            ("Add file", FileChooserAction::Open),
+            ("Add folder", FileChooserAction::SelectFolder),
+        ] {
+            let picker = Picker::new(self, &w);
+            let dest = buf.clone();
+            button(&actions, &format!("{title}…"), move || {
+                let dest = dest.clone();
+                picker.prompt(title, action, move |path| {
+                    let current = dest.text();
+                    let path = path.to_str().ok_or("Invalid document path")?;
+                    if !current.lines().any(|line| line == path) {
+                        let sep = if current.is_empty() || current.ends_with('\n') {
+                            ""
+                        } else {
+                            "\n"
+                        };
+                        dest.insert(dest.end_iter(), &format!("{sep}{path}"))?;
+                    }
+                    Ok(())
+                });
+            })?;
+        }
+        add(&root, actions, false)?;
         buf.set_text(
             &kb.resources
                 .iter()

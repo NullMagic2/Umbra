@@ -27,7 +27,6 @@ pub enum WidgetPropertyValue {
     Alignment(WidgetAlignment),
     Name(Option<Rc<str>>),
     Widget(Option<WidgetState>),
-    Style(Option<crate::legacy_style::LegacyStyle>),
 }
 
 #[derive(Clone)]
@@ -973,17 +972,6 @@ impl WidgetState {
         self.disconnect_notify(handler)
     }
 
-    // Bodies sharing another widget's layout class keep their own notify class closure, run before
-    // blockable observers under the same freeze and dedup authority.
-    pub(crate) fn set_notify_class(
-        &self,
-        callback: Option<Rc<dyn Fn(&WidgetNotifyEvent)>>,
-    ) -> Result<(), WidgetError> {
-        self.ensure_live()?;
-        drop(self.inner.notifications.class.replace(callback));
-        self.inner.notifications.ever_observed.set(true);
-        Ok(())
-    }
 
     pub fn connect_notify(
         &self,
@@ -1203,7 +1191,6 @@ impl WidgetState {
             "hexpand-set" => V::Bool(self.horizontal_expand_set()),
             "vexpand-set" => V::Bool(self.vertical_expand_set()),
             "expand" => V::Bool(self.horizontal_expand() && self.vertical_expand()),
-            "style" => V::Style(self.get_style().ok()),
             _ => return None,
         })
     }
@@ -1353,10 +1340,6 @@ impl WidgetState {
                 }
             }
             ("parent", V::Widget(Some(parent))) => self.add_to_container(parent)?,
-            // gtk_widget_set_style ignores the value; GObject still notifies the property.
-            ("style", V::Style(value)) => self
-                .set_style(value.as_ref())
-                .map_err(|_| WidgetPropertyError::Widget(WidgetError::Destroyed))?,
             ("composite-child" | "scale-factor", _) => {
                 return Err(WidgetPropertyError::ReadOnly);
             }
@@ -1694,15 +1677,6 @@ impl WidgetState {
         }
     }
 
-    pub(crate) fn set_action_activation_guard(&self, guard: Rc<dyn Fn() -> bool>) {
-        let old = self
-            .inner
-            .action_binding
-            .borrow_mut()
-            .activation_guard
-            .replace(guard);
-        drop(old);
-    }
 
     pub(crate) fn action_presentation(
         &self,

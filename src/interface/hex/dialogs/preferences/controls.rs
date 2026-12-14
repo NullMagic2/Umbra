@@ -49,11 +49,10 @@ pub(super) fn populate(
         b.connect_clicked(move |_| {
             for (j, row) in weak.iter().enumerate() {
                 if let Some(row) = row.upgrade() {
-                    let _ = row.widget().set_name(Some(if j == i {
-                        "listSelected"
-                    } else {
-                        "listRow"
-                    }));
+                    let target = if j == i { "listSelected" } else { "listRow" };
+                    if row.widget().name().as_deref() != Some(target) {
+                        let _ = row.widget().set_name(Some(target));
+                    }
                 }
             }
             change(i);

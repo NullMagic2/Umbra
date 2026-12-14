@@ -284,12 +284,7 @@ fn normalize_embeddings_url(base_url: &str) -> String {
 }
 
 fn truncate_str(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_owned()
-    } else {
-        let end = s.char_indices().nth(max).map(|(i, _)| i).unwrap_or(s.len());
-        format!("{}…", &s[..end])
-    }
+    crate::util::truncate_ellipsis(s, max)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

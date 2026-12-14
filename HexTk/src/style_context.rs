@@ -14,7 +14,6 @@ use crate::color::ProfiledColor;
 use crate::css::{
     CssBackgroundImage, CssBackgroundPaintStyle, CssComputedStyle, CssError, CssNode,
     CssPropertyOverride, CssSiblingPosition, CssState, CssStylesheet, button_relief_node,
-    resolve_css_scoped_with_overrides,
 };
 use crate::identity::OwnerId;
 use crate::signal::{HandlerId, Signal};
@@ -735,6 +734,7 @@ impl StyleContext {
 
     /// Junction sides are paint input only: GTK emits no "changed" for them.
     pub fn set_junction_sides(&self, sides: StyleJunctionSides) {
+        self.forget_traversal();
         self.inner.state.borrow_mut().junction_sides = sides;
     }
 
@@ -983,6 +983,7 @@ impl StyleContext {
             .modifier
             .as_ref()
             .is_some_and(|modifier| modifier.provider == id);
+        self.forget_traversal();
         let removed = {
             let mut state = self.inner.state.borrow_mut();
             let index = state
@@ -1040,6 +1041,7 @@ impl StyleContext {
     /// Terminal local context destruction: providers stop being observed and observers see
     /// Destroyed once, whether it came from here or from the widget.
     pub fn destroy(&self) {
+        self.forget_traversal();
         let already_destroyed = {
             let mut state = self.inner.state.borrow_mut();
             state.providers.iter_mut().for_each(StyleProvider::freeze);
@@ -1081,12 +1083,97 @@ impl StyleContext {
         &self,
         parent: Option<StyleCapture>,
     ) -> Result<StyleCapture, StyleContextError> {
+        self.synchronize_owner()?;
+        let parent = match parent {
+            Some(parent) => Some(StylePath::from(parent)),
+            None => self.traversal_parent_path(),
+        };
+        StyleCapture::resolve(self, StyleCapture::path(self, parent)?)
+    }
+
+    /// While the result lives, captures of this context's children continue from its path.
+    pub(crate) fn enter_children(&self) -> StyleTraversal {
+        TRAVERSAL.with(|stack| {
+            stack.borrow_mut().push(TraversalEntry {
+                context: self.id(),
+                path: None,
+                font: None,
+            })
+        });
+        StyleTraversal(())
+    }
+
+    // The path of this context's parent when that parent is traversing its children.
+    fn traversal_parent_path(&self) -> Option<StylePath> {
+        let parent = self.get_parent()?;
+        let id = parent.id();
+        let known = TRAVERSAL.with(|stack| {
+            let stack = stack.borrow();
+            stack
+                .iter()
+                .rev()
+                .find(|entry| entry.context == id)
+                .map(|entry| entry.path.clone())
+        })?;
+        if let Some(path) = known {
+            return Some((*path).clone());
+        }
+        let path = Rc::new(parent.style_path().ok()?);
+        Self::with_traversal(id, |entry| entry.path = Some(path.clone()));
+        Some((*path).clone())
+    }
+
+    fn with_traversal<T>(
+        id: StyleContextId,
+        visit: impl FnOnce(&mut TraversalEntry) -> T,
+    ) -> Option<T> {
+        TRAVERSAL.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            stack
+                .iter_mut()
+                .rev()
+                .find(|entry| entry.context == id)
+                .map(visit)
+        })
+    }
+
+    // This context changed: the paths it is part of are no longer the ones children would
+    // build.
+    fn forget_traversal(&self) {
+        let id = self.id();
+        TRAVERSAL.with(|stack| {
+            for entry in stack.borrow_mut().iter_mut() {
+                let stale = entry.path.as_ref().is_some_and(|path| {
+                    path.contexts.iter().any(|context| context.id() == id)
+                });
+                if stale {
+                    entry.path = None;
+                    entry.font = None;
+                }
+            }
+        });
+    }
+
+    // Every change of the services goes through here.
+    fn services_mut(&self) -> std::cell::RefMut<'_, StyleContextServices> {
+        self.forget_traversal();
+        self.inner.services.borrow_mut()
+    }
+
+    fn synchronize_owner(&self) -> Result<(), StyleContextError> {
         if let Some(widget) = self.widget().filter(|widget| !widget.is_destroyed()) {
             widget
                 .synchronize_owned_style(self)
                 .map_err(|_| StyleContextError::SourceMismatch)?;
         }
-        StyleCapture::new(self, parent)
+        Ok(())
+    }
+
+    // What a capture of a child takes from this context. A child needs its
+    // ancestors' nodes, sheets and inputs, never their computed styles.
+    fn style_path(&self) -> Result<StylePath, StyleContextError> {
+        self.synchronize_owner()?;
+        StyleCapture::path(self, self.traversal_parent_path())
     }
 
     // Named saved nodes copy the current declaration but stay children of the original root.
@@ -1139,6 +1226,7 @@ impl StyleContext {
             change(&mut state);
             state.saved.len()
         };
+        self.forget_traversal();
         self.deliver(cause, saved_depth);
     }
 
@@ -1163,6 +1251,7 @@ impl StyleContext {
     }
 
     fn widget_changed(&self, cause: StyleChangeCause) {
+        self.forget_traversal();
         let saved_depth = {
             let mut state = self.inner.state.borrow_mut();
             if state.destroyed {
@@ -1193,20 +1282,30 @@ impl StyleContext {
             .transpose()
     }
 
-    // Sibling nodes and position of this context's widget inside its container's CSS order.
+    // Sibling position (and optionally full sibling nodes) of this context's widget in CSS order.
     fn css_siblings(
         &self,
-    ) -> Result<Option<(Vec<CssNode>, CssSiblingPosition)>, StyleContextError> {
+        mode: CssSiblingsMode,
+    ) -> Result<Option<CssSiblingData>, StyleContextError> {
+        if mode == CssSiblingsMode::None {
+            return Ok(None);
+        }
         let Some(widget) = self.widget().filter(|widget| !widget.is_destroyed()) else {
             return Ok(None);
         };
         let Some(parent) = widget.checked_container_parent()? else {
             return Ok(None);
         };
-        let (nodes, position) = if let Some(owner) = parent.css_order_owner() {
-            let observation = owner.observe(Some(&widget))?;
-            (observation.nodes, observation.position)
-        } else if let Some(owner) = parent.paned_style_owner() {
+        if mode == CssSiblingsMode::PositionOnly
+            && let Some(owner) = parent.box_style_owner()
+        {
+            return match owner.css_child_position(&widget) {
+                Ok(position) => Ok(Some(CssSiblingData::PositionOnly(position))),
+                Err(crate::widget_box::WidgetBoxError::MissingChild) => Ok(None),
+                Err(_) => Err(StyleContextError::SourceMismatch),
+            };
+        }
+        let (nodes, position) = if let Some(owner) = parent.paned_style_owner() {
             let observation = owner
                 .css_child_observation(&widget)
                 .map_err(|_| StyleContextError::SourceMismatch)?;
@@ -1226,22 +1325,40 @@ impl StyleContext {
         } else {
             return Ok(None);
         };
-        Ok(position.map(|position| (nodes, position)))
+        Ok(position.map(|position| CssSiblingData::Full(nodes, position)))
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum CssSiblingsMode {
+    None,
+    PositionOnly,
+    Full,
+}
+
+enum CssSiblingData {
+    PositionOnly(CssSiblingPosition),
+    Full(Vec<CssNode>, CssSiblingPosition),
 }
 
 fn apply_siblings(
     node: &mut CssNode,
-    siblings: Option<(Vec<CssNode>, CssSiblingPosition)>,
+    siblings: Option<CssSiblingData>,
 ) -> Result<(), StyleContextError> {
-    let Some((nodes, position)) = siblings else {
-        return Ok(());
-    };
-    if nodes.len() != position.count() as usize {
-        return Err(StyleContextError::SourceMismatch);
+    match siblings {
+        None => Ok(()),
+        Some(CssSiblingData::PositionOnly(position)) => {
+            node.set_sibling_position(Some(position));
+            Ok(())
+        }
+        Some(CssSiblingData::Full(nodes, position)) => {
+            if nodes.len() != position.count() as usize {
+                return Err(StyleContextError::SourceMismatch);
+            }
+            node.set_owned_siblings(nodes, position.index() as usize)?;
+            Ok(())
+        }
     }
-    node.set_owned_siblings(nodes, position.index() as usize)?;
-    Ok(())
 }
 
 // Property queries resolve through a capture; temporary states notify no observers.
@@ -1630,6 +1747,7 @@ pub struct StyleCapture {
     style_inputs: Vec<crate::css::CssStyleInputs>,
     style_owner_node: usize,
     sources: Vec<(crate::css::WeakCssProvider, u64)>,
+    siblings_mode: CssSiblingsMode,
     computed: CssComputedStyle,
 }
 
@@ -1675,23 +1793,81 @@ impl StyleValidationSnapshot {
     }
 }
 
+fn joined<T>(mut front: Vec<T>, mut back: Vec<T>) -> Vec<T> {
+    front.append(&mut back);
+    front
+}
+
+thread_local! {
+    // Outermost first: the contexts of the widgets now measuring, placing or drawing their
+    // children, each with its path once a child asked for it. A child continues from its
+    // parent's entry instead of walking every ancestor again.
+    static TRAVERSAL: RefCell<Vec<TraversalEntry>> = const { RefCell::new(Vec::new()) };
+}
+
+struct TraversalEntry {
+    context: StyleContextId,
+    path: Option<Rc<StylePath>>,
+    // The font a child's resolution starts from and what it is after this context's level.
+    font: Option<[crate::style_values::StyleFontValue; 2]>,
+}
+
+/// Held by a widget while it measures, places or draws its children.
+pub(crate) struct StyleTraversal(());
+
+impl Drop for StyleTraversal {
+    fn drop(&mut self) {
+        TRAVERSAL.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
+// A capture before its style is computed.
+#[derive(Clone)]
+struct StylePath {
+    contexts: Vec<StyleContext>,
+    nodes: Vec<CssNode>,
+    scopes: Vec<Vec<Arc<CssStylesheet>>>,
+    modifiers: Vec<Option<StyleModifierCapture>>,
+    style_inputs: Vec<crate::css::CssStyleInputs>,
+    sources: Vec<(crate::css::WeakCssProvider, u64)>,
+    siblings_mode: CssSiblingsMode,
+}
+
+impl From<StyleCapture> for StylePath {
+    fn from(capture: StyleCapture) -> Self {
+        Self {
+            contexts: capture.contexts,
+            nodes: capture.nodes,
+            scopes: capture.scopes,
+            modifiers: capture.modifiers,
+            style_inputs: capture.style_inputs,
+            sources: capture.sources,
+            siblings_mode: capture.siblings_mode,
+        }
+    }
+}
+
 impl StyleCapture {
-    fn new(leaf: &StyleContext, parent: Option<StyleCapture>) -> Result<Self, StyleContextError> {
+    fn path(leaf: &StyleContext, parent: Option<StylePath>) -> Result<StylePath, StyleContextError> {
         let standalone = leaf.inner.standalone_owner.borrow().is_some()
             || leaf.inner.state.borrow().path.is_some();
         if standalone {
-            return Self::new_standalone(leaf, parent);
+            return Self::standalone_path(leaf, parent);
         }
+        let siblings_mode = leaf.siblings_mode();
         // Font resolution walks from root to leaf. Extend the capture it just
         // made instead of rebuilding all ancestor nodes at every level. Saved
         // nodes and standalone paths use different rules as ancestors.
         let parent = parent.filter(|capture| {
-            capture.contexts.last().is_some_and(|last| {
-                leaf.get_parent().is_some_and(|actual| actual.id() == last.id())
-                    && last.inner.state.borrow().saved.is_empty()
-                    && last.inner.state.borrow().path.is_none()
-                    && last.inner.standalone_owner.borrow().is_none()
-            })
+            capture.siblings_mode >= siblings_mode
+                && capture.contexts.last().is_some_and(|last| {
+                    leaf.get_parent().is_some_and(|actual| actual.id() == last.id())
+                        && last.inner.state.borrow().saved.is_empty()
+                        && last.inner.state.borrow().path.is_none()
+                        && last.inner.standalone_owner.borrow().is_none()
+                })
         });
         let (contexts, mut nodes, mut scopes, mut style_inputs, mut modifiers, mut sources) =
             if let Some(mut parent) = parent {
@@ -1709,7 +1885,7 @@ impl StyleCapture {
         for context in &contexts[nodes.len()..] {
             let defaults = context.style_inputs(context.get_state())?;
             let providers = context.provider_sheets();
-            let siblings = context.css_siblings()?;
+            let siblings = context.css_siblings(siblings_mode)?;
             let relief = context.derived_relief()?;
             sources.extend(context.css_sources());
             let state = context.inner.state.borrow();
@@ -1746,25 +1922,35 @@ impl StyleCapture {
             style_inputs.push(defaults);
             scopes.push(providers);
         }
-        Self::resolve(leaf, contexts, nodes, scopes, modifiers, style_inputs, sources)
+        Ok(StylePath {
+            contexts,
+            nodes,
+            scopes,
+            modifiers,
+            style_inputs,
+            sources,
+            siblings_mode,
+        })
     }
 
-    fn new_standalone(
+    fn standalone_path(
         leaf: &StyleContext,
-        known_parent: Option<StyleCapture>,
-    ) -> Result<Self, StyleContextError> {
-        let siblings = leaf.css_siblings()?;
+        known_parent: Option<StylePath>,
+    ) -> Result<StylePath, StyleContextError> {
+        let siblings_mode = leaf.siblings_mode();
+        let siblings = leaf.css_siblings(siblings_mode)?;
         let relief = leaf.derived_relief()?;
         let parent = match leaf.get_parent() {
             Some(parent) => Some(
                 match known_parent.filter(|known| {
-                    known
-                        .contexts
-                        .last()
-                        .is_some_and(|last| last.id() == parent.id())
+                    known.siblings_mode >= siblings_mode
+                        && known
+                            .contexts
+                            .last()
+                            .is_some_and(|last| last.id() == parent.id())
                 }) {
                     Some(known) => known,
-                    None => parent.capture()?,
+                    None => parent.style_path()?,
                 },
             ),
             None => None,
@@ -1834,25 +2020,35 @@ impl StyleCapture {
         if let Some(parent) = parent {
             contexts = parent.contexts;
             sources = parent.sources;
-            nodes.splice(..0, parent.nodes);
-            scopes.splice(..0, parent.scopes);
-            modifiers.splice(..0, parent.modifiers);
-            style_inputs.splice(..0, parent.style_inputs);
+            // The parent's vectors take this context's entries at their end.
+            nodes = joined(parent.nodes, nodes);
+            scopes = joined(parent.scopes, scopes);
+            modifiers = joined(parent.modifiers, modifiers);
+            style_inputs = joined(parent.style_inputs, style_inputs);
         }
         contexts.push(leaf.clone());
         sources.extend(leaf.css_sources());
-        Self::resolve(leaf, contexts, nodes, scopes, modifiers, style_inputs, sources)
+        Ok(StylePath {
+            contexts,
+            nodes,
+            scopes,
+            modifiers,
+            style_inputs,
+            sources,
+            siblings_mode,
+        })
     }
 
-    fn resolve(
-        leaf: &StyleContext,
-        contexts: Vec<StyleContext>,
-        nodes: Vec<CssNode>,
-        scopes: Vec<Vec<Arc<CssStylesheet>>>,
-        modifiers: Vec<Option<StyleModifierCapture>>,
-        style_inputs: Vec<crate::css::CssStyleInputs>,
-        sources: Vec<(crate::css::WeakCssProvider, u64)>,
-    ) -> Result<Self, StyleContextError> {
+    fn resolve(leaf: &StyleContext, path: StylePath) -> Result<Self, StyleContextError> {
+        let StylePath {
+            contexts,
+            nodes,
+            scopes,
+            modifiers,
+            style_inputs,
+            sources,
+            siblings_mode,
+        } = path;
         let values = leaf.style_properties();
         let computed = memoized_style(
             Some(leaf),
@@ -1872,6 +2068,7 @@ impl StyleCapture {
             scopes,
             style_inputs,
             sources,
+            siblings_mode,
             computed,
         };
         if capture.computed.background_image.is_some() {
@@ -2108,13 +2305,14 @@ impl StyleCapture {
             scopes.last_mut()?.push(Arc::new(sheet));
             let mut modifiers = self.modifiers.clone();
             modifiers.last_mut()?.take();
-            let computed = compute_style_with_modifiers(
+            let (computed, _) = compute_style_with_modifiers(
                 &scopes,
                 &self.nodes,
                 &modifiers,
                 &self.style_inputs,
                 &self.values,
                 flags,
+                None,
             )
             .ok()?;
             styles.push((offset, computed, properties));
@@ -2264,86 +2462,6 @@ impl Drop for StyleWatch {
     }
 }
 
-/// Private named CSS child node under one context; it follows the parent widget's state flags
-/// and notifies when any context on the parent path changes.
-pub(crate) struct StyleChild(Rc<StyleChildInner>);
-
-struct StyleChildInner {
-    parent: StyleContext,
-    name: String,
-    classes: Vec<String>,
-    flags: Cell<WidgetPathState>,
-    watch: RefCell<Option<StyleWatch>>,
-    changed: Signal<()>,
-}
-
-impl StyleContext {
-    pub(crate) fn named_child(
-        &self,
-        name: &str,
-        classes: &[&str],
-        flags: WidgetPathState,
-    ) -> Result<StyleChild, StyleContextError> {
-        CssNode::new(name, None, classes, flags.css_state())?;
-        let child = StyleChild(Rc::new(StyleChildInner {
-            parent: self.clone(),
-            name: name.to_owned(),
-            classes: classes.iter().map(|class| (*class).to_owned()).collect(),
-            flags: Cell::new(flags),
-            watch: RefCell::new(None),
-            changed: Signal::new(),
-        }));
-        let weak = Rc::downgrade(&child.0);
-        let watch = self.watch_path(move |_| {
-            if let Some(inner) = weak.upgrade() {
-                StyleChild(inner).parent_changed();
-            }
-        });
-        *child.0.watch.borrow_mut() = Some(watch);
-        Ok(child)
-    }
-}
-
-impl StyleChild {
-    // Follows the parent widget's current state flags.
-    fn synchronize_flags(&self) {
-        let flags =
-            self.0.parent.widget().and_then(|widget| {
-                WidgetPathState::from_bits(widget.get_state_flags().bits()).ok()
-            });
-        if let Some(flags) = flags {
-            self.0.flags.set(flags);
-        }
-    }
-
-    fn parent_changed(&self) {
-        self.synchronize_flags();
-        self.0.changed.emit(&());
-    }
-
-    pub(crate) fn connect_changed(&self, callback: impl Fn(&()) + 'static) -> HandlerId {
-        self.0.changed.connect(callback)
-    }
-
-    pub(crate) fn disconnect_changed(&self, handler: HandlerId) {
-        self.0.changed.disconnect(handler);
-    }
-
-    /// Stops following the parent path.
-    pub(crate) fn detach(&self) {
-        drop(self.0.watch.borrow_mut().take());
-    }
-
-    pub(crate) fn capture(&self) -> Result<StyleCapture, StyleContextError> {
-        self.synchronize_flags();
-        let classes: Vec<&str> = self.0.classes.iter().map(String::as_str).collect();
-        self.0
-            .parent
-            .capture()?
-            .child(&self.0.name, &classes, self.0.flags.get())
-    }
-}
-
 #[derive(Clone)]
 struct StyleModifierSource {
     provider: StyleProviderId,
@@ -2409,7 +2527,10 @@ struct StyleComputeEntry {
     modifiers: Vec<Option<(usize, WidgetPathState, Option<f64>)>>,
     style_inputs: Vec<crate::css::CssStyleInputs>,
     flags: WidgetPathState,
-    computed: CssComputedStyle,
+    // Shared, so that reordering the entries moves pointers and not whole styles.
+    computed: Rc<CssComputedStyle>,
+    // The pure cascade behind `computed`: a child's cascade continues from it.
+    cascade: Rc<crate::css::CssCascade>,
 }
 
 fn modifier_key(
@@ -2434,8 +2555,18 @@ impl StyleComputeEntry {
         style_inputs: &[crate::css::CssStyleInputs],
         flags: WidgetPathState,
     ) -> bool {
-        self.flags == flags
-            && self.scopes.len() == scopes.len()
+        self.flags == flags && self.matches_inputs(scopes, nodes, modifiers, style_inputs)
+    }
+
+    // The inputs of the cascade alone: the state only selects legacy values afterwards.
+    fn matches_inputs(
+        &self,
+        scopes: &[Vec<Arc<CssStylesheet>>],
+        nodes: &[CssNode],
+        modifiers: &[Option<StyleModifierCapture>],
+        style_inputs: &[crate::css::CssStyleInputs],
+    ) -> bool {
+        self.scopes.len() == scopes.len()
             && self.scopes.iter().zip(scopes).all(|(known, scope)| {
                 known.len() == scope.len()
                     && known
@@ -2459,15 +2590,16 @@ fn memoized_style(
     values: &StyleProperties,
     flags: WidgetPathState,
 ) -> Result<CssComputedStyle, StyleContextError> {
-    let compute =
-        || compute_style_with_modifiers(scopes, nodes, modifiers, style_inputs, values, flags);
+    let compute = |resume: Option<&crate::css::CssCascade>| {
+        compute_style_with_modifiers(scopes, nodes, modifiers, style_inputs, values, flags, resume)
+    };
     let remembered = values.is_empty()
         && modifiers
             .iter()
             .flatten()
             .all(|modifier| modifier.values.is_empty());
     let Some(leaf) = leaf.filter(|_| remembered) else {
-        return compute();
+        return Ok(compute(None)?.0);
     };
     {
         let mut memo = leaf.inner.computed_memo.borrow_mut();
@@ -2478,10 +2610,26 @@ fn memoized_style(
             if index != 0 {
                 memo[..=index].rotate_right(1);
             }
-            return Ok(memo[0].computed.clone());
+            return Ok((*memo[0].computed).clone());
         }
     }
-    let computed = compute()?;
+    // The parent's own style was resolved from a prefix of these inputs: continue from there.
+    let resume = leaf.get_parent().and_then(|parent| {
+        let memo = parent.inner.computed_memo.borrow();
+        memo.iter()
+            .find(|entry| {
+                let depth = entry.cascade.depth();
+                depth < nodes.len()
+                    && entry.matches_inputs(
+                        &scopes[..depth],
+                        &nodes[..depth],
+                        &modifiers[..depth],
+                        &style_inputs[..depth],
+                    )
+            })
+            .map(|entry| entry.cascade.clone())
+    });
+    let (computed, cascade) = compute(resume.as_deref())?;
     let mut memo = leaf.inner.computed_memo.borrow_mut();
     memo.truncate(STYLE_COMPUTE_MEMO_ENTRIES - 1);
     memo.insert(
@@ -2492,7 +2640,8 @@ fn memoized_style(
             modifiers: modifier_key(modifiers),
             style_inputs: style_inputs.to_vec(),
             flags,
-            computed: computed.clone(),
+            computed: Rc::new(computed.clone()),
+            cascade: Rc::new(cascade),
         },
     );
     Ok(computed)
@@ -2505,7 +2654,8 @@ fn compute_style_with_modifiers(
     style_inputs: &[crate::css::CssStyleInputs],
     values: &StyleProperties,
     flags: WidgetPathState,
-) -> Result<CssComputedStyle, StyleContextError> {
+    resume: Option<&crate::css::CssCascade>,
+) -> Result<(CssComputedStyle, crate::css::CssCascade), StyleContextError> {
     let borrowed = borrow_scopes(scopes);
     let scopes: Vec<&[&CssStylesheet]> = borrowed.iter().map(Vec::as_slice).collect();
     let overrides = modifiers
@@ -2517,7 +2667,14 @@ fn compute_style_with_modifiers(
                 .transpose()
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let mut computed = resolve_css_scoped_with_overrides(&scopes, &overrides, style_inputs, nodes)?;
+    let cascade = crate::css::resolve_css_scoped_resuming(
+        &scopes,
+        &overrides,
+        style_inputs,
+        nodes,
+        resume,
+    )?;
+    let mut computed = cascade.computed().clone();
     let modifier = overrides.last().and_then(Option::as_ref);
     let locked = crate::style_values::StyleValueOverrides {
         foreground: modifier
@@ -2569,7 +2726,7 @@ fn compute_style_with_modifiers(
             legacy.font_size = computed.font_size;
         }
     }
-    Ok(legacy)
+    Ok((legacy, cascade))
 }
 
 struct StyleContextServices {
@@ -2907,7 +3064,7 @@ impl StyleContext {
             environment.register(self);
         }
         {
-            let mut services = self.inner.services.borrow_mut();
+            let mut services = self.services_mut();
             services.screen = screen.cloned();
             services.environment = environment.cloned();
         }
@@ -2924,6 +3081,60 @@ impl StyleContext {
     /// The style environment whose screen providers this context resolves, if bound.
     pub fn get_style_environment(&self) -> Option<StyleEnvironment> {
         self.inner.services.borrow().environment.clone()
+    }
+
+    fn any_sheet(&self, mut predicate: impl FnMut(&CssStylesheet) -> bool) -> bool {
+        let mut current = Some(self.clone());
+        while let Some(context) = current {
+            {
+                let services = context.inner.services.borrow();
+                if let (Some(screen), Some(environment)) = (&services.screen, &services.environment)
+                {
+                    if predicate(&environment.0.defaults) {
+                        return true;
+                    }
+                    let providers = environment.0.providers.borrow();
+                    if providers
+                        .iter()
+                        .filter(|entry| &entry.screen == screen)
+                        .any(|entry| predicate(&entry.provider.sheet()))
+                    {
+                        return true;
+                    }
+                }
+            }
+            if context
+                .inner
+                .state
+                .borrow()
+                .providers
+                .iter()
+                .any(|provider| predicate(&provider.sheet()))
+            {
+                return true;
+            }
+            current = context.get_parent();
+        }
+        false
+    }
+
+    pub(crate) fn may_use_css_opacity(&self) -> bool {
+        self.any_sheet(CssStylesheet::uses_opacity)
+    }
+
+    fn siblings_mode(&self) -> CssSiblingsMode {
+        let mut mode = CssSiblingsMode::None;
+        let _ = self.any_sheet(|sheet| {
+            if sheet.uses_sibling_nodes() {
+                mode = CssSiblingsMode::Full;
+                return true;
+            }
+            if sheet.uses_sibling_position() {
+                mode = CssSiblingsMode::PositionOnly;
+            }
+            false
+        });
+        mode
     }
 
     fn screen_providers(&self) -> Vec<Arc<CssStylesheet>> {
@@ -2978,7 +3189,7 @@ impl StyleContext {
             capture.keyframe_styles(name)
         });
         let (running, ticking) = {
-            let mut services = self.inner.services.borrow_mut();
+            let mut services = self.services_mut();
             services.animators.insert(node.to_owned(), animator);
             (
                 services
@@ -2999,9 +3210,9 @@ impl StyleContext {
                 });
             let tick = StyleAnimationTick { clock, handler };
             let _ = tick.clock.begin_updating();
-            self.inner.services.borrow_mut().animation_tick = Some(tick);
+            self.services_mut().animation_tick = Some(tick);
         } else if !running && ticking {
-            let retired = self.inner.services.borrow_mut().animation_tick.take();
+            let retired = self.services_mut().animation_tick.take();
             drop(retired);
         }
         capture.computed = shown;
@@ -3018,7 +3229,7 @@ impl StyleContext {
             return;
         }
         let (retired, tick) = {
-            let mut services = self.inner.services.borrow_mut();
+            let mut services = self.services_mut();
             let tick = services.animation_tick.take();
             (std::mem::replace(&mut services.clock, clock.cloned()), tick)
         };
@@ -3030,7 +3241,7 @@ impl StyleContext {
     // Terminal widget teardown retires only its clock service without sending invalidations.
     pub(crate) fn retire_widget_frame_clock(&self) {
         let (retired, tick) = {
-            let mut services = self.inner.services.borrow_mut();
+            let mut services = self.services_mut();
             (services.clock.take(), services.animation_tick.take())
         };
         drop(tick);
@@ -3053,7 +3264,7 @@ impl StyleContext {
 
     pub fn set_style_properties(&self, properties: &StyleProperties) {
         let retired = std::mem::replace(
-            &mut self.inner.services.borrow_mut().values,
+            &mut self.services_mut().values,
             properties.clone(),
         );
         drop(retired);
@@ -3071,7 +3282,7 @@ impl StyleContext {
             crate::style_values::StylePropertyRegistry::with_paint_properties(),
         );
         let provider = StyleProviderId(OwnerId::new());
-        self.inner.services.borrow_mut().modifier = Some(StyleModifierSource {
+        self.services_mut().modifier = Some(StyleModifierSource {
             provider,
             sheet: sheet.clone(),
             values: values.clone(),
@@ -3169,7 +3380,7 @@ impl StyleContext {
                     .unset_property(property, WidgetPathState::NORMAL)
                     .map_err(unsupported)?;
             }
-            self.inner.services.borrow_mut().legacy_cursor_colors[index] = color;
+            self.services_mut().legacy_cursor_colors[index] = color;
             self.invalidate();
         }
         Ok(())
@@ -3375,7 +3586,7 @@ impl StyleContext {
                 handler,
             }
         });
-        let retired = std::mem::replace(&mut self.inner.services.borrow_mut().settings, next);
+        let retired = std::mem::replace(&mut self.services_mut().settings, next);
         drop(retired);
         self.font_source_changed();
     }
@@ -3401,7 +3612,7 @@ impl StyleContext {
                 handler,
             }
         });
-        let retired = std::mem::replace(&mut self.inner.services.borrow_mut().text_screen, next);
+        let retired = std::mem::replace(&mut self.services_mut().text_screen, next);
         drop(retired);
         self.font_source_changed();
     }
@@ -3481,7 +3692,7 @@ impl StyleContext {
                                         )
                                     }),
                             };
-                            self.inner.services.borrow_mut().font_name =
+                            self.services_mut().font_name =
                                 Some((name, parsed.clone()));
                             parsed
                         }
@@ -3531,7 +3742,7 @@ impl StyleContext {
     }
 
     pub fn set_base_font(&self, font: Option<&crate::text_attributes::TextFontDescription>) {
-        self.inner.services.borrow_mut().font = font.cloned();
+        self.services_mut().font = font.cloned();
         self.invalidate();
     }
 
@@ -3561,7 +3772,7 @@ impl StyleContext {
         }
         .map_err(unsupported)?;
         if updates_size {
-            if let Some(modifier) = &mut self.inner.services.borrow_mut().modifier {
+            if let Some(modifier) = &mut self.services_mut().modifier {
                 modifier.font_size = size;
             }
         }
@@ -3631,9 +3842,85 @@ impl StyleContext {
             }),
             fields: std::collections::BTreeSet::new(),
         };
+        // Nodes a context owns in a capture where it is the leaf.
+        let owned = |context: &Self| {
+            let state = context.inner.state.borrow();
+            let path_nodes = if state.widget_path {
+                1
+            } else {
+                state.path.as_ref().map_or(1, |path| path.length().max(1))
+            };
+            path_nodes + usize::from(!state.saved.is_empty())
+        };
+        // One capture of this context holds each ancestor's nodes, sheets and
+        // inputs as that ancestor's own capture would, so the ancestors need
+        // none of their own. The exception is a context without a private path
+        // below one that has a path or saved nodes: it rebuilds those ancestors
+        // as plain nodes, and such chains are captured level by level.
+        let mut nested = false;
+        let consistent = contexts.iter().rev().all(|context| {
+            let state = context.inner.state.borrow();
+            let standalone =
+                context.inner.standalone_owner.borrow().is_some() || state.path.is_some();
+            let fits = standalone || !nested;
+            nested |= standalone || !state.saved.is_empty();
+            fits
+        });
+        let mut shared = None;
+        // An ancestor traversing its children; the parent brought those above it up to date.
+        let handed = |ancestor: usize, visit: &mut dyn FnMut(&mut TraversalEntry)| {
+            contexts
+                .get(ancestor)
+                .and_then(|context| Self::with_traversal(context.id(), |entry| visit(entry)))
+        };
+        if consistent {
+            if handed(1, &mut |_| ()).is_none() {
+                for context in contexts.iter().skip(1).rev() {
+                    context.synchronize_owner()?;
+                }
+            }
+            let own = self.capture()?;
+            // Synchronizing can move a context under another parent.
+            if own.nodes.len() == contexts.iter().map(owned).sum::<usize>()
+                && own
+                    .contexts
+                    .iter()
+                    .map(Self::id)
+                    .eq(contexts.iter().rev().map(Self::id))
+            {
+                shared = Some(own);
+            }
+        }
+        let mut consumed = 0;
+        // With one shared capture the levels down to an ancestor give the same font to all
+        // below it: continue from the nearest ancestor one was resolved through.
+        let start = font.clone();
+        let mut resolved = 0;
+        if shared.is_some() {
+            for ancestor in 1..contexts.len() {
+                let mut known = None;
+                handed(ancestor, &mut |entry| {
+                    known = entry
+                        .font
+                        .as_ref()
+                        .filter(|_| entry.path.is_some())
+                        .filter(|font| font[0] == start)
+                        .map(|font| font[1].clone());
+                });
+                if let Some(known) = known {
+                    font = known;
+                    resolved = contexts.len() - ancestor;
+                    consumed = contexts[ancestor..].iter().map(owned).sum();
+                    break;
+                }
+            }
+        }
         // Root first: each context's capture extends the one taken of its parent just before.
         let mut previous: Option<StyleCapture> = None;
-        for context in contexts.iter().rev() {
+        // The path down to the current level. Levels of one shared capture add their own
+        // nodes to it; only the last node differs from the capture, and only for its level.
+        let mut nodes: Vec<CssNode> = Vec::new();
+        for (level, context) in contexts.iter().rev().enumerate().skip(resolved) {
             let flags = if context.id() == self.id() {
                 state
             } else {
@@ -3646,20 +3933,32 @@ impl StyleContext {
                 Some(StyleValue::Font(font)) => Some(font),
                 _ => None,
             };
-            let local = context.capture_after(previous.take())?;
-            let mut nodes = local.nodes.clone();
+            let stepped = match shared {
+                Some(_) => None,
+                None => Some(context.capture_after(previous.take())?),
+            };
+            let local = stepped
+                .as_ref()
+                .or(shared.as_ref())
+                .ok_or(StyleContextError::SourceMismatch)?;
+            let owned_nodes = owned(context);
+            // In the shared capture this context's nodes follow its ancestors'.
+            let length = if stepped.is_none() {
+                consumed + owned_nodes
+            } else {
+                local.nodes.len()
+            };
+            consumed = length;
+            if stepped.is_some() {
+                nodes.clear();
+            }
+            nodes.truncate(length);
+            let have = nodes.len();
+            nodes.extend_from_slice(&local.nodes[have..length]);
+            let captured = nodes.last().cloned();
             if let Some(last) = nodes.last_mut() {
                 last.set_state(flags.css_state());
             }
-            let owned_nodes = {
-                let state = context.inner.state.borrow();
-                let path_nodes = if state.widget_path {
-                    1
-                } else {
-                    state.path.as_ref().map_or(1, |path| path.length().max(1))
-                };
-                path_nodes + usize::from(!state.saved.is_empty())
-            };
             let first = nodes
                 .len()
                 .checked_sub(owned_nodes)
@@ -3694,9 +3993,19 @@ impl StyleContext {
                 });
                 font.merge(&incoming, true);
             }
-            previous = Some(local);
+            if let (Some(last), Some(captured)) = (nodes.last_mut(), captured) {
+                *last = captured;
+            }
+            previous = stepped;
+            if shared.is_some() && level + 2 == contexts.len() {
+                handed(1, &mut |entry| {
+                    if entry.path.is_some() {
+                        entry.font = Some([start.clone(), font.clone()]);
+                    }
+                });
+            }
         }
-        let own = match previous {
+        let own = match shared.or(previous) {
             Some(own) => own,
             None => self.capture()?,
         };

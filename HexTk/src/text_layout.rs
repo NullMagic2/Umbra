@@ -1920,7 +1920,14 @@ fn next_text_break(
 }
 
 /// Shared literal None/Start/Middle/End policy; no second widget enum is defined.
-pub type TextEllipsizeMode = crate::progress_bar::ProgressBarEllipsize;
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TextEllipsizeMode {
+    #[default]
+    None,
+    Start,
+    Middle,
+    End,
+}
 const ELLIPSIS_MARKER: &str = "\u{2026}";
 pub const TEXT_TAB_DEFAULT_SPACES: &str = "        ";
 pub const TEXT_TAB_FALLBACK_INTERVAL: f64 = 50.0;

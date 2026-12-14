@@ -8,10 +8,6 @@
 //! the resulting parent link.
 
 use crate::entry::Entry;
-use crate::link_button::LinkButton;
-use crate::scale::Scale;
-use crate::search_entry::SearchEntry;
-use crate::spin_button::SpinButton;
 use crate::widget::{Button, Label, ToggleButton, WeakWidgetState, WidgetError, WidgetState};
 use std::any::Any;
 use std::convert::Infallible;
@@ -752,34 +748,6 @@ impl WidgetObject for Button {
     }
 }
 
-impl WidgetObject for LinkButton {
-    fn activation_signal(&self) -> Option<&'static str> {
-        Some("activate")
-    }
-
-    fn emit_activation(&self) -> Option<WidgetActivationReceipt> {
-        Some(WidgetActivationReceipt::new(
-            self.button()
-                .emit_action(crate::widget::ButtonAction::Activate),
-        ))
-    }
-
-    fn connect_action_activation(
-        &self,
-        callback: WidgetActivationObserver,
-    ) -> Result<Option<WidgetActivationConnection>, WidgetActivationError> {
-        WidgetActivationConnection::for_button(&self.button(), callback).map(Some)
-    }
-
-    fn widget_state(&self) -> WidgetState {
-        self.widget().clone()
-    }
-
-    fn show_all_children(&self) -> Result<Vec<OwnedWidget>, WidgetError> {
-        Ok(self.button().owned_image_children())
-    }
-}
-
 impl WidgetObject for Label {
     fn value_interfaces(&self) -> WidgetValueInterfaces {
         WidgetValueInterfaces {
@@ -849,76 +817,6 @@ impl WidgetObject for Entry {
     }
 }
 
-impl WidgetObject for SearchEntry {
-    fn activation_signal(&self) -> Option<&'static str> {
-        Some("activate")
-    }
-
-    fn emit_activation(&self) -> Option<WidgetActivationReceipt> {
-        Some(WidgetActivationReceipt::new(self.entry().activate()))
-    }
-
-    fn value_interfaces(&self) -> WidgetValueInterfaces {
-        WidgetValueInterfaces {
-            editable: Some(self.entry().editable()),
-            ..Default::default()
-        }
-    }
-
-    fn connect_action_activation(
-        &self,
-        callback: WidgetActivationObserver,
-    ) -> Result<Option<WidgetActivationConnection>, WidgetActivationError> {
-        WidgetActivationConnection::for_entry(self.entry(), callback).map(Some)
-    }
-
-    fn widget_state(&self) -> WidgetState {
-        self.widget()
-    }
-}
-
-impl WidgetObject for SpinButton {
-    fn activation_signal(&self) -> Option<&'static str> {
-        Some("activate")
-    }
-
-    fn emit_activation(&self) -> Option<WidgetActivationReceipt> {
-        Some(WidgetActivationReceipt::new(self.activate()))
-    }
-
-    fn value_interfaces(&self) -> WidgetValueInterfaces {
-        WidgetValueInterfaces {
-            editable: Some(self.entry().editable()),
-            slider: Some(self.adjustment()),
-            ..Default::default()
-        }
-    }
-
-    fn connect_action_activation(
-        &self,
-        callback: WidgetActivationObserver,
-    ) -> Result<Option<WidgetActivationConnection>, WidgetActivationError> {
-        WidgetActivationConnection::for_entry(&self.entry(), callback).map(Some)
-    }
-
-    fn widget_state(&self) -> WidgetState {
-        self.widget()
-    }
-}
-
-impl WidgetObject for Scale {
-    fn value_interfaces(&self) -> WidgetValueInterfaces {
-        WidgetValueInterfaces {
-            slider: Some(self.adjustment()),
-            ..Default::default()
-        }
-    }
-
-    fn widget_state(&self) -> WidgetState {
-        self.widget()
-    }
-}
-
 pub trait Bin: WidgetObject {
     fn get_child(&self) -> Option<OwnedWidget>;
 }
@@ -932,18 +830,5 @@ impl Bin for crate::alignment::Alignment {
 impl Bin for crate::viewport::Viewport {
     fn get_child(&self) -> Option<OwnedWidget> {
         self.child()
-    }
-}
-
-impl Bin for crate::event_box::EventBox {
-    fn get_child(&self) -> Option<OwnedWidget> {
-        self.child()
-    }
-}
-
-impl Bin for crate::frame::Frame {
-    fn get_child(&self) -> Option<OwnedWidget> {
-        self.child(crate::frame::FrameSlot::Content)
-            .map(|child| child.object)
     }
 }

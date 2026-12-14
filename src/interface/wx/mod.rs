@@ -15,10 +15,8 @@ use crate::agent::{AgentClient, ModelInfo};
 use crate::app::AppModel;
 use crate::settings::UiAppearance;
 use crate::tools::{self, ImageAttachment};
-use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, Arc, Mutex,
@@ -93,49 +91,9 @@ pub fn run(model: AppModel) -> Result<(), Box<dyn std::error::Error>> {
     main_window::run(Arc::new(Mutex::new(model)))
 }
 
-/// Enumerates installed monospace fonts using fontconfig (`fc-list :mono family`) on Linux,
-/// merged with sensible fallback families.
-pub fn discover_monospace_fonts() -> Vec<String> {
-    let mut set = BTreeSet::new();
-    for fallback in [
-        "Monospace",
-        "DejaVu Sans Mono",
-        "Liberation Mono",
-        "Ubuntu Sans Mono",
-        "Ubuntu Mono",
-        "JetBrains Mono",
-        "Fira Code",
-        "Cascadia Mono",
-        "Consolas",
-    ] {
-        set.insert(fallback.to_owned());
-    }
-    if cfg!(target_os = "linux") {
-        if let Ok(out) = Command::new("fc-list")
-            .args([":mono", "family"])
-            .stderr(Stdio::null())
-            .output()
-        {
-            if out.status.success() {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                for line in stdout.lines() {
-                    for family in line.split(',') {
-                        let name = family.trim();
-                        if !name.is_empty() && !name.eq_ignore_ascii_case("fixedsys") {
-                            set.insert(name.to_owned());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let mut list: Vec<String> = set.into_iter().collect();
-    // Put "Monospace" first for easy selection.
-    if let Some(pos) = list.iter().position(|f| f == "Monospace") {
-        let m = list.remove(pos);
-        list.insert(0, m);
-    }
-    list
+pub fn mix_colour(a: Colour, b: Colour, t: f32) -> Colour {
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
+    Colour::rgb(f(a.r, b.r), f(a.g, b.g), f(a.b, b.b))
 }
 
 pub fn parse_colour(hex: &str, fallback: Colour) -> Colour {
@@ -166,18 +124,7 @@ pub fn make_font(face: &str, size: i32, bold: bool, italic: bool, monospace: boo
 
     let trimmed = face.trim();
     if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("fixedsys") {
-        let resolved = if cfg!(target_os = "linux")
-            && monospace
-            && !trimmed.contains(',')
-            && !trimmed.to_ascii_lowercase().contains("monospace")
-        {
-            format!("{trimmed}, Monospace")
-        } else {
-            trimmed.to_owned()
-        };
-        builder = builder.with_face_name(&resolved);
-    } else if cfg!(target_os = "linux") && monospace {
-        builder = builder.with_face_name("Monospace");
+        builder = builder.with_face_name(trimmed);
     }
 
     builder.build()
@@ -532,22 +479,6 @@ pub fn read_clipboard_image() -> Option<ImageAttachment> {
         }
     }
 
-    if cfg!(target_os = "linux") {
-        for (cmd, args, mime, label) in [
-            ("wl-paste", &["--no-newline", "--type", "image/png"][..], "image/png", "clipboard.png"),
-            ("wl-paste", &["--no-newline", "--type", "image/jpeg"][..], "image/jpeg", "clipboard.jpg"),
-            ("xclip", &["-selection", "clipboard", "-t", "image/png", "-o"][..], "image/png", "clipboard.png"),
-        ] {
-            if let Ok(out) = Command::new(cmd).args(args).stderr(Stdio::null()).output() {
-                if out.status.success() && !out.stdout.is_empty() {
-                    if let Ok(att) = ImageAttachment::from_bytes(label, mime, &out.stdout) {
-                        return Some(att);
-                    }
-                }
-            }
-        }
-    }
-
     None
 }
 
@@ -668,64 +599,20 @@ pub fn capture_screen_png(save_path: &Path) -> Result<(u32, u32, ImageAttachment
 }
 
 fn capture_linux_screenshot(save_path: &Path, active_window: bool) -> Result<(u32, u32, ImageAttachment), String> {
-    // On GNOME 41+ Wayland, org.gnome.Shell.Screenshot is restricted; use XDG Screenshot Portal first.
-    if crate::wayland_input::is_wayland_session() {
-        if crate::wayland_input::capture_portal_screenshot(save_path, None, None).is_ok()
-            && save_path.is_file()
-        {
-            let att = ImageAttachment::from_file(save_path)?;
-            return Ok((0, 0, att));
+    let target = if active_window {
+        crate::screenshot::CaptureTarget::Window {
+            x11_window_id: None,
+            bounds: None,
+            screen_size: None,
         }
-    }
-
-    let path_str = save_path.to_string_lossy().into_owned();
-    let method = if active_window {
-        "org.gnome.Shell.Screenshot.ScreenshotWindow"
     } else {
-        "org.gnome.Shell.Screenshot.Screenshot"
+        crate::screenshot::CaptureTarget::Screen
     };
-    let gdbus_args: Vec<&str> = if active_window {
-        vec![
-            "call", "--session",
-            "--dest", "org.gnome.Shell.Screenshot",
-            "--object-path", "/org/gnome/Shell/Screenshot",
-            "--method", method,
-            "true", "false", "false", &path_str,
-        ]
-    } else {
-        vec![
-            "call", "--session",
-            "--dest", "org.gnome.Shell.Screenshot",
-            "--object-path", "/org/gnome/Shell/Screenshot",
-            "--method", method,
-            "false", "false", &path_str,
-        ]
-    };
-
-    let candidates: &[(&str, Vec<&str>)] = &[
-        ("gdbus", gdbus_args),
-        ("gnome-screenshot", if active_window { vec!["-w", "-f", &path_str] } else { vec!["-f", &path_str] }),
-        ("grim", vec![&path_str]),
-        ("scrot", if active_window { vec!["-u", &path_str] } else { vec![&path_str] }),
-    ];
-
-    for (cmd, args) in candidates {
-        if let Ok(out) = Command::new(cmd).args(args).stdout(Stdio::null()).stderr(Stdio::null()).status() {
-            if out.success() && save_path.is_file() {
-                let att = ImageAttachment::from_file(save_path)?;
-                return Ok((0, 0, att));
-            }
-        }
-    }
-
-    if crate::wayland_input::capture_portal_screenshot(save_path, None, None).is_ok()
-        && save_path.is_file()
-    {
-        let att = ImageAttachment::from_file(save_path)?;
-        return Ok((0, 0, att));
-    }
-
-    Err("Could not capture screenshot on this session (tried XDG Screenshot Portal, wxDC, GNOME Screenshot D-Bus, gnome-screenshot, grim, scrot).".into())
+    let res = crate::screenshot::capture(&crate::screenshot::CaptureRequest {
+        save_path: save_path.to_path_buf(),
+        target,
+    })?;
+    Ok((res.width, res.height, res.attachment))
 }
 
 pub fn load_yaru_icon(category: &str, name: &str, size: i32, color_hex: &str) -> Option<BitmapBundle> {

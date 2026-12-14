@@ -1272,178 +1272,16 @@ for raw_line in sys.stdin:
         send({"ok": False, "error": str(exc)})
 "#;
 
-/// Captures the desktop screen via `org.freedesktop.portal.Screenshot` (the official Wayland
-/// screenshot API on GNOME 41+, KDE Plasma, and wlroots) and optionally crops it to `crop`
-/// `[x, y, w, h]` in logical screen coordinates.
+/// Captures the desktop screen via `org.freedesktop.portal.Screenshot` and optionally crops it to
+/// `crop` `[x, y, w, h]` in logical screen coordinates. Delegated to `crate::screenshot`.
+#[allow(dead_code)]
 pub fn capture_portal_screenshot(
     save_path: &Path,
     crop: Option<(i32, i32, i32, i32)>,
     screen_size: Option<(i32, i32)>,
 ) -> Result<(), String> {
-    if !cfg!(target_os = "linux") {
-        return Err("XDG Screenshot Portal is only available on Linux.".into());
-    }
-    let payload = json!({
-        "save_path": save_path.to_string_lossy(),
-        "crop": crop.map(|(x, y, w, h)| json!([x, y, w, h])),
-        "screen_size": screen_size.map(|(w, h)| json!([w, h])),
-    });
-    let mut child = Command::new("python3")
-        .args(["-c", PORTAL_SCREENSHOT_PY])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Failed to launch XDG Screenshot Portal helper: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let bytes = serde_json::to_vec(&payload).map_err(|e| format!("JSON encode error: {e}"))?;
-        let _ = stdin.write_all(&bytes);
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("XDG Screenshot Portal helper wait failed: {e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    if let Ok(v) = serde_json::from_str::<Value>(stdout.trim()) {
-        if v.get("ok").and_then(Value::as_bool) == Some(true) && save_path.is_file() {
-            return Ok(());
-        }
-        if let Some(err) = v.get("error").and_then(Value::as_str) {
-            return Err(err.to_owned());
-        }
-    }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    Err(format!(
-        "XDG Screenshot Portal capture failed ({}): {}",
-        out.status,
-        stderr.trim()
-    ))
+    crate::screenshot::capture_portal_screenshot(save_path, crop, screen_size)
 }
-
-const PORTAL_SCREENSHOT_PY: &str = r#"
-import json
-import os
-import secrets
-import shutil
-import sys
-import urllib.parse
-
-def respond(obj):
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False))
-    sys.stdout.flush()
-    sys.exit(0)
-
-try:
-    req = json.loads(sys.stdin.read() or "{}")
-    save_path = req["save_path"]
-    crop = req.get("crop")
-    screen_size = req.get("screen_size")
-except Exception as exc:
-    respond({"ok": False, "error": f"Invalid screenshot request: {exc}"})
-
-try:
-    import gi
-    from gi.repository import Gio, GLib
-except Exception as exc:
-    respond({"ok": False, "error": f"PyGObject Gio/GLib unavailable: {exc}"})
-
-if not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
-    respond({"ok": False, "error": "No D-Bus session bus available for XDG Screenshot Portal."})
-
-try:
-    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-    sender = bus.get_unique_name().lstrip(":").replace(".", "_")
-    token = f"umbra_shot_{secrets.token_hex(6)}"
-    expected_path = f"/org/freedesktop/portal/desktop/request/{sender}/{token}"
-    result = {"done": False, "code": None, "results": None}
-    loop = GLib.MainLoop()
-
-    def on_response(_conn, _sender_name, _obj_path, _iface_name, _sig_name, parameters):
-        code, res_dict = parameters.unpack()
-        result["done"] = True
-        result["code"] = int(code)
-        result["results"] = res_dict
-        loop.quit()
-
-    sub_id = bus.signal_subscribe(
-        "org.freedesktop.portal.Desktop",
-        "org.freedesktop.portal.Request",
-        "Response",
-        expected_path,
-        None,
-        Gio.DBusSignalFlags.NONE,
-        on_response,
-    )
-    timeout_id = GLib.timeout_add(25000, lambda: (loop.quit(), False)[1])
-    try:
-        opts = {
-            "handle_token": GLib.Variant("s", token),
-            "modal": GLib.Variant("b", False),
-            "interactive": GLib.Variant("b", False),
-        }
-        bus.call_sync(
-            "org.freedesktop.portal.Desktop",
-            "/org/freedesktop/portal/desktop",
-            "org.freedesktop.portal.Screenshot",
-            "Screenshot",
-            GLib.Variant("(sa{sv})", ("", opts)),
-            None,
-            Gio.DBusCallFlags.NONE,
-            10000,
-            None,
-        )
-        if not result["done"]:
-            loop.run()
-    finally:
-        GLib.source_remove(timeout_id)
-        bus.signal_unsubscribe(sub_id)
-
-    if not result["done"]:
-        respond({"ok": False, "error": "Timed out waiting for XDG Screenshot Portal response."})
-    if result["code"] != 0:
-        respond({"ok": False, "error": f"XDG Screenshot Portal denied or cancelled (code={result['code']})."})
-
-    uri = (result["results"] or {}).get("uri")
-    if not uri:
-        respond({"ok": False, "error": "XDG Screenshot Portal returned no image URI."})
-
-    parsed = urllib.parse.urlparse(uri)
-    src_path = urllib.parse.unquote(parsed.path)
-    if not os.path.isfile(src_path):
-        respond({"ok": False, "error": f"Portal screenshot file not found: {src_path}"})
-
-    os.makedirs(os.path.dirname(os.path.abspath(save_path)), exist_ok=True)
-    cropped = False
-    if crop and len(crop) == 4 and crop[2] > 0 and crop[3] > 0:
-        try:
-            from PIL import Image
-            with Image.open(src_path) as im:
-                iw, ih = im.size
-                sx, sy = 1.0, 1.0
-                if screen_size and len(screen_size) == 2 and screen_size[0] > 0 and screen_size[1] > 0:
-                    sx = iw / float(screen_size[0])
-                    sy = ih / float(screen_size[1])
-                x1 = max(0, min(iw - 1, int(round(crop[0] * sx))))
-                y1 = max(0, min(ih - 1, int(round(crop[1] * sy))))
-                x2 = max(x1 + 1, min(iw, int(round((crop[0] + crop[2]) * sx))))
-                y2 = max(y1 + 1, min(ih, int(round((crop[1] + crop[3]) * sy))))
-                im.crop((x1, y1, x2, y2)).save(save_path, format="PNG")
-                cropped = True
-        except Exception:
-            cropped = False
-    if not cropped:
-        shutil.copyfile(src_path, save_path)
-
-    # Clean up the temporary screenshot left by the portal in ~/Pictures when distinct.
-    try:
-        if os.path.abspath(src_path) != os.path.abspath(save_path):
-            os.remove(src_path)
-    except Exception:
-        pass
-
-    respond({"ok": True, "path": save_path, "cropped": cropped})
-except Exception as exc:
-    respond({"ok": False, "error": str(exc)})
-"#;
 
 #[cfg(test)]
 mod tests {
@@ -1451,10 +1289,7 @@ mod tests {
 
     #[test]
     fn portal_worker_python_compiles_cleanly() {
-        for (name, src) in [
-            ("portal_worker.py", PORTAL_WORKER_PY),
-            ("portal_screenshot.py", PORTAL_SCREENSHOT_PY),
-        ] {
+        for (name, src) in [("portal_worker.py", PORTAL_WORKER_PY)] {
             let out = Command::new("python3")
                 .args(["-c", &format!("compile({:?}, {:?}, 'exec')", src, name)])
                 .output()

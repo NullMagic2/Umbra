@@ -14,20 +14,12 @@ use super::{
     X11Connection, X11Error, X11Event, X11EventKind, X11PeerWindow, X11Reply, X11Request, pad,
     padding, put_u16, put_u32, request,
 };
-use crate::color::{ProfiledColor, RgbProfile};
-use crate::geometry::{PixelDimensions, PixelRect};
+use crate::color::RgbProfile;
+use crate::geometry::PixelRect;
 use crate::icc::{IccError, IccProfile, MAX_ICC_PROFILE_BYTES};
 use crate::identity::OwnerId;
-use crate::managed_renderer::ManagedRenderError;
-use crate::managed_renderer::{
-    ManagedVectorFinalCache, ManagedVectorFinalError, ManagedVectorFinalFrame,
-    ManagedVectorFinalPolicy,
-};
-use crate::renderer::VectorRenderedFrame;
-use crate::renderer::{RenderError, RenderFill, RenderSettings, RenderedFrame, Renderer};
+use crate::renderer::RenderSettings;
 use crate::scaling::{ScaleFactor, ScalingError};
-use crate::vector_render::{VectorCoverage, VectorFill};
-use crate::vector_transform::{LogicalVectorScene, VectorTransformError};
 use std::sync::Arc;
 
 /// Upper bound for Xinerama screen lists decoded by the core connection.
@@ -331,37 +323,7 @@ pub struct X11OutputBinding {
     pub profile: Option<Arc<IccProfile>>,
 }
 
-#[derive(Debug)]
-pub enum X11OutputFrame {
-    Builtin(RenderedFrame),
-    Icc(crate::surface::CpuSurface),
-}
-
-#[derive(Debug)]
-pub enum X11OutputVectorFrame {
-    Builtin(VectorRenderedFrame),
-    Icc(ManagedVectorFinalFrame),
-}
-
-#[derive(Debug)]
-pub enum X11OutputVectorError {
-    SettingsMismatch,
-    IccProfileRequired,
-    Builtin(RenderError),
-    Icc(ManagedVectorFinalError),
-}
-
-#[derive(Debug)]
-pub enum X11OutputRenderError {
-    Builtin(RenderError),
-    Icc(ManagedRenderError),
-}
-
 impl X11OutputBinding {
-    #[cfg(target_os = "linux")]
-    pub(crate) fn belongs_to_window(&self, window: super::X11Window) -> bool {
-        self.id.owner == window.owner
-    }
 
     pub fn logical_to_root_rect(&self, rectangle: PixelRect) -> Result<PixelRect, ScalingError> {
         self.settings
@@ -390,77 +352,6 @@ impl X11OutputBinding {
             .ok_or(ScalingError::GeometryOverflow)?;
         let scale = self.settings.scale;
         Ok((scale.physical_to_logical(x), scale.physical_to_logical(y)))
-    }
-
-    pub fn prepare_vector(
-        &self,
-        dimensions: PixelDimensions,
-        background: ProfiledColor,
-        coverage: VectorCoverage,
-        fills: &[VectorFill],
-    ) -> Result<LogicalVectorScene, VectorTransformError> {
-        LogicalVectorScene::prepare(
-            dimensions,
-            background,
-            self.settings.scale,
-            self.settings.profile,
-            coverage,
-            fills,
-        )
-    }
-
-    /// Optional GPU ICC final encoding uses the shared packing cache; a scene prepared for
-    /// another scale/profile is rejected, as is RequireGpuFinal without a profile.
-    pub fn render_vector(
-        &self,
-        renderer: &Renderer,
-        scene: &LogicalVectorScene,
-        policy: ManagedVectorFinalPolicy,
-        cache: &mut ManagedVectorFinalCache,
-    ) -> Result<X11OutputVectorFrame, X11OutputVectorError> {
-        if scene.scale != self.settings.scale
-            || scene.scene.output_profile() != self.settings.profile
-        {
-            return Err(X11OutputVectorError::SettingsMismatch);
-        }
-        match &self.profile {
-            Some(profile) => renderer
-                .render_vector_with_icc_final_cached(&scene.scene, profile.clone(), policy, cache)
-                .map(X11OutputVectorFrame::Icc)
-                .map_err(X11OutputVectorError::Icc),
-            None if policy == ManagedVectorFinalPolicy::RequireGpuFinal => {
-                Err(X11OutputVectorError::IccProfileRequired)
-            }
-            None => renderer
-                .render_vector(&scene.scene)
-                .map(X11OutputVectorFrame::Builtin)
-                .map_err(X11OutputVectorError::Builtin),
-        }
-    }
-
-    pub fn render(
-        &self,
-        renderer: &Renderer,
-        dimensions: PixelDimensions,
-        background: ProfiledColor,
-        fills: &[RenderFill],
-    ) -> Result<X11OutputFrame, X11OutputRenderError> {
-        match &self.profile {
-            Some(profile) => renderer
-                .render_with_icc(
-                    dimensions,
-                    background,
-                    fills,
-                    self.settings,
-                    profile.clone(),
-                )
-                .map(X11OutputFrame::Icc)
-                .map_err(X11OutputRenderError::Icc),
-            None => renderer
-                .render(dimensions, background, fills, self.settings)
-                .map(X11OutputFrame::Builtin)
-                .map_err(X11OutputRenderError::Builtin),
-        }
     }
 }
 

@@ -7,13 +7,25 @@ use tk::{
     widget_layout::{WidgetAlignment, WidgetLayoutAxis},
 };
 
-// HexTk's button border painter is square. Paint the two rounded layers
-// behind its transparent face, leaving the rest of the application untouched.
 fn rounded(draw: &WidgetDraw, a: tk::GdkRectangle, radius: i32, inset: i32, color: Pixel) {
     let (w, h) = (a.width - 2 * inset, a.height - 2 * inset);
     let r = (radius - inset).min(w / 2).min(h / 2);
-    if r <= 0 {
+    if w <= 0 || h <= 0 || r <= 0 {
         return;
+    }
+    if let Ok(rect) = PixelRect::new(
+        (a.x + inset).into(),
+        (a.y + inset).into(),
+        w as u32,
+        h as u32,
+    ) {
+        if draw
+            .context
+            .fill_rounded_box(rect, f64::from(r), color, 0, Pixel::TRANSPARENT)
+            .unwrap_or(false)
+        {
+            return;
+        }
     }
     let fill = |x: i32, y: i32, width: i32, height: i32, paint| {
         if let Ok(rect) = PixelRect::new(
@@ -42,6 +54,23 @@ fn rounded(draw: &WidgetDraw, a: tk::GdkRectangle, radius: i32, inset: i32, colo
     }
 }
 
+fn rounded_framed(draw: &WidgetDraw, a: tk::GdkRectangle, radius: i32, border: Pixel, face: Pixel) {
+    if a.width <= 0 || a.height <= 0 {
+        return;
+    }
+    if let Ok(rect) = PixelRect::new(a.x.into(), a.y.into(), a.width as u32, a.height as u32) {
+        if draw
+            .context
+            .fill_rounded_box(rect, f64::from(radius), face, 1, border)
+            .unwrap_or(false)
+        {
+            return;
+        }
+    }
+    rounded(draw, a, radius, 0, border);
+    rounded(draw, a, radius, 1, face);
+}
+
 pub(super) enum Frame {
     Button,
     Choice,
@@ -65,27 +94,39 @@ pub(super) fn frame(widget: &WidgetState, style: Frame) -> Result {
                     rounded(draw, a, r, 5, Pixel::new(255, 255, 255, 255));
                 }
             } else {
-                rounded(draw, a, r, 0, Pixel::new(166, 166, 166, 255));
-                rounded(draw, a, r, 1, Pixel::new(255, 255, 255, 255));
+                rounded_framed(
+                    draw,
+                    a,
+                    r,
+                    Pixel::new(166, 166, 166, 255),
+                    Pixel::new(255, 255, 255, 255),
+                );
             }
             return false;
         }
-        let border = if state.contains(State::FOCUSED) {
-            Pixel::new(82, 133, 219, 255)
+        let border = if matches!(style, Frame::Prompt) {
+            if state.contains(State::FOCUSED) {
+                Pixel::new(0, 120, 212, 255)
+            } else {
+                Pixel::new(198, 198, 198, 255)
+            }
+        } else if state.contains(State::ACTIVE) {
+            Pixel::new(0, 90, 158, 255)
+        } else if state.contains(State::PRELIGHT) || state.contains(State::FOCUSED) {
+            Pixel::new(0, 120, 212, 255)
         } else {
             Pixel::new(198, 198, 198, 255)
         };
         let face = if matches!(style, Frame::Prompt) {
             Pixel::new(32, 36, 42, 255)
         } else if state.contains(State::ACTIVE) {
-            Pixel::new(219, 225, 234, 255)
+            Pixel::new(204, 228, 247, 255)
         } else if state.contains(State::PRELIGHT) {
-            Pixel::new(239, 242, 247, 255)
+            Pixel::new(229, 241, 251, 255)
         } else {
             Pixel::new(255, 255, 255, 255)
         };
-        rounded(draw, a, 6, 0, border);
-        rounded(draw, a, 6, 1, face);
+        rounded_framed(draw, a, 6, border, face);
         if matches!(style, Frame::Choice) {
             for dx in -4i32..=4 {
                 let x = a.x + a.width - 16 + dx;

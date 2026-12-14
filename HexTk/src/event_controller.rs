@@ -651,6 +651,78 @@ impl EventControllerKey {
     }
 }
 
+const SHORTCUT_MODIFIER_MASK: u32 = crate::accelerator::ACCEL_SHIFT
+    | crate::accelerator::ACCEL_CONTROL
+    | crate::accelerator::ACCEL_ALT
+    | crate::accelerator::ACCEL_SUPER
+    | crate::accelerator::ACCEL_HYPER
+    | crate::accelerator::ACCEL_META;
+
+fn normalize_shortcut_keyval(keyval: u32) -> u32 {
+    if (b'A' as u32..=b'Z' as u32).contains(&keyval) {
+        keyval + (b'a' as u32 - b'A' as u32)
+    } else {
+        keyval
+    }
+}
+
+/// Handle returned by [`WidgetState::intercept_key_press`] and [`WidgetState::intercept_shortcut`].
+#[derive(Clone)]
+pub struct ShortcutInterceptor {
+    controller: EventController,
+    handler: HandlerId,
+}
+
+impl ShortcutInterceptor {
+    pub fn handler_id(&self) -> HandlerId {
+        self.handler
+    }
+
+    pub fn detach(&self) -> Result<bool, ControllerError> {
+        self.controller.detach()
+    }
+}
+
+impl WidgetState {
+    /// Installs a capture-phase key-press interceptor on this widget.
+    ///
+    /// Runs before descendant widgets and default widget bindings (such as `TextView`
+    /// editing/clipboard shortcuts). Returning `true` consumes the key event; returning
+    /// `false` lets normal dispatch continue.
+    pub fn intercept_key_press(
+        &self,
+        callback: impl Fn(u32, u32) -> bool + 'static,
+    ) -> Result<ShortcutInterceptor, ControllerError> {
+        let key = EventControllerKey::new(self)?;
+        let controller = key.controller();
+        controller.set_propagation_phase(PropagationPhase::Capture)?;
+        let handler = key.connect_key_pressed(move |event| callback(event.keyval, event.state));
+        Ok(ShortcutInterceptor {
+            controller,
+            handler,
+        })
+    }
+
+    /// Installs a capture-phase shortcut interceptor matching `modifiers` and `keyval`.
+    ///
+    /// Lock bits (CapsLock/NumLock) are ignored, and ASCII letter keyvals are matched
+    /// case-insensitively. Returning `true` consumes the event; returning `false` falls
+    /// through to normal widget handling.
+    pub fn intercept_shortcut(
+        &self,
+        modifiers: u32,
+        keyval: u32,
+        callback: impl Fn() -> bool + 'static,
+    ) -> Result<ShortcutInterceptor, ControllerError> {
+        let want_mods = modifiers & SHORTCUT_MODIFIER_MASK;
+        let want_key = normalize_shortcut_keyval(keyval);
+        self.intercept_key_press(move |pressed_keyval, state| {
+            let mods = state & SHORTCUT_MODIFIER_MASK;
+            mods == want_mods && normalize_shortcut_keyval(pressed_keyval) == want_key && callback()
+        })
+    }
+}
+
 struct MotionInner {
     enter: Signal<GdkEventPoint>,
     motion: Signal<GdkEventPoint>,

@@ -1037,10 +1037,7 @@ impl TextWordDefaults {
     pub fn from_translations(translations: &crate::localization::TranslationContext) -> Self {
         let mut defaults = Self::from_environment();
         let c_locale = match translations.selected_message_locale() {
-            Some(locale) => {
-                matches!(locale.as_str(), "C" | "POSIX")
-                    || !crate::local_time::LocaleTime::environment_locale_loads()
-            }
+            Some(locale) => matches!(locale.as_str(), "C" | "POSIX"),
             None => false,
         };
         if c_locale {

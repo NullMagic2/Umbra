@@ -377,6 +377,9 @@ impl SeparatorWidgetClass {
 }
 
 impl WidgetClass for SeparatorWidgetClass {
+    fn can_draw_directly(&self) -> bool {
+        true
+    }
     fn get_request_mode(&self, _widget: &WidgetState) -> WidgetRequestMode {
         WidgetRequestMode::ConstantSize
     }

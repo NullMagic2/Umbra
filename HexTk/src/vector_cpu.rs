@@ -113,6 +113,60 @@ struct Paint {
     gradient: Option<GradientLocation>,
     image: Option<usize>,
     coverage: JobCoverage,
+    // What a fully covered pixel becomes when the paint is solid and opaque.
+    opaque: RgbaPixel,
+    // An open box that no edge enters, and whether its points are filled.
+    interior: Option<([f64; 4], bool)>,
+}
+
+// Longer outlines are glyphs and icons, whose pixels are mostly edge pixels.
+const INTERIOR_EDGE_LIMIT: usize = 128;
+
+// Shrink the bounds until no edge reaches inside, giving up the fewest whole
+// pixels at each step. The winding number of closed contours is the same at
+// every point of such a box, so one test answers for all of them.
+fn clear_box(edges: &[Edge], bounds: [f64; 4]) -> Option<[f64; 4]> {
+    // Contours are stored in drawing order and each must return to its start.
+    let mut start = None;
+    for (index, edge) in edges.iter().enumerate() {
+        let first = *start.get_or_insert(edge.start);
+        if edge.end == first {
+            start = None;
+        } else if edges.get(index + 1).is_none_or(|next| next.start != edge.end) {
+            return None;
+        }
+    }
+    let mut area = bounds;
+    for edge in edges {
+        let low = [
+            edge.start.x().min(edge.end.x()),
+            edge.start.y().min(edge.end.y()),
+        ];
+        let high = [
+            edge.start.x().max(edge.end.x()),
+            edge.start.y().max(edge.end.y()),
+        ];
+        if high[0] <= area[0] || high[1] <= area[1] || low[0] >= area[2] || low[1] >= area[3] {
+            continue;
+        }
+        let columns = (area[2].floor() - area[0].ceil()).max(0.0);
+        let rows = (area[3].floor() - area[1].ceil()).max(0.0);
+        let cuts = [
+            (high[0], (high[0].ceil() - area[0].ceil()) * rows),
+            (high[1], (high[1].ceil() - area[1].ceil()) * columns),
+            (low[0], (area[2].floor() - low[0].floor()) * rows),
+            (low[1], (area[3].floor() - low[1].floor()) * columns),
+        ];
+        let side = (1..4).fold(0, |best, side| {
+            if cuts[side].1 < cuts[best].1 {
+                side
+            } else {
+                best
+            }
+        });
+        area[side] = cuts[side].0;
+    }
+    (area[2] - area[0] >= 1.0 && area[3] - area[1] >= 1.0).then_some(area)
 }
 
 struct GradientLocation {
@@ -142,12 +196,13 @@ fn prepare(scene: &VectorScene) -> Result<Prepared<'_>, RenderError> {
                 end: point(base + EDGE_END_X, base + EDGE_END_Y)?,
             })
         })
-        .collect::<Result<_, _>>()
+        .collect::<Result<Vec<Edge>, _>>()
         .map_err(RenderError::VectorPath)?;
+    let profile = scene.output_profile();
     let paints = (0..scene.jobs())
         .map(|index| {
             let base = index * VECTOR_JOB_WORDS;
-            Paint {
+            let mut paint = Paint {
                 bounds: [
                     float(base + MINIMUM_X_WORD),
                     float(base + MINIMUM_Y_WORD),
@@ -182,18 +237,62 @@ fn prepare(scene: &VectorScene) -> Result<Prepared<'_>, RenderError> {
                         radial: words[base + FILL_RULE_WORD] & VECTOR_RADIAL_GRADIENT_FLAG != 0,
                     }
                 }),
+                opaque: RgbaPixel::TRANSPARENT,
+                interior: None,
+            };
+            let sampled = !matches!(paint.coverage, JobCoverage::Subpixel { .. });
+            if sampled && paint.gradient.is_none() && paint.image.is_none() {
+                // The blend of an opaque source over any pixel, worked once.
+                paint.opaque =
+                    ProfiledColor::encode_output(paint.linear.map(|c| c + 0.0), 1.0, profile)
+                        .color
+                        .to_pixel();
             }
+            let outline = edges.get(paint.first..paint.first + paint.count);
+            if let Some(outline) = outline.filter(|outline| {
+                (1..=INTERIOR_EDGE_LIMIT).contains(&outline.len())
+                    && paint.clip_policy & VECTOR_CLIP_EMPTY == 0
+                    && paint.affine_clip.is_none()
+                    && sampled
+            }) {
+                paint.interior = clear_box(outline, paint.bounds).and_then(|area| {
+                    let center = PathPoint::new((area[0] + area[2]) / 2.0, (area[1] + area[3]) / 2.0);
+                    Some((area, winds(outline, paint.nonzero, center.ok()?)))
+                });
+            }
+            paint
         })
         .collect();
     Ok(Prepared {
         edges,
         paints,
         words,
-        profile: scene.output_profile(),
+        profile,
     })
 }
 
+fn winds(edges: &[Edge], nonzero: bool, point: PathPoint) -> bool {
+    let mut winding = 0i32;
+    for edge in edges {
+        if add_crossing(edge.start, edge.end, point, &mut winding) {
+            return true;
+        }
+    }
+    if nonzero {
+        winding != 0
+    } else {
+        winding & 1 != 0
+    }
+}
+
 fn inside(prepared: &Prepared<'_>, paint: &Paint, point: PathPoint) -> bool {
+    if let Some((area, filled)) = paint.interior {
+        // The box lies within the bounds, so every check below would pass.
+        if point.x() > area[0] && point.y() > area[1] && point.x() < area[2] && point.y() < area[3]
+        {
+            return filled;
+        }
+    }
     if paint.clip_policy & VECTOR_CLIP_EMPTY != 0
         || paint.count == 0
         || point.x() < paint.bounds[MINIMUM_X_WORD]
@@ -217,17 +316,11 @@ fn inside(prepared: &Prepared<'_>, paint: &Paint, point: PathPoint) -> bool {
             return false;
         }
     }
-    let mut winding = 0i32;
-    for edge in &prepared.edges[paint.first..paint.first + paint.count] {
-        if add_crossing(edge.start, edge.end, point, &mut winding) {
-            return true;
-        }
-    }
-    if paint.nonzero {
-        winding != 0
-    } else {
-        winding & 1 != 0
-    }
+    winds(
+        &prepared.edges[paint.first..paint.first + paint.count],
+        paint.nonzero,
+        point,
+    )
 }
 
 fn blend(
@@ -240,6 +333,10 @@ fn blend(
     let source_alpha = paint.alpha * covered as f64 / samples as f64;
     if source_alpha == 0.0 {
         return pixel;
+    }
+    // An opaque source replaces the pixel, which then needs no decoding.
+    if source_alpha == 1.0 {
+        return paint.opaque;
     }
     let destination = ProfiledColor::from_pixel(pixel, profile);
     let destination_alpha = destination.alpha();
@@ -717,6 +814,49 @@ struct LinearResolved {
     painted: bool,
 }
 
+// A pixel no edge touches is decided by boxes alone, from the last paint down: a paint
+// whose bounds miss the pixel or whose empty interior holds it adds nothing, and an opaque
+// solid paint whose filled interior holds it is the pixel, whatever lies beneath.
+fn settled_pixel(
+    scene: &VectorScene,
+    prepared: &Prepared<'_>,
+    x: u32,
+    y: u32,
+    candidates: Option<&[u32]>,
+) -> Option<RgbaPixel> {
+    let (left, top) = (f64::from(x), f64::from(y));
+    let (right, bottom) = (left + 1.0, top + 1.0);
+    let count = candidates.map_or(prepared.paints.len(), <[u32]>::len);
+    for candidate in (0..count).rev() {
+        let index = candidates.map_or(candidate, |jobs| jobs[candidate] as usize);
+        let paint = &prepared.paints[index];
+        // Subpixel filters read beyond their own pixel.
+        let reach = match paint.coverage {
+            JobCoverage::Subpixel { .. } => 2.0,
+            _ => 0.0,
+        };
+        if paint.alpha == 0.0
+            || paint.count == 0
+            || paint.clip_policy & VECTOR_CLIP_EMPTY != 0
+            || right + reach <= paint.bounds[MINIMUM_X_WORD]
+            || bottom + reach <= paint.bounds[MINIMUM_Y_WORD]
+            || left - reach >= paint.bounds[MAXIMUM_X_WORD]
+            || top - reach >= paint.bounds[MAXIMUM_Y_WORD]
+        {
+            continue;
+        }
+        let (area, filled) = paint.interior?;
+        if left < area[0] || top < area[1] || right > area[2] || bottom > area[3] {
+            return None;
+        }
+        if filled {
+            let opaque = paint.alpha == 1.0 && paint.gradient.is_none() && paint.image.is_none();
+            return opaque.then_some(paint.opaque);
+        }
+    }
+    Some(scene.background())
+}
+
 fn quantized_pixel(
     scene: &VectorScene,
     prepared: &Prepared<'_>,
@@ -725,6 +865,9 @@ fn quantized_pixel(
     samples: &[[f64; 2]],
     candidates: Option<&[u32]>,
 ) -> Result<RgbaPixel, RenderError> {
+    if let Some(pixel) = settled_pixel(scene, prepared, x, y, candidates) {
+        return Ok(pixel);
+    }
     let mut pixel = scene.background();
     let count = candidates.map_or(prepared.paints.len(), <[u32]>::len);
     for candidate in 0..count {

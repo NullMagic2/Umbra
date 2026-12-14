@@ -1447,9 +1447,37 @@ impl Button {
     }
 
     pub(super) fn interaction_changed(&self, state: ButtonInteraction) {
-        self.inner.interaction.set(state);
+        // A grab elsewhere notifies every button; only one that was pressed changes.
+        if self.inner.interaction.replace(state) == state {
+            return;
+        }
+        self.sync_interaction_state_flags(state);
         if !self.widget().is_destroyed() {
             let _ = self.widget().queue_draw();
+        }
+    }
+
+    fn sync_interaction_state_flags(&self, state: ButtonInteraction) {
+        let widget = self.widget();
+        if widget.is_destroyed() || widget.menu_item_owner().is_some() {
+            return;
+        }
+        let current = widget.get_state_flags();
+        let prelight = state.inside;
+        let active = (state.pressed && state.inside) || state.activation_deadline.is_some();
+        if prelight != current.contains(WidgetStateFlags::PRELIGHT) {
+            let _ = if prelight {
+                widget.set_state_flags(WidgetStateFlags::PRELIGHT, false)
+            } else {
+                widget.unset_state_flags(WidgetStateFlags::PRELIGHT)
+            };
+        }
+        if active != current.contains(WidgetStateFlags::ACTIVE) {
+            let _ = if active {
+                widget.set_state_flags(WidgetStateFlags::ACTIVE, false)
+            } else {
+                widget.unset_state_flags(WidgetStateFlags::ACTIVE)
+            };
         }
     }
 
@@ -1511,6 +1539,7 @@ impl Button {
         state.activation_deadline = None;
         state.pressed = false;
         self.inner.interaction.set(state);
+        self.sync_interaction_state_flags(state);
         drop((source, grab));
         if !self.widget().is_destroyed() {
             let _ = self.widget().queue_draw();
@@ -1768,11 +1797,29 @@ impl Button {
         self.handle_input_event(event).unwrap_or(true)
     }
 
+    fn window_is_focused_for_input(&self) -> bool {
+        if self
+            .widget()
+            .get_state_flags()
+            .contains(WidgetStateFlags::BACKDROP)
+        {
+            return false;
+        }
+        self.widget()
+            .containing_window()
+            .ok()
+            .flatten()
+            .is_none_or(|window| window.is_focused_for_input())
+    }
+
     fn handle_input_event(&self, event: &GdkEvent) -> Result<bool, WidgetError> {
         let widget = self.widget();
         let primary = event.get_button() == Some(crate::gdk_event::GDK_BUTTON_PRIMARY);
         match event.get_event_type() {
             GdkEventType::ButtonPress if primary => {
+                if !self.window_is_focused_for_input() {
+                    return Ok(false);
+                }
                 widget.ensure_interactive()?;
                 if widget.focus_on_click() && !widget.has_focus() {
                     widget.grab_focus()?;
@@ -1795,9 +1842,13 @@ impl Button {
                 Ok(true)
             }
             GdkEventType::EnterNotify | GdkEventType::LeaveNotify => {
+                let entering = event.get_event_type() == GdkEventType::EnterNotify;
+                if entering && !self.window_is_focused_for_input() {
+                    return Ok(false);
+                }
                 if matches!(event.payload(), GdkEventPayload::Crossing { detail, .. } if *detail != BUTTON_CROSSING_INFERIOR)
                 {
-                    self.pointer_inside(event.get_event_type() == GdkEventType::EnterNotify)?;
+                    self.pointer_inside(entering)?;
                 }
                 Ok(false)
             }
@@ -1815,6 +1866,9 @@ impl Button {
                             || key == crate::keysym::keyval_from_name("KP_Space")
                     }) =>
             {
+                if !self.window_is_focused_for_input() {
+                    return Ok(false);
+                }
                 widget.ensure_interactive()?;
                 let previous = self.inner.key_device.replace(event.get_device());
                 let result = self.emit_action(ButtonAction::Activate);
@@ -3121,7 +3175,9 @@ impl Button {
         let request = window.hide().await?;
         let mut state = self.interaction();
         state.inside = false;
+        state.pressed = false;
         self.inner.interaction.set(state);
+        self.sync_interaction_state_flags(state);
         self.widget().set_mapped(false)?;
         for child in self.owned_image_children() {
             child.widget_state().unmap().await?;
@@ -3171,7 +3227,6 @@ struct ButtonLayout {
     managed: bool,
     style: crate::css::CssComputedStyle,
     menu_item: Option<crate::menu::MenuItemLayoutCapture>,
-    model: Option<crate::model_button::ModelButtonLayout>,
     check: Option<crate::check_button::CheckButtonLayout>,
     position: ButtonImagePosition,
     spacing: u32,
@@ -3205,12 +3260,8 @@ impl Button {
             .as_ref()
             .map(crate::menu::MenuItemLayoutCapture::capture)
             .transpose()?;
-        let model = match self.widget().model_button_owner() {
-            Some(owner) => crate::model_button::ModelButtonLayout::capture(&owner)?,
-            None => None,
-        };
-        let check = match (&menu_item, &model, self.widget().check_button_owner()) {
-            (None, None, Some(owner)) => crate::check_button::CheckButtonLayout::capture(&owner)?,
+        let check = match (&menu_item, self.widget().check_button_owner()) {
+            (None, Some(owner)) => crate::check_button::CheckButtonLayout::capture(&owner)?,
             _ => None,
         };
         Ok(ButtonLayout {
@@ -3220,7 +3271,6 @@ impl Button {
             managed,
             style,
             menu_item,
-            model,
             check,
             position: self.image_position(),
             spacing: self.image_spacing(),
@@ -3241,10 +3291,10 @@ fn pixel_rect(rectangle: GdkRectangle) -> Result<PixelRect, WidgetClassError> {
 
 impl ButtonLayout {
     fn insets(&self) -> Result<[i32; 4], WidgetClassError> {
-        let style = self.style.clone();
+        let style = &self.style;
         let edges = match &self.menu_item {
             Some(menu_item) => {
-                let insets = menu_item.root_insets(style)?;
+                let insets = menu_item.root_insets(style.clone())?;
                 [insets.left, insets.top, insets.right, insets.bottom].map(i64::from)
             }
             None => [
@@ -3347,15 +3397,6 @@ impl ButtonLayout {
                 natural: finish(content.natural)?,
             });
         }
-        if let Some(model) = &self.model {
-            let content = model.measure(axis, inner_size(0), self.child_visible, |size| {
-                self.child_measure(axis, size)
-            })?;
-            return Ok(WidgetAxisSize {
-                minimum: finish(content.minimum)?,
-                natural: finish(content.natural)?,
-            });
-        }
         if let Some(check) = &self.check {
             let content = check.measure(axis, inner_size(0), self.child_visible, |size| {
                 self.child_measure(axis, size)
@@ -3446,14 +3487,6 @@ impl ButtonLayout {
             let clip = menu_item.allocation_clip(self.style.clone(), rectangle, child_clip)?;
             button.widget().set_allocation_clip(clip)?;
             return Ok(());
-        }
-        if let Some(model) = &self.model {
-            let child = self
-                .child
-                .as_ref()
-                .filter(|_| self.child_visible)
-                .map(OwnedWidget::widget_state);
-            return model.allocate(&button.widget(), rectangle, inner, baseline, child.as_ref());
         }
         if let Some(check) = &self.check {
             let child = self
@@ -3547,12 +3580,11 @@ impl ButtonLayout {
     fn draw(&self, button: &Button, draw: &WidgetDraw) -> Result<(), WidgetClassError> {
         let allocation = button.widget().allocation();
         let bounds = pixel_rect(allocation)?;
-        let clip_bounds =
-            if self.menu_item.is_some() || self.model.is_some() || self.check.is_some() {
-                pixel_rect(button.widget().clip())?
-            } else {
-                bounds
-            };
+        let clip_bounds = if self.menu_item.is_some() || self.check.is_some() {
+            pixel_rect(button.widget().clip())?
+        } else {
+            bounds
+        };
         let Some(clip) = draw.context.clip.intersection(clip_bounds) else {
             return Ok(());
         };
@@ -3563,21 +3595,17 @@ impl ButtonLayout {
             clip,
             ..draw.context.clone()
         };
-        // A menu item's gadget paints its box inside the CSS margin (gtk_css_gadget_draw).
-        let frame = match &self.menu_item {
-            Some(_) => event_window_geometry(allocation, self.style.margin)
-                .ok()
-                .map(pixel_rect)
-                .transpose()?,
-            None => Some(bounds),
-        };
+        // Paint the button's CSS box inside its margin so hover/active fill matches the
+        // allocated hit area uniformly across rounded corners and borders.
+        let frame = event_window_geometry(allocation, self.style.margin)
+            .ok()
+            .map(pixel_rect)
+            .transpose()?;
         if let Some(bounds) = frame {
             self.draw_frame(&context, bounds)?;
         }
         if let Some(menu_item) = &self.menu_item {
             menu_item.draw(&context, allocation)?;
-        } else if let Some(model) = &self.model {
-            model.draw(&context)?;
         } else if let Some(check) = &self.check {
             check.draw(&context)?;
         } else if let Some(image) = &self.image {
@@ -3595,59 +3623,7 @@ impl ButtonLayout {
         context: &WidgetDrawContext,
         bounds: PixelRect,
     ) -> Result<(), WidgetClassError> {
-        let style = &self.style;
-        style.check_uniform_border_paint().map_err(class_error)?;
-        if !style.border_radii.is_right_angled() {
-            let fills = crate::scale::ScalePainter::rounded_fills(
-                style,
-                bounds,
-                context.clip,
-                style.border_width,
-            )
-            .map_err(class_error)?;
-            return context.paint_vector_paints(&fills).map_err(class_error);
-        }
-        if !context.paint_opaque_background(bounds, style)? {
-            let paints = style.background_fills(bounds, None).map_err(class_error)?;
-            context.paint_vector_paints(&paints).map_err(class_error)?;
-        }
-        let border = style
-            .border_width
-            .min(bounds.width() / 2)
-            .min(bounds.height() / 2);
-        let border_color = style
-            .border
-            .convert(crate::color::RgbProfile::Srgb)
-            .color
-            .to_pixel();
-        let inner_height = bounds.height() - border * 2;
-        for (x, y, width, height) in [
-            (bounds.x(), bounds.y(), bounds.width(), border),
-            (
-                bounds.x(),
-                bounds.bottom() - i64::from(border),
-                bounds.width(),
-                border,
-            ),
-            (
-                bounds.x(),
-                bounds.y() + i64::from(border),
-                border,
-                inner_height,
-            ),
-            (
-                bounds.right() - i64::from(border),
-                bounds.y() + i64::from(border),
-                border,
-                inner_height,
-            ),
-        ] {
-            if width != 0 && height != 0 {
-                let rect = PixelRect::new(x, y, width, height).map_err(class_error)?;
-                context.fill(rect, border_color)?;
-            }
-        }
-        Ok(())
+        crate::css_paint::paint_css_box(&self.style, context, bounds).map_err(class_error)
     }
 }
 
@@ -3711,6 +3687,22 @@ impl WidgetClass for ButtonWidgetClass {
             item.direction_changed(widget.direction());
         }
         let _ = widget.queue_resize();
+    }
+
+    fn state_flags_changed(&self, change: &WidgetStateFlagsChange) {
+        if change.current.contains(WidgetStateFlags::BACKDROP)
+            && !change.previous.contains(WidgetStateFlags::BACKDROP)
+        {
+            if let Some(button) = self.button() {
+                button.inner.pointer_owned.set(false);
+                let mut state = button.interaction();
+                if state.inside || state.pressed {
+                    state.inside = false;
+                    state.pressed = false;
+                    button.interaction_changed(state);
+                }
+            }
+        }
     }
 
     fn draw(&self, draw: &WidgetDraw) -> bool {

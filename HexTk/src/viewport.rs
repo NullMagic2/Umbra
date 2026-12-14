@@ -10,7 +10,7 @@
 use crate::adjustment::{Adjustment, AdjustmentError, AdjustmentSnapshot};
 use crate::box_layout::BoxOrientation;
 use crate::container::{Container, ContainerClass, ContainerDrawFailure, ContainerError};
-use crate::frame::FrameShadowType;
+use crate::widget_layout::FrameShadowType;
 use crate::gdk_event::GdkEventMask;
 use crate::gdk_window::{GdkWindow, GdkWindowError};
 use crate::geometry::{GdkRectangle, GeometryError, PixelRect};
@@ -1286,7 +1286,9 @@ impl Viewport {
         let events = widget.get_events();
         // gtk_viewport_realize: outer = events + scroll, view = none, bin = events (touch and
         // smooth scroll stay unselected: core input reports neither).
-        let outer_events = events.union(GdkEventMask::SCROLL);
+        let outer_events = events
+            .union(GdkEventMask::SCROLL)
+            .union(GdkEventMask::SMOOTH_SCROLL);
         let allocation = widget.allocation();
         let backend = parent.native_display();
         let windows = backend

@@ -67,9 +67,6 @@ struct Parser<'a> {
 }
 
 impl Xml {
-    pub(crate) fn parse(input: &str) -> Result<Self, XmlError> {
-        Self::parse_mode(input, false)
-    }
 
     // Rich text uses GMarkup lexical rules (ignored passthroughs, XML-1.1 numeric references);
     // text-event boundaries are kept so an accelerator marker cannot span a passthrough.

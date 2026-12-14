@@ -1151,6 +1151,8 @@ fn decode_font_name(data: &[u8]) -> Result<String, FontError> {
 
 /// Immutable owned static OpenType font, safe to share without mutable parser state.
 pub struct Font {
+    // Process-unique face identity for caches keyed by glyph.
+    id: u64,
     bytes: Arc<[u8]>,
     outlines: FontOutlines,
     hmtx: Table,
@@ -1342,7 +1344,9 @@ impl Font {
             cblc: find(*b"CBLC"),
             sbix: find(*b"sbix"),
         };
+        static NEXT_FONT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Ok(Self {
+            id: NEXT_FONT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             bytes,
             outlines,
             hmtx,
@@ -1613,6 +1617,16 @@ impl Font {
 
     /// Decode an unhinted outline atomically, keeping TrueType composite order and numbered
     /// attachments (phantom ones refuse). Unscaled design units; CFF1 work is bounded.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// OS2 usWeightClass (400 regular, 700 bold); None without the table.
+    pub(crate) fn weight_class(&self) -> Option<u16> {
+        let data = self.os2?.data(&self.bytes).ok()?;
+        u16_at(data, OS2_WEIGHT_CLASS_OFFSET).ok()
+    }
+
     pub fn glyph_outline(&self, glyph: GlyphId) -> Result<GlyphOutline, FontError> {
         self.check_glyph(glyph)?;
         if let FontOutlines::Cff(table) = self.outlines {

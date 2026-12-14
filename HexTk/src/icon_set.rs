@@ -948,7 +948,9 @@ pub struct IconFactories(Rc<IconFactoryRegistry>);
 struct IconFactoryRegistry {
     callers: RefCell<Vec<IconFactory>>,
     all: RefCell<Vec<Weak<IconFactoryEntries>>>,
-    builtin: IconFactory,
+    // Built at the first stock lookup: every style context and image owns a
+    // registry, and few of them ever serve one.
+    builtin: std::cell::OnceCell<IconFactory>,
 }
 
 impl Default for IconFactories {
@@ -962,8 +964,12 @@ impl IconFactories {
         Self(Rc::new(IconFactoryRegistry {
             callers: RefCell::new(Vec::new()),
             all: RefCell::new(Vec::new()),
-            builtin: builtin_icon_factory(),
+            builtin: std::cell::OnceCell::new(),
         }))
+    }
+
+    fn builtin(&self) -> &IconFactory {
+        self.0.builtin.get_or_init(builtin_icon_factory)
     }
 
     pub fn add(&self, factory: &IconFactory) {
@@ -982,11 +988,11 @@ impl IconFactories {
     pub fn lookup_default(&self, stock_id: &str) -> Option<IconSet> {
         let callers = self.0.callers.borrow();
         let found = callers.iter().find_map(|factory| factory.lookup(stock_id));
-        found.or_else(|| self.0.builtin.lookup(stock_id))
+        found.or_else(|| self.builtin().lookup(stock_id))
     }
 
     pub fn list_ids(&self) -> Vec<String> {
-        let mut names: BTreeSet<_> = self.0.builtin.0.borrow().keys().cloned().collect();
+        let mut names: BTreeSet<_> = self.builtin().0.borrow().keys().cloned().collect();
         let factories: Vec<_> = self
             .0
             .all

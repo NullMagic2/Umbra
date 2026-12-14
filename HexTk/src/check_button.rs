@@ -485,7 +485,7 @@ impl CheckButtonLayout {
     // border and padding; a negative margin can shrink the gadget, never below zero.
     fn indicator_size(&self) -> Result<[i32; 2], WidgetClassError> {
         let style = self.indicator.computed();
-        let insets = crate::legacy_style::css_gadget_insets(style.clone()).map_err(class_error)?;
+        let insets = crate::css_paint::css_gadget_insets(style.clone()).map_err(class_error)?;
         let content = |minimum: u32| {
             if minimum > 0 {
                 minimum
@@ -582,7 +582,7 @@ impl CheckButtonLayout {
             clip = clip.union(&child.clip()).map_err(class_error)?;
         }
         let gadget =
-            crate::legacy_style::css_gadget_clip(self.indicator.computed(), indicator, None)
+            crate::css_paint::css_gadget_clip(self.indicator.computed(), indicator, None)
                 .map_err(class_error)?;
         clip = clip.union(&gadget).map_err(class_error)?;
         widget.set_allocation_clip(clip)
@@ -595,13 +595,40 @@ impl CheckButtonLayout {
             return Ok(());
         };
         let computed = self.indicator.computed();
+        let skip_unchecked_builtin = !self.checked
+            && !self.inconsistent
+            && matches!(
+                computed.icon_source,
+                Some(crate::css::CssIconSource::Builtin { .. })
+            );
         crate::container::draw_css_style_box(computed.clone(), context, allocation)?;
+        if skip_unchecked_builtin {
+            return Ok(());
+        }
         let content =
-            crate::legacy_style::css_gadget_content(computed, allocation).map_err(class_error)?;
+            crate::css_paint::css_gadget_content(computed.clone(), allocation).map_err(class_error)?;
         if content.width <= 0 || content.height <= 0 {
             return Ok(());
         }
-        let request = crate::legacy_style::CssIconPaintRequest {
+        if self.radio && self.checked && !self.inconsistent {
+            if let Some((dot_rect, radius, color)) =
+                crate::css_paint::builtin_option_dot(&computed, content)
+            {
+                if context
+                    .fill_rounded_box(
+                        dot_rect,
+                        radius,
+                        color,
+                        0,
+                        crate::surface::RgbaPixel::TRANSPARENT,
+                    )
+                    .map_err(class_error)?
+                {
+                    return Ok(());
+                }
+            }
+        }
+        let request = crate::css_paint::CssIconPaintRequest {
             bounds: LogicalRect {
                 x: f64::from(content.x),
                 y: f64::from(content.y),

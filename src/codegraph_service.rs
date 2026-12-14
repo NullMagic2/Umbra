@@ -551,19 +551,6 @@ impl CodeGraphSnapshot {
         out
     }
 
-    /// Returns the symbol's source slice (used by internal callers & tests).
-    pub fn symbol_source(&self, module: &str, symbol_id: &str, body_only: bool) -> Result<String, GraphError> {
-        let key = self.resolve_module_name(module)?;
-        let m = &self.modules[&key];
-        let id = SymbolId::from(symbol_id);
-        let symbol = m.outline.find(&id).ok_or_else(|| GraphError::UnknownSymbol {
-            module: key.clone(),
-            symbol: symbol_id.to_owned(),
-        })?;
-        let span = if body_only { symbol.body_span.unwrap_or(symbol.span) } else { symbol.span };
-        source_slice(&m.source, span.start_byte, span.end_byte).map(str::to_owned)
-    }
-
     /// Returns symbol source with file/line citation and bounded adjacent comments above & below.
     pub fn symbol_source_with_context(
         &self,
@@ -1395,14 +1382,12 @@ fn source_slice(source: &str, start: usize, end: usize) -> Result<&str, GraphErr
     source.get(start..end).ok_or(GraphError::InvalidSpan { start, end })
 }
 
-fn truncate_utf8(mut text: String, max_chars: usize, notice: &str) -> String {
+fn truncate_utf8(text: String, max_chars: usize, notice: &str) -> String {
     if text.chars().count() <= max_chars {
-        return text;
+        text
+    } else {
+        crate::util::truncate_with_suffix(&text, max_chars, notice)
     }
-    let i = text.char_indices().nth(max_chars).map(|(i, _)| i).unwrap_or(text.len());
-    text.truncate(i);
-    text.push_str(notice);
-    text
 }
 
 #[cfg(test)]
@@ -1422,10 +1407,9 @@ mod tests {
         .unwrap();
         let snap = s.snapshot();
         let hit = snap.search_symbols("add", 10).into_iter().next().unwrap();
-        let src = snap.symbol_source(&hit.module, &hit.id, false).unwrap();
-        assert!(src.contains("fn add"));
-        assert!(!src.contains("fn main"));
         let ctx = snap.symbol_source_with_context(&hit.module, &hit.id, false).unwrap();
+        assert!(ctx.contains("fn add"));
+        assert!(!ctx.contains("fn main"));
         assert!(ctx.contains("Citation:"));
         assert!(ctx.contains("Adds two numbers"));
         assert!(ctx.contains("trailing note"));

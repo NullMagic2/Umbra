@@ -16,8 +16,6 @@ mod cursor;
 pub mod drag_grab;
 pub mod error_trap;
 pub mod input;
-#[cfg(target_os = "linux")]
-pub(crate) mod linux_uapi;
 pub use cursor::{
     MAX_X11_CURSOR_EDGE, MAX_X11_CURSOR_GLYPH, X11_CURSOR_REPLACEMENT_VERSION,
     X11CursorAnimationFrame, X11CursorCapabilities, X11CursorDither, X11CursorImage,
@@ -27,18 +25,11 @@ pub mod outputs;
 #[path = "x11_pixel.rs"]
 mod pixel;
 pub mod report;
-pub mod scale_policy;
-pub mod wm;
 pub mod xsettings;
 use crate::geometry::{PixelDimensions, PixelRect};
 use crate::icc::{IccError, IccProfile};
 use crate::identity::OwnerId;
 use crate::surface::CpuSurface;
-#[cfg(target_os = "linux")]
-use crate::vulkan::dma_buf::{
-    VULKAN_DMA_BUF_ABGR8888, VULKAN_DMA_BUF_ARGB8888, VULKAN_DMA_BUF_LINEAR_MODIFIER,
-    VulkanDmaBufFormat, VulkanDmaBufFrame, VulkanDmaBufLayout,
-};
 use crate::x11_keyboard::{
     X11CoreKeymap, X11CoreModifierMap, X11KeyboardError, X11KeyboardMappingRequest,
     X11KeyboardRange, X11ModifierMappingRequest,
@@ -76,33 +67,7 @@ pub const MAX_X11_PROTOCOL_EPOCHS: usize = 256;
 /// WM_PROTOCOLS atoms the protocol editor reads or writes; longer lists are refused unwritten.
 pub const MAX_X11_WM_PROTOCOL_ATOMS: usize = 64;
 #[cfg(target_os = "linux")]
-const DRI3_PIXMAP_FROM_BUFFERS_OPCODE: u8 = 7;
-#[cfg(target_os = "linux")]
-const DRI3_PIXMAP_FROM_BUFFERS_BYTES: usize = 64;
-#[cfg(target_os = "linux")]
-const DRI3_PIXEL_BYTES: u64 = 4;
-#[cfg(target_os = "linux")]
-const DRI3_PIXEL_BITS: u8 = (DRI3_PIXEL_BYTES * u8::BITS as u64) as u8;
-#[cfg(target_os = "linux")]
-const DRI3_COLOR_DEPTH: u8 = 24;
-#[cfg(target_os = "linux")]
-const DRI3_LOW_COLOR_MASK: u32 = 0x0000ff;
-#[cfg(target_os = "linux")]
-const DRI3_GREEN_COLOR_MASK: u32 = 0x00ff00;
-#[cfg(target_os = "linux")]
-const DRI3_HIGH_COLOR_MASK: u32 = 0xff0000;
-#[cfg(target_os = "linux")]
-const DRI3_TRUE_COLOR_CLASS: u8 = X11_VISUAL_TRUE_COLOR;
-#[cfg(target_os = "linux")]
-const DRI3_UNUSED_PLANES: usize = 3;
-#[cfg(target_os = "linux")]
 const OPCODE_FREE_PIXMAP: u8 = 54;
-#[cfg(target_os = "linux")]
-const PRESENT_PIXMAP_OPCODE: u8 = 1;
-#[cfg(target_os = "linux")]
-const PRESENT_PIXMAP_BYTES: usize = 72;
-#[cfg(target_os = "linux")]
-const PRESENT_PIXMAP_ZERO_FIELDS: usize = 8;
 
 const PROTOCOL_MAJOR: u16 = 11;
 const PROTOCOL_MINOR: u16 = 0;
@@ -1471,67 +1436,6 @@ impl X11Dri3Modifiers {
     }
 }
 
-/// Connection-owned server pixmap for an imported GPU payload; destroying its window does not free
-/// it. Needs explicit free or close; copy/drop do nothing native.
-#[cfg(target_os = "linux")]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct X11Dri3Pixmap {
-    owner: OwnerId,
-    id: u32,
-    window: X11Window,
-    layout: VulkanDmaBufLayout,
-    request: X11Request,
-}
-
-#[cfg(target_os = "linux")]
-impl X11Dri3Pixmap {
-    /// Server resource identity, without cross-connection authority.
-    pub const fn id(self) -> u32 {
-        self.id
-    }
-
-    /// Original depth/visual target; not a current window-liveness observation.
-    pub const fn window(self) -> X11Window {
-        self.window
-    }
-
-    /// Exact original image layout, without external device/profile qualification.
-    pub const fn layout(self) -> VulkanDmaBufLayout {
-        self.layout
-    }
-
-    /// Completely written import request, not by itself server acceptance.
-    pub const fn request(self) -> X11Request {
-        self.request
-    }
-}
-
-/// Immutable native preparation identity with a barrier-qualified event selection and setup-derived
-/// storage order. Grants no raw-command authority; imports recheck tokens.
-#[cfg(target_os = "linux")]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct X11Dri3OutputTarget {
-    selection: X11PresentSelection,
-    format: VulkanDmaBufFormat,
-}
-
-#[cfg(target_os = "linux")]
-impl X11Dri3OutputTarget {
-    pub const fn window(self) -> X11Window {
-        self.selection.window
-    }
-
-    /// Exact selected and barrier-qualified Complete/Idle namespace.
-    pub const fn selection(self) -> X11PresentSelection {
-        self.selection
-    }
-
-    /// Original matching root visual's RGBA/BGRA storage choice.
-    pub const fn format(self) -> VulkanDmaBufFormat {
-        self.format
-    }
-}
-
 /// Literal target-specific capability bits, not driver or implemented-command proof.
 /// Future bits are preserved; advertised fence/syncobj support creates no resources.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2394,7 +2298,6 @@ pub struct X11Connection {
     atoms: BTreeMap<X11AtomName, X11Atom>,
     screen_icc_observer: Option<ScreenIccObserver>,
     output_watch: Option<outputs::OutputWatchState>,
-    scale_policy: Option<scale_policy::PolicyOwner>,
     class_frozen: BTreeSet<u32>,
     composites: BTreeMap<u32, composite::CompositeRecord>,
     drag_grab: Option<drag_grab::DragGrabRecord>,
@@ -2408,8 +2311,6 @@ pub struct X11Connection {
     present_opcode: Option<u8>,
     dri3_negotiation: Option<(u8, X11GpuProtocolVersion)>,
     present_selections: Vec<X11PresentSelection>,
-    #[cfg(target_os = "linux")]
-    dri3_pixmaps: Vec<X11Dri3Pixmap>,
     queued: VecDeque<DeferredMessage>,
     incoming: Vec<u8>,
 }
@@ -2516,7 +2417,6 @@ impl X11Connection {
             atoms: BTreeMap::new(),
             screen_icc_observer: None,
             output_watch: None,
-            scale_policy: None,
             class_frozen: BTreeSet::new(),
             composites: BTreeMap::new(),
             drag_grab: None,
@@ -2530,8 +2430,6 @@ impl X11Connection {
             present_opcode: None,
             dri3_negotiation: None,
             present_selections: Vec::new(),
-            #[cfg(target_os = "linux")]
-            dri3_pixmaps: Vec::new(),
             queued: VecDeque::new(),
             incoming: Vec::new(),
         })
@@ -3440,224 +3338,6 @@ impl X11Connection {
             return Err(X11Error::Unsupported("DRI3 requires version 1.2"));
         }
         Ok(opcode)
-    }
-    #[cfg(target_os = "linux")]
-    fn dri3_frame_format(&self) -> Result<VulkanDmaBufFormat, X11Error> {
-        if !cfg!(all(target_arch = "x86_64", target_pointer_width = "64")) {
-            return Err(X11Error::Unsupported(
-                "DRI3 descriptor transfer requires Linux x86-64 LP64",
-            ));
-        }
-        let visual = self.screen().visual;
-        if visual.class != DRI3_TRUE_COLOR_CLASS
-            || !matches!(visual.depth, DRI3_COLOR_DEPTH | DRI3_PIXEL_BITS)
-            || visual.green_mask != DRI3_GREEN_COLOR_MASK
-            || !self.setup.formats.iter().any(|format| {
-                format.depth == visual.depth && format.bits_per_pixel == DRI3_PIXEL_BITS
-            })
-        {
-            return Err(X11Error::Unsupported(
-                "DRI3 root visual requires supported 32-bit TrueColor storage",
-            ));
-        }
-        match (visual.red_mask, visual.blue_mask) {
-            (DRI3_HIGH_COLOR_MASK, DRI3_LOW_COLOR_MASK) => Ok(VulkanDmaBufFormat::Bgra8888),
-            (DRI3_LOW_COLOR_MASK, DRI3_HIGH_COLOR_MASK) => Ok(VulkanDmaBufFormat::Rgba8888),
-            _ => Err(X11Error::Unsupported(
-                "DRI3 root color masks lack an exact RGBA/BGRA representation",
-            )),
-        }
-    }
-
-    /// Negotiate DRI3 1.2 and Present 1.0, then select Complete/Idle interests, confirmed by a
-    /// core barrier. Dropping the target never deselects.
-    #[cfg(target_os = "linux")]
-    pub fn prepare_dri3_output(
-        &mut self,
-        window: X11Window,
-    ) -> Result<X11Dri3OutputTarget, X11Error> {
-        self.check_window(window)?;
-        let format = self.dri3_frame_format()?;
-        let dri3 = X11GpuProtocolVersion {
-            major: GPU_PROTOCOL_MAJOR_VERSION,
-            minor: DRI3_MODIFIERS_MINIMUM_MINOR,
-        };
-        self.query_gpu_protocol(X11GpuProtocol::Dri3, dri3)?;
-        self.dri3_opcode()?;
-        let present = X11GpuProtocolVersion {
-            major: GPU_PROTOCOL_MAJOR_VERSION,
-            minor: 0,
-        };
-        if self
-            .query_gpu_protocol(X11GpuProtocol::Present, present)?
-            .is_none()
-        {
-            return Err(X11Error::Unsupported("Present absent on this connection"));
-        }
-        let selection = self.select_present_events(
-            window,
-            X11PresentEventMask::COMPLETE.union(X11PresentEventMask::IDLE),
-        )?;
-        if let Err(error) = self.confirm(&[selection.request]) {
-            self.present_selections
-                .retain(|current| *current != selection);
-            return Err(error);
-        }
-        Ok(X11Dri3OutputTarget { selection, format })
-    }
-
-    /// Import a completed GPU frame via DRI3 1.2+ PixmapFromBuffers (Linux x86-64, opaque linear
-    /// RGBA/BGRA), confirmed by a core barrier. Blocking work belongs on X11Worker.
-    #[cfg(target_os = "linux")]
-    pub fn import_dri3_frame(
-        &mut self,
-        window: X11Window,
-        frame: &VulkanDmaBufFrame,
-    ) -> Result<X11Dri3Pixmap, X11Error> {
-        self.check_window(window)?;
-        let expected_format = self.dri3_frame_format()?;
-        let opcode = self.dri3_opcode()?;
-        let layout = frame.layout();
-        let visual = self.screen().visual;
-        let fourcc = match expected_format {
-            VulkanDmaBufFormat::Rgba8888 => VULKAN_DMA_BUF_ABGR8888,
-            VulkanDmaBufFormat::Bgra8888 => VULKAN_DMA_BUF_ARGB8888,
-        };
-        if frame.format() != expected_format
-            || layout.drm_fourcc != fourcc
-            || layout.modifier != VULKAN_DMA_BUF_LINEAR_MODIFIER
-        {
-            return Err(X11Error::Unsupported(
-                "DRI3 frame encoding and root visual do not match",
-            ));
-        }
-        let width =
-            u16::try_from(layout.dimensions.width()).map_err(|_| X11Error::Limit("DRI3 width"))?;
-        let height = u16::try_from(layout.dimensions.height())
-            .map_err(|_| X11Error::Limit("DRI3 height"))?;
-        let stride = u32::try_from(layout.row_pitch).map_err(|_| X11Error::Limit("DRI3 stride"))?;
-        let offset = u32::try_from(layout.offset).map_err(|_| X11Error::Limit("DRI3 offset"))?;
-        let row_bytes = u64::from(width) * DRI3_PIXEL_BYTES;
-        let used_bytes = layout
-            .row_pitch
-            .checked_mul(u64::from(height).saturating_sub(1))
-            .and_then(|prefix| prefix.checked_add(row_bytes));
-        if width == 0
-            || height == 0
-            || layout.row_pitch < row_bytes
-            || used_bytes.is_none_or(|used| used > layout.plane_bytes)
-            || layout
-                .offset
-                .checked_add(layout.plane_bytes)
-                .is_none_or(|end| end > layout.allocation_bytes)
-        {
-            return Err(X11Error::Invalid(
-                "DRI3 frame exceeds its actual image allocation",
-            ));
-        }
-        let modifiers = self.query_dri3_modifiers(window, visual.depth, DRI3_PIXEL_BITS)?;
-        if !modifiers.window.contains(&layout.modifier)
-            && !modifiers.screen.contains(&layout.modifier)
-        {
-            return Err(X11Error::Unsupported(
-                "actual DMA_BUF modifier absent from target advertisements",
-            ));
-        }
-        let id = self.allocate_resource()?;
-        let mut bytes = request(
-            opcode,
-            DRI3_PIXMAP_FROM_BUFFERS_OPCODE,
-            DRI3_PIXMAP_FROM_BUFFERS_BYTES,
-        );
-        put_u32(&mut bytes, id);
-        put_u32(&mut bytes, window.id);
-        bytes.extend([1, 0, 0, 0]);
-        put_u16(&mut bytes, width);
-        put_u16(&mut bytes, height);
-        put_u32(&mut bytes, stride);
-        put_u32(&mut bytes, offset);
-        bytes.resize(bytes.len() + DRI3_UNUSED_PLANES * 2 * WORD_BYTES, 0);
-        bytes.extend([visual.depth, DRI3_PIXEL_BITS, 0, 0]);
-        bytes.extend(layout.modifier.to_le_bytes());
-        let request = self.send_descriptor_request(&bytes, frame.fd())?;
-        if let Err(error) = self.confirm(&[request]) {
-            // The pixmap may exist unless the server rejected it; a closed stream frees it anyway.
-            let rejected = matches!(&error, X11Error::ServerRequest(e) if e.is_for(request));
-            if !rejected && !self.is_closed() {
-                let _ = self.resource_request(OPCODE_FREE_PIXMAP, id);
-            }
-            return Err(error);
-        }
-        let pixmap = X11Dri3Pixmap {
-            owner: self.owner,
-            id,
-            window,
-            layout,
-            request,
-        };
-        self.dri3_pixmaps.push(pixmap);
-        Ok(pixmap)
-    }
-
-    /// Send FreePixmap for an exact live imported token; retires local copies after a full write
-    /// without claiming server release. Window destruction frees no pixmaps.
-    #[cfg(target_os = "linux")]
-    pub fn free_dri3_pixmap(&mut self, pixmap: X11Dri3Pixmap) -> Result<X11Request, X11Error> {
-        self.check_pixmap(pixmap)?;
-        let request = self.resource_request(OPCODE_FREE_PIXMAP, pixmap.id)?;
-        self.dri3_pixmaps.retain(|slot| *slot != pixmap);
-        Ok(request)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn check_pixmap(&self, pixmap: X11Dri3Pixmap) -> Result<(), X11Error> {
-        if self.stream.is_none() {
-            return Err(X11Error::Closed);
-        }
-        if !self.dri3_pixmaps.contains(&pixmap) {
-            return Err(X11Error::InvalidPixmap);
-        }
-        Ok(())
-    }
-
-    /// Submit an imported pixmap at window origin; needs live Complete+Idle interests. A full
-    /// write proves neither acceptance nor visibility; freeing is separate.
-    #[cfg(target_os = "linux")]
-    pub fn present_dri3_pixmap(
-        &mut self,
-        selection: X11PresentSelection,
-        pixmap: X11Dri3Pixmap,
-        serial: u32,
-        schedule: X11PresentMscSchedule,
-    ) -> Result<X11Request, X11Error> {
-        self.check_present_selection(selection)?;
-        if selection.window != pixmap.window {
-            return Err(X11Error::Invalid(
-                "Present pixmap and event selection windows differ",
-            ));
-        }
-        if !selection
-            .mask
-            .contains(X11PresentEventMask::COMPLETE.union(X11PresentEventMask::IDLE))
-        {
-            return Err(X11Error::Invalid(
-                "Present pixmap requires Complete and Idle interests",
-            ));
-        }
-        self.check_pixmap(pixmap)?;
-        let mut bytes = request(
-            selection.opcode,
-            PRESENT_PIXMAP_OPCODE,
-            PRESENT_PIXMAP_BYTES,
-        );
-        put_u32(&mut bytes, selection.window.id);
-        put_u32(&mut bytes, pixmap.id);
-        put_u32(&mut bytes, serial);
-        // Both regions, packed zero x/y offsets, CRTC, wait/idle fences, options
-        // and padding use their protocol zero identities. GPU work is complete.
-        bytes.resize(bytes.len() + PRESENT_PIXMAP_ZERO_FIELDS * WORD_BYTES, 0);
-        schedule.encode(&mut bytes);
-        self.send(&bytes)
     }
 
     /// Allocate one event identity and send Present SelectInput; needs Present negotiation.
@@ -5003,28 +4683,6 @@ impl X11Connection {
         let request = self.next_request(bytes)?;
         let stream = self.stream.as_mut().ok_or(X11Error::Closed)?;
         if let Err(error) = stream.write_all(bytes) {
-            return self.close_with(error.into());
-        }
-        self.sequence = request.sequence;
-        Ok(request)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn send_descriptor_request(
-        &mut self,
-        bytes: &[u8],
-        descriptor: std::os::fd::BorrowedFd<'_>,
-    ) -> Result<X11Request, X11Error> {
-        let request = self.next_request(bytes)?;
-        let stream = self.stream.as_mut().ok_or(X11Error::Closed)?;
-        let transferred = match linux_uapi::send_fd(stream, bytes, descriptor) {
-            Ok(0) => return self.close_with(io::Error::from(io::ErrorKind::WriteZero).into()),
-            Ok(count) => count,
-            Err(error) => return self.close_with(error.into()),
-        };
-        // Rights are already transferred with the positive prefix. Ordinary
-        // suffix writes cannot repeat them, even across EINTR or a short write.
-        if let Err(error) = stream.write_all(&bytes[transferred..]) {
             return self.close_with(error.into());
         }
         self.sequence = request.sequence;

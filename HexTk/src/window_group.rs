@@ -634,8 +634,6 @@ struct EnvironmentInner {
     registered: Signal<Window>,
     native_services: RefCell<Option<WindowNativeServices>>,
     toolkit_references: RefCell<Vec<Window>>,
-    debugging: crate::inspector::InspectorState,
-    xembed: crate::xembed::XEmbedState,
 }
 
 /// Explicit application scope replaces ambient process-global mutable registries.
@@ -677,8 +675,6 @@ impl WindowEnvironment {
             registered: Signal::new(),
             native_services: RefCell::new(None),
             toolkit_references: RefCell::new(Vec::new()),
-            debugging: crate::inspector::InspectorState::default(),
-            xembed: crate::xembed::XEmbedState::default(),
         }))
     }
 
@@ -717,14 +713,6 @@ impl WindowEnvironment {
         drop(retired);
     }
 
-    pub(crate) fn debugging(&self) -> &crate::inspector::InspectorState {
-        &self.0.debugging
-    }
-
-    pub(crate) fn xembed(&self) -> &crate::xembed::XEmbedState {
-        &self.0.xembed
-    }
-
     pub fn default_group(&self) -> WindowGroup {
         self.0.default_group.clone()
     }
@@ -741,13 +729,7 @@ impl WindowEnvironment {
             .collect()
     }
 
-    pub(crate) fn connect_registered(&self, callback: impl Fn(&Window) + 'static) -> HandlerId {
-        self.0.registered.connect(callback)
-    }
 
-    pub(crate) fn disconnect_registered(&self, handler: HandlerId) -> bool {
-        self.0.registered.disconnect(handler)
-    }
 
     // Window calls this only after its body and internal observers are ready.
     // Registration is committed before callbacks run.

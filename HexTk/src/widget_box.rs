@@ -12,7 +12,6 @@
 
 use crate::box_layout::{BOX_PADDING_EDGES, BoxChild, BoxLayout, BoxLayoutError, BoxOrientation};
 use crate::geometry::{GdkRectangle, GeometryError, PixelRect};
-use crate::grid::GridBaselinePosition;
 use crate::identity::OwnerId;
 use crate::layout::{LayoutError, MAX_PIXEL_COUNT, RequestedSize, distribute_natural_allocation};
 use crate::signal::{HandlerId, Signal};
@@ -32,7 +31,13 @@ use std::fmt;
 use std::rc::{Rc, Weak};
 
 /// Shared Top/Center/Bottom baseline vocabulary, without a duplicated protocol.
-pub type WidgetBoxBaselinePosition = GridBaselinePosition;
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WidgetBoxBaselinePosition {
+    Top,
+    #[default]
+    Center,
+    Bottom,
+}
 const MIN_WIDGET_BOX_CONTENT_EXTENT: u32 = 1;
 const WIDGET_BOX_NOTIFY_DETAILS: [&str; 4] =
     ["spacing", "homogeneous", "baseline-position", "orientation"];
@@ -758,14 +763,6 @@ impl WidgetBox {
         Self::with_widget_policy(widget, orientation, spacing, true)
     }
 
-    // Composite layout retains parent services without GtkBox child-property notices.
-    pub(crate) fn with_internal_widget(
-        widget: WidgetState,
-        orientation: BoxOrientation,
-        spacing: i16,
-    ) -> Self {
-        Self::with_widget_policy(widget, orientation, spacing, false)
-    }
 
     fn with_widget_policy(
         widget: WidgetState,
@@ -862,6 +859,47 @@ impl WidgetBox {
         self.css_observation(Some(id))
     }
 
+    /// Zero-allocation sibling position for positional pseudo-classes (`:first-child`,
+    /// `:last-child`, `:nth-child`, `:only-child`) when no `+`/`~` sibling combinators exist.
+    pub(crate) fn css_child_position(
+        &self,
+        child: &WidgetState,
+    ) -> Result<crate::css::CssSiblingPosition, WidgetBoxError> {
+        let state = self.inner.state.borrow();
+        let children = &state.snapshot.children;
+        let target = children
+            .iter()
+            .find(|entry| entry.widget.shares_state_with(child))
+            .map(|entry| entry.id)
+            .ok_or(WidgetBoxError::MissingChild)?;
+        let mut by_id: Option<BTreeMap<WidgetBoxChildId, usize>> = None;
+        let mut index = None;
+        let mut count: u32 = 0;
+        for (pos, id) in state.css_order.iter().enumerate() {
+            let entry = if let Some(direct) = children.get(pos).filter(|c| c.id == *id) {
+                direct
+            } else {
+                let map = by_id.get_or_insert_with(|| {
+                    children
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| (c.id, i))
+                        .collect()
+                });
+                let child_idx = *map.get(id).ok_or(WidgetBoxError::MissingChild)?;
+                &children[child_idx]
+            };
+            if *id == target {
+                index = Some(count);
+                count += 1;
+            } else if shown(&entry.widget) {
+                count += 1;
+            }
+        }
+        let index = index.ok_or(WidgetBoxError::MissingChild)?;
+        crate::css::CssSiblingPosition::new(index, count).map_err(|_| WidgetBoxError::Style)
+    }
+
     /// A target is positioned among the visible siblings in CSS order, counting itself.
     pub(crate) fn css_observation(
         &self,
@@ -872,9 +910,23 @@ impl WidgetBox {
         let mut position = None;
         if let Some(target) = target {
             Self::child_index(&state, target)?;
+            let children = &state.snapshot.children;
+            let mut by_id: Option<BTreeMap<WidgetBoxChildId, usize>> = None;
             let mut index = None;
-            for id in &state.css_order {
-                let child = &state.snapshot.children[Self::child_index(&state, *id)?];
+            for (pos, id) in state.css_order.iter().enumerate() {
+                let child = if let Some(direct) = children.get(pos).filter(|c| c.id == *id) {
+                    direct
+                } else {
+                    let map = by_id.get_or_insert_with(|| {
+                        children
+                            .iter()
+                            .enumerate()
+                            .map(|(i, c)| (c.id, i))
+                            .collect()
+                    });
+                    let child_idx = *map.get(id).ok_or(WidgetBoxError::MissingChild)?;
+                    &children[child_idx]
+                };
                 if *id == target {
                     index = Some(nodes.len() as u32);
                 } else if !shown(&child.widget) {
@@ -1937,15 +1989,6 @@ impl WidgetBoxLayoutCapture {
         measure_box(&snapshot, requests, outer_padding)
     }
 
-    pub(crate) fn preview_allocation(
-        &self,
-        requests: &[WidgetBoxChildRequest],
-        rectangle: PixelRect,
-        outer_padding: u32,
-        baseline: Option<i32>,
-    ) -> Result<WidgetBoxAllocation, WidgetBoxError> {
-        allocate_box(&self.snapshot, requests, rectangle, outer_padding, baseline)
-    }
 
     pub fn measure(
         &self,

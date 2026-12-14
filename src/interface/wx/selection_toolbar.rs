@@ -71,10 +71,7 @@ fn is_dark(c: Colour) -> bool {
     299 * u32::from(c.r) + 587 * u32::from(c.g) + 114 * u32::from(c.b) < 128_000
 }
 
-fn mix(a: Colour, b: Colour, t: f32) -> Colour {
-    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
-    Colour::rgb(f(a.r, b.r), f(a.g, b.g), f(a.b, b.b))
-}
+use super::mix_colour as mix;
 
 fn segment_at(panel: &Panel, count: usize, x: i32, y: i32) -> Option<usize> {
     let size = panel.get_client_size();

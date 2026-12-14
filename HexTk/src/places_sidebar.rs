@@ -729,6 +729,10 @@ impl PlacesSidebar {
         let mut rows = Vec::new();
         for place in places {
             let button = Button::new(place.title.clone());
+            // Rows read as a list: icon and name start at the row's leading edge.
+            button
+                .set_xalign(0.)
+                .map_err(|_| PlacesError::InvalidText)?;
             if let Some(icon_name) = &place.icon_name {
                 let image = crate::image::Image::new();
                 image
@@ -770,9 +774,13 @@ impl PlacesSidebar {
                 button,
             });
         }
+        // GTK's sidebar list starts at the top; the new rows replace the previous ones there.
+        for child in self.0.root.snapshot().children {
+            self.0.root.remove(child.id)?;
+        }
         self.0
             .root
-            .set_center_widget(Some(&OwnedWidget::new(body)))?;
+            .pack_start(OwnedWidget::new(body), false, true, 0)?;
         self.0.rows.replace(rows);
         Ok(())
     }

@@ -770,7 +770,6 @@ pub enum ColumnComboError {
     Layout(crate::widget_layout::WidgetLayoutError),
     Class(crate::widget::WidgetClassError),
     Transient(crate::window::WindowTransientError),
-    Accessible(crate::widget::WidgetAccessibleError),
 }
 
 impl From<ColumnStoreError> for ColumnComboError {
@@ -1250,7 +1249,7 @@ impl ComboBox {
         }
         let arrow = crate::misc::Arrow::new(
             crate::misc::ArrowType::Down,
-            crate::frame::FrameShadowType::None,
+            crate::widget_layout::FrameShadowType::None,
         );
         arrow.widget().show()?;
         content.pack_end(OwnedWidget::new(arrow), false, true, 0)?;
@@ -2684,21 +2683,6 @@ impl ComboBox {
         })
     }
 
-    pub fn get_popup_accessible(
-        &self,
-    ) -> Result<Option<crate::accessibility::Accessible>, ColumnComboError> {
-        let popup = self.0.popup.borrow().clone();
-        popup
-            .map(|popup| {
-                popup
-                    .menu
-                    .widget()
-                    .get_accessible()
-                    .map_err(ColumnComboError::Accessible)
-            })
-            .transpose()
-    }
-
     pub fn set_cell_render_context(
         &self,
         context: Option<crate::cell_renderer::CellRenderContext>,
@@ -2807,7 +2791,7 @@ impl ComboBox {
             .capture()
             .map_err(native)?
             .computed();
-        let content = crate::legacy_style::css_gadget_content(style, self.widget().allocation())
+        let content = crate::css_paint::css_gadget_content(style, self.widget().allocation())
             .map_err(native)?;
         Ok(content.width)
     }

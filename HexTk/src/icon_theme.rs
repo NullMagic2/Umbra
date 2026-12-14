@@ -2150,27 +2150,6 @@ impl IconInfo {
         self.load_symbolic(&context_colors(context)?)
     }
 
-    /// GTK load_symbolic_for_style: the style's state foreground and its success_color,
-    /// warning_color and error_color named colors.
-    pub fn load_symbolic_for_style(
-        &self,
-        style: &crate::legacy_style::LegacyStyle,
-        state: crate::style_context::LegacyStyleState,
-    ) -> Result<(Arc<ImagePixels>, bool), IconThemeError> {
-        let style_error = |_| IconThemeError::UnsupportedSymbolic;
-        let foreground = style.get_foreground_color(state).map_err(style_error)?;
-        let unit = |value: u16| f64::from(value) / f64::from(u16::MAX);
-        let foreground = ProfiledColor::new(foreground.map(unit), 1.0, RgbProfile::Srgb)
-            .map_err(|_| IconThemeError::UnsupportedSymbolic)?;
-        let named = |key: &str| style.lookup_color(key).ok().flatten();
-        self.load_symbolic(&IconSymbolicColors {
-            foreground,
-            success: named("success_color"),
-            warning: named("warning_color"),
-            error: named("error_color"),
-        })
-    }
-
     pub fn load_icon_async(&self, context: &MainContext) -> IconLoadFuture {
         self.schedule(context, None)
     }

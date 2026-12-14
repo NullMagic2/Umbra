@@ -59,89 +59,70 @@ const KNOWN_TOOLS: &[(&str, &str)] = &[
 ];
 
 pub fn tool_definitions() -> Vec<Value> {
+    use crate::util::strict_tool_def;
     vec![
-        json!({
-            "type": "function",
-            "function": {
-                "name": "toolchains",
-                "description": "List the compilers, build tools and debuggers installed on the user's system, with versions.",
-                "parameters": { "type": "object", "properties": {}, "additionalProperties": false }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "compile",
-                "description": "Compile code with any installed system toolchain (not only the language of the user's file) and return the compiler's errors and warnings as a list (file, line, column, message). Automatically detects and builds projects (Cargo.toml, CMakeLists.txt, meson.build, build.zig, go.mod, Makefile, build.ninja, pom.xml, build.gradle, *.csproj/*.sln, tsconfig.json, package.json, pyproject.toml/setup.py, or build.sh) or a single .c/.cpp/.rs/.go/.java/.py/.ts/.js/.zig file. Only saves open tabs first if automatic saving is enabled and save_unsaved is true. Single files build into a cache folder, never into the project. Pass `code` + `language` to build and run a throwaway test program.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "target": { "type": "string", "description": "Module name, file or project folder. Defaults to the current project folder; target 'project' is an alias for this default." },
-                        "code": { "type": "string", "description": "Instead of a project file: a complete small program to build in a scratch folder, in ANY installed language (independent of the user's file), e.g. to test an assumption." },
-                        "language": { "type": "string", "description": "Language of `code`: c, cpp, rust, go, zig, java, python, javascript, typescript." },
-                        "mode": { "type": "string", "enum": ["check", "build", "run", "test"], "description": "check = diagnostics only (fastest); build = produce a debug binary; run = build then run it; test = run the project's tests. Default: build." },
-                        "compiler": { "type": "string", "description": "Override the compiler or build tool (e.g. clang++, gcc, rustc)." },
-                        "flags": { "type": "array", "items": { "type": "string" }, "description": "Extra compiler/build flags." },
-                        "program_args": { "type": "array", "items": { "type": "string" }, "description": "Arguments for the program (run mode)." },
-                        "stdin": { "type": "string", "description": "Text piped to the program's standard input (run mode)." },
-                        "save_unsaved": { "type": "boolean", "description": "Save dirty tabs under the target first if automatic saving is enabled. Defaults to true." },
-                        "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (no timeout by default)." }
-                    },
-                    "additionalProperties": false
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "debug",
-                "description": "Run a program under the system debugger (gdb, or lldb) non-interactively. At each breakpoint it prints the location, a short backtrace, the local variables and the results of your `commands`, then continues. If the program crashes it reports the signal, full backtrace and locals. Give a source file or project as `target` to build it with debug info first, or an executable as `program`.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "target": { "type": "string", "description": "Module name, source file or project folder to build with debug info and debug. Defaults to the current project; target 'project' is an alias for this default." },
-                        "program": { "type": "string", "description": "An already-built executable to debug instead of building `target`." },
-                        "code": { "type": "string", "description": "Instead of a project file: a complete small program to build in a scratch folder, in ANY installed language (independent of the user's file), e.g. to test an assumption." },
-                        "language": { "type": "string", "description": "Language of `code`: c, cpp, rust, go, zig, java, python, javascript, typescript." },
-                        "breakpoints": { "type": "array", "items": { "type": "string" }, "description": "Locations like \"main.c:42\", \"parse_config\" or \"Counter::add\"." },
-                        "commands": { "type": "array", "items": { "type": "string" }, "description": "Debugger commands to run at every stop, e.g. \"print count\", \"info args\", \"p *node\"." },
-                        "watch": { "type": "array", "items": { "type": "string" }, "description": "Expressions to watch (stop when they change; gdb only)." },
-                        "program_args": { "type": "array", "items": { "type": "string" } },
-                        "stdin": { "type": "string", "description": "Text piped to the program's standard input." },
-                        "max_stops": { "type": "integer", "description": "Stop after this many breakpoint hits (default 25)." },
-                        "debugger": { "type": "string", "enum": ["gdb", "lldb"], "description": "Defaults to gdb when installed." },
-                        "save_unsaved": { "type": "boolean", "description": "Save dirty tabs under the target first if automatic saving is enabled. Defaults to true." },
-                        "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (no timeout by default)." }
-                    },
-                    "additionalProperties": false
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "profile",
-                "description": "Profile a program to find where it spends time or memory, so you can improve the code with evidence. Builds the target optimized with debug info (or takes `program`), times several runs (wall, CPU, peak memory) and, with the best available profiler (perf, valgrind callgrind/massif, gprof, Python cProfile), lists the hottest functions with their share of the time. Profile before optimizing and again after, to measure the gain.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "target": { "type": "string", "description": "Module name, source file or project folder to build and profile. Defaults to the current project; target 'project' is an alias for this default." },
-                        "program": { "type": "string", "description": "An already-built executable to profile instead of building `target`." },
-                        "code": { "type": "string", "description": "A complete small program (benchmark) to build in a scratch folder, in any installed language." },
-                        "language": { "type": "string", "description": "Language of `code`: c, cpp, rust, go, zig, java, python, javascript, typescript." },
-                        "kind": { "type": "string", "enum": ["cpu", "memory"], "description": "What to profile. Default cpu." },
-                        "profiler": { "type": "string", "enum": ["auto", "perf", "callgrind", "massif", "gprof", "cprofile", "time"], "description": "Default auto: the best one that works here." },
-                        "program_args": { "type": "array", "items": { "type": "string" } },
-                        "stdin": { "type": "string", "description": "Text piped to the program's standard input." },
-                        "runs": { "type": "integer", "description": "Timed runs (default 3, max 20)." },
-                        "top": { "type": "integer", "description": "Hot functions to list (default 25)." },
-                        "save_unsaved": { "type": "boolean", "description": "Save dirty tabs under the target first if automatic saving is enabled. Defaults to true." },
-                        "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds for the whole call (no timeout by default)." }
-                    },
-                    "additionalProperties": false
-                }
-            }
-        }),
+        strict_tool_def(
+            "toolchains",
+            "List the compilers, build tools and debuggers installed on the user's system, with versions.",
+            json!({}),
+            &[],
+        ),
+        strict_tool_def(
+            "compile",
+            "Compile code with any installed system toolchain (not only the language of the user's file) and return the compiler's errors and warnings as a list (file, line, column, message). Automatically detects and builds projects (Cargo.toml, CMakeLists.txt, meson.build, build.zig, go.mod, Makefile, build.ninja, pom.xml, build.gradle, *.csproj/*.sln, tsconfig.json, package.json, pyproject.toml/setup.py, or build.sh) or a single .c/.cpp/.rs/.go/.java/.py/.ts/.js/.zig file. Only saves open tabs first if automatic saving is enabled and save_unsaved is true. Single files build into a cache folder, never into the project. Pass `code` + `language` to build and run a throwaway test program.",
+            json!({
+                "target": { "type": "string", "description": "Module name, file or project folder. Defaults to the current project folder; target 'project' is an alias for this default." },
+                "code": { "type": "string", "description": "Instead of a project file: a complete small program to build in a scratch folder, in ANY installed language (independent of the user's file), e.g. to test an assumption." },
+                "language": { "type": "string", "description": "Language of `code`: c, cpp, rust, go, zig, java, python, javascript, typescript." },
+                "mode": { "type": "string", "enum": ["check", "build", "run", "test"], "description": "check = diagnostics only (fastest); build = produce a debug binary; run = build then run it; test = run the project's tests. Default: build." },
+                "compiler": { "type": "string", "description": "Override the compiler or build tool (e.g. clang++, gcc, rustc)." },
+                "flags": { "type": "array", "items": { "type": "string" }, "description": "Extra compiler/build flags." },
+                "program_args": { "type": "array", "items": { "type": "string" }, "description": "Arguments for the program (run mode)." },
+                "stdin": { "type": "string", "description": "Text piped to the program's standard input (run mode)." },
+                "save_unsaved": { "type": "boolean", "description": "Save dirty tabs under the target first if automatic saving is enabled. Defaults to true." },
+                "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (no timeout by default)." }
+            }),
+            &[],
+        ),
+        strict_tool_def(
+            "debug",
+            "Run a program under the system debugger (gdb, or lldb) non-interactively. At each breakpoint it prints the location, a short backtrace, the local variables and the results of your `commands`, then continues. If the program crashes it reports the signal, full backtrace and locals. Give a source file or project as `target` to build it with debug info first, or an executable as `program`.",
+            json!({
+                "target": { "type": "string", "description": "Module name, source file or project folder to build with debug info and debug. Defaults to the current project; target 'project' is an alias for this default." },
+                "program": { "type": "string", "description": "An already-built executable to debug instead of building `target`." },
+                "code": { "type": "string", "description": "Instead of a project file: a complete small program to build in a scratch folder, in ANY installed language (independent of the user's file), e.g. to test an assumption." },
+                "language": { "type": "string", "description": "Language of `code`: c, cpp, rust, go, zig, java, python, javascript, typescript." },
+                "breakpoints": { "type": "array", "items": { "type": "string" }, "description": "Locations like \"main.c:42\", \"parse_config\" or \"Counter::add\"." },
+                "commands": { "type": "array", "items": { "type": "string" }, "description": "Debugger commands to run at every stop, e.g. \"print count\", \"info args\", \"p *node\"." },
+                "watch": { "type": "array", "items": { "type": "string" }, "description": "Expressions to watch (stop when they change; gdb only)." },
+                "program_args": { "type": "array", "items": { "type": "string" } },
+                "stdin": { "type": "string", "description": "Text piped to the program's standard input." },
+                "max_stops": { "type": "integer", "description": "Stop after this many breakpoint hits (default 25)." },
+                "debugger": { "type": "string", "enum": ["gdb", "lldb"], "description": "Defaults to gdb when installed." },
+                "save_unsaved": { "type": "boolean", "description": "Save dirty tabs under the target first if automatic saving is enabled. Defaults to true." },
+                "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds (no timeout by default)." }
+            }),
+            &[],
+        ),
+        strict_tool_def(
+            "profile",
+            "Profile a program to find where it spends time or memory, so you can improve the code with evidence. Builds the target optimized with debug info (or takes `program`), times several runs (wall, CPU, peak memory) and, with the best available profiler (perf, valgrind callgrind/massif, gprof, Python cProfile), lists the hottest functions with their share of the time. Profile before optimizing and again after, to measure the gain.",
+            json!({
+                "target": { "type": "string", "description": "Module name, source file or project folder to build and profile. Defaults to the current project; target 'project' is an alias for this default." },
+                "program": { "type": "string", "description": "An already-built executable to profile instead of building `target`." },
+                "code": { "type": "string", "description": "A complete small program (benchmark) to build in a scratch folder, in any installed language." },
+                "language": { "type": "string", "description": "Language of `code`: c, cpp, rust, go, zig, java, python, javascript, typescript." },
+                "kind": { "type": "string", "enum": ["cpu", "memory"], "description": "What to profile. Default cpu." },
+                "profiler": { "type": "string", "enum": ["auto", "perf", "callgrind", "massif", "gprof", "cprofile", "time"], "description": "Default auto: the best one that works here." },
+                "program_args": { "type": "array", "items": { "type": "string" } },
+                "stdin": { "type": "string", "description": "Text piped to the program's standard input." },
+                "runs": { "type": "integer", "description": "Timed runs (default 3, max 20)." },
+                "top": { "type": "integer", "description": "Hot functions to list (default 25)." },
+                "save_unsaved": { "type": "boolean", "description": "Save dirty tabs under the target first if automatic saving is enabled. Defaults to true." },
+                "timeout_secs": { "type": "integer", "description": "Optional timeout in seconds for the whole call (no timeout by default)." }
+            }),
+            &[],
+        ),
     ]
 }
 
@@ -361,12 +342,7 @@ fn wait_briefly(child: &mut std::process::Child, max_wait: Duration) -> Option<s
 }
 
 fn kill_tree(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        // The child leads its own process group (see `new_command`), so this also stops the
-        // program a build tool or debugger started.
-        let _ = Command::new("kill").args(["-KILL", &format!("-{}", child.id())]).status();
-    }
+    crate::util::terminate_process_tree(child.id(), true);
     let _ = child.kill();
 }
 
@@ -505,6 +481,24 @@ pub struct BuildPlan {
     pub output_dir: Option<PathBuf>,
     /// Commands that run the program themselves (interpreted languages, `cargo run`).
     pub runs_itself: bool,
+}
+
+impl BuildPlan {
+    fn new(kind: &'static str, steps: Vec<Step>, runs_itself: bool) -> Self {
+        Self { kind, steps, binary: None, cargo_dir: None, output_dir: None, runs_itself }
+    }
+    fn with_output_dir(mut self, dir: PathBuf) -> Self {
+        self.output_dir = Some(dir);
+        self
+    }
+    fn with_binary(mut self, bin: Option<PathBuf>) -> Self {
+        self.binary = bin;
+        self
+    }
+    fn with_cargo_dir(mut self, dir: PathBuf) -> Self {
+        self.cargo_dir = Some(dir);
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -672,15 +666,20 @@ fn pick<'a>(override_: Option<&'a str>, choices: &[&'a str]) -> Option<&'a str> 
     choices.iter().copied().find(|c| which(c).is_some())
 }
 
-fn plan_detected_project(
+fn plan_detected_project<'a>(
     proj: &DetectedProject,
     mode: Mode,
     compiler: Option<&str>,
-    flags_ref: &[&str],
+    flags_ref: &[&'a str],
     for_debugger: bool,
 ) -> Result<BuildPlan, String> {
     let dir = &proj.root;
     let none_found = |what: &str| format!("No {what} found on this system (see the toolchains tool).");
+    let single = |kind: &'static str, prog: &str, mut args: Vec<&'a str>, runs_itself: bool| {
+        args.extend(flags_ref.iter().copied());
+        BuildPlan::new(kind, vec![Step::new(prog, &args, dir)], runs_itself)
+    };
+    let run_or_test = (mode == Mode::Run && !for_debugger) || mode == Mode::Test;
     match proj.kind {
         "cargo" => {
             let mut args: Vec<&str> = match mode {
@@ -691,15 +690,7 @@ fn plan_detected_project(
                 Mode::Test => vec!["test"],
             };
             args.extend(["--message-format=short", "--color=never"]);
-            args.extend(flags_ref.iter());
-            Ok(BuildPlan {
-                kind: "cargo",
-                steps: vec![Step::new(compiler.unwrap_or("cargo"), &args, dir)],
-                binary: None,
-                cargo_dir: Some(dir.clone()),
-                output_dir: None,
-                runs_itself: mode == Mode::Run && !for_debugger || mode == Mode::Test,
-            })
+            Ok(single("cargo", compiler.unwrap_or("cargo"), args, run_or_test).with_cargo_dir(dir.clone()))
         }
         "cmake" => {
             let cm = pick(compiler, &["cmake"]).ok_or_else(|| none_found("CMake"))?;
@@ -716,14 +707,7 @@ fn plan_detected_project(
             if mode == Mode::Test {
                 steps.push(Step::new("ctest", &["--test-dir", &build_s, "--output-on-failure"], dir));
             }
-            Ok(BuildPlan {
-                kind: "cmake",
-                steps,
-                binary: None,
-                cargo_dir: None,
-                output_dir: Some(build),
-                runs_itself: mode == Mode::Test,
-            })
+            Ok(BuildPlan::new("cmake", steps, mode == Mode::Test).with_output_dir(build))
         }
         "meson" => {
             let m = pick(compiler, &["meson"]).ok_or_else(|| none_found("Meson"))?;
@@ -739,164 +723,70 @@ fn plan_detected_project(
             if mode == Mode::Test {
                 steps.push(Step::new(m, &["test", "-C", &build_s], dir));
             }
-            Ok(BuildPlan {
-                kind: "meson",
-                steps,
-                binary: None,
-                cargo_dir: None,
-                output_dir: Some(build),
-                runs_itself: mode == Mode::Test,
-            })
+            Ok(BuildPlan::new("meson", steps, mode == Mode::Test).with_output_dir(build))
         }
         "zig" => {
             let z = pick(compiler, &["zig"]).ok_or_else(|| none_found("Zig compiler"))?;
-            let mut args: Vec<&str> = match mode {
+            let args = match mode {
                 Mode::Run if !for_debugger => vec!["build", "run"],
                 Mode::Test => vec!["build", "test"],
                 _ => vec!["build"],
             };
-            args.extend(flags_ref.iter());
-            Ok(BuildPlan {
-                kind: "zig",
-                steps: vec![Step::new(z, &args, dir)],
-                binary: None,
-                cargo_dir: None,
-                output_dir: Some(dir.join("zig-out/bin")),
-                runs_itself: (mode == Mode::Run && !for_debugger) || mode == Mode::Test,
-            })
+            Ok(single("zig", z, args, run_or_test).with_output_dir(dir.join("zig-out/bin")))
         }
         "go" => {
             let g = pick(compiler, &["go"]).ok_or_else(|| none_found("Go toolchain"))?;
-            let mut args: Vec<&str> = match mode {
+            let args = match mode {
                 Mode::Check => vec!["vet", "./..."],
                 Mode::Test => vec!["test", "./..."],
                 Mode::Run if !for_debugger => vec!["run", "."],
                 _ => vec!["build", "./..."],
             };
-            args.extend(flags_ref.iter());
-            Ok(BuildPlan {
-                kind: "go",
-                steps: vec![Step::new(g, &args, dir)],
-                binary: None,
-                cargo_dir: None,
-                output_dir: Some(dir.clone()),
-                runs_itself: (mode == Mode::Run && !for_debugger) || mode == Mode::Test,
-            })
+            Ok(single("go", g, args, run_or_test).with_output_dir(dir.clone()))
         }
         "make" => {
             let mk = pick(compiler, &["make"]).ok_or_else(|| none_found("Make"))?;
-            let mut args: Vec<&str> = if mode == Mode::Test { vec!["test"] } else { vec![] };
-            args.extend(flags_ref.iter());
-            Ok(BuildPlan {
-                kind: "make",
-                steps: vec![Step::new(mk, &args, dir)],
-                binary: None,
-                cargo_dir: None,
-                output_dir: Some(dir.clone()),
-                runs_itself: mode == Mode::Test,
-            })
+            Ok(single("make", mk, if mode == Mode::Test { vec!["test"] } else { vec![] }, mode == Mode::Test).with_output_dir(dir.clone()))
         }
         "ninja" => {
             let nj = pick(compiler, &["ninja"]).ok_or_else(|| none_found("Ninja"))?;
-            let mut args: Vec<&str> = if mode == Mode::Test { vec!["test"] } else { vec![] };
-            args.extend(flags_ref.iter());
-            Ok(BuildPlan {
-                kind: "ninja",
-                steps: vec![Step::new(nj, &args, dir)],
-                binary: None,
-                cargo_dir: None,
-                output_dir: Some(dir.clone()),
-                runs_itself: mode == Mode::Test,
-            })
+            Ok(single("ninja", nj, if mode == Mode::Test { vec!["test"] } else { vec![] }, mode == Mode::Test).with_output_dir(dir.clone()))
         }
         "maven" => {
-            let mvn = if dir.join("mvnw").is_file() {
-                "./mvnw"
-            } else {
-                pick(compiler, &["mvn"]).ok_or_else(|| none_found("Maven (mvn)"))?
-            };
-            let mut args: Vec<&str> = match mode {
-                Mode::Test => vec!["-B", "test"],
-                _ => vec!["-B", "compile"],
-            };
-            args.extend(flags_ref.iter());
-            Ok(BuildPlan {
-                kind: "maven",
-                steps: vec![Step::new(mvn, &args, dir)],
-                binary: None,
-                cargo_dir: None,
-                output_dir: None,
-                runs_itself: mode == Mode::Test,
-            })
+            let mvn = if dir.join("mvnw").is_file() { "./mvnw" } else { pick(compiler, &["mvn"]).ok_or_else(|| none_found("Maven (mvn)"))? };
+            Ok(single("maven", mvn, if mode == Mode::Test { vec!["-B", "test"] } else { vec!["-B", "compile"] }, mode == Mode::Test))
         }
         "gradle" => {
-            let gr = if dir.join("gradlew").is_file() {
-                "./gradlew"
-            } else {
-                pick(compiler, &["gradle"]).ok_or_else(|| none_found("Gradle"))?
-            };
-            let mut args: Vec<&str> = match mode {
+            let gr = if dir.join("gradlew").is_file() { "./gradlew" } else { pick(compiler, &["gradle"]).ok_or_else(|| none_found("Gradle"))? };
+            let args = match mode {
                 Mode::Test => vec!["test"],
                 Mode::Run if !for_debugger => vec!["run"],
                 Mode::Check => vec!["compileJava"],
                 _ => vec!["build"],
             };
-            args.extend(flags_ref.iter());
-            Ok(BuildPlan {
-                kind: "gradle",
-                steps: vec![Step::new(gr, &args, dir)],
-                binary: None,
-                cargo_dir: None,
-                output_dir: None,
-                runs_itself: matches!(mode, Mode::Test | Mode::Run),
-            })
+            Ok(single("gradle", gr, args, matches!(mode, Mode::Test | Mode::Run)))
         }
         "dotnet" => {
             let dn = pick(compiler, &["dotnet"]).ok_or_else(|| none_found(".NET SDK (dotnet)"))?;
-            let mut args: Vec<&str> = match mode {
+            let args = match mode {
                 Mode::Test => vec!["test"],
                 Mode::Run if !for_debugger => vec!["run"],
                 _ => vec!["build"],
             };
-            args.extend(flags_ref.iter());
-            Ok(BuildPlan {
-                kind: "dotnet",
-                steps: vec![Step::new(dn, &args, dir)],
-                binary: None,
-                cargo_dir: None,
-                output_dir: None,
-                runs_itself: (mode == Mode::Run && !for_debugger) || mode == Mode::Test,
-            })
+            Ok(single("dotnet", dn, args, run_or_test))
         }
         "tsc" => {
             let t = pick(compiler, &["tsc"]).ok_or_else(|| none_found("TypeScript compiler (tsc)"))?;
-            let mut args = vec!["--noEmit", "--pretty", "false", "-p", "."];
-            args.extend(flags_ref.iter());
-            Ok(BuildPlan {
-                kind: "tsc",
-                steps: vec![Step::new(t, &args, dir)],
-                binary: None,
-                cargo_dir: None,
-                output_dir: None,
-                runs_itself: false,
-            })
+            Ok(single("tsc", t, vec!["--noEmit", "--pretty", "false", "-p", "."], false))
         }
         "npm" => {
             let npm = pick(compiler, &["npm", "pnpm", "yarn"]).ok_or_else(|| none_found("npm/pnpm/yarn"))?;
-            let mut args: Vec<&str> = match mode {
+            let args = match mode {
                 Mode::Test => vec!["test"],
                 Mode::Run => vec!["start"],
                 _ => vec!["run", "build"],
             };
-            args.extend(flags_ref.iter());
-            Ok(BuildPlan {
-                kind: "npm",
-                steps: vec![Step::new(npm, &args, dir)],
-                binary: None,
-                cargo_dir: None,
-                output_dir: None,
-                runs_itself: matches!(mode, Mode::Test | Mode::Run),
-            })
+            Ok(single("npm", npm, args, matches!(mode, Mode::Test | Mode::Run)))
         }
         "python" => {
             let py = pick(compiler, &["python3", "python"]).ok_or_else(|| none_found("Python interpreter"))?;
@@ -911,27 +801,9 @@ fn plan_detected_project(
             } else {
                 vec![Step::new(py, &["-m", "compileall", "-q", "."], dir)]
             };
-            Ok(BuildPlan {
-                kind: "python",
-                steps,
-                binary: None,
-                cargo_dir: None,
-                output_dir: None,
-                runs_itself: mode == Mode::Test,
-            })
+            Ok(BuildPlan::new("python", steps, mode == Mode::Test))
         }
-        "script" => {
-            let mut args = vec!["./build.sh"];
-            args.extend(flags_ref.iter());
-            Ok(BuildPlan {
-                kind: "script",
-                steps: vec![Step::new("bash", &args, dir)],
-                binary: None,
-                cargo_dir: None,
-                output_dir: Some(dir.clone()),
-                runs_itself: false,
-            })
-        }
+        "script" => Ok(single("script", "bash", vec!["./build.sh"], false).with_output_dir(dir.clone())),
         other => Err(format!("Unsupported detected project kind '{other}'.")),
     }
 }
@@ -988,14 +860,8 @@ pub fn plan_build(
         } else {
             args.extend(["-o".into(), bin_s.clone()]);
         }
-        BuildPlan {
-            kind: "native",
-            steps: vec![Step { program: program.to_owned(), args, cwd: dir.clone() }],
-            binary: (!check).then(|| binary.clone()),
-            cargo_dir: None,
-            output_dir: None,
-            runs_itself: false,
-        }
+        BuildPlan::new("native", vec![Step { program: program.to_owned(), args, cwd: dir.clone() }], false)
+            .with_binary((!check).then(|| binary.clone()))
     };
     let none_found = |what: &str| format!("No {what} found on this system (see the toolchains tool).");
     let plan = match ext.as_str() {
@@ -1014,19 +880,10 @@ pub fn plan_build(
         "zig" => {
             let z = pick(compiler, &["zig"]).ok_or_else(|| none_found("Zig compiler"))?;
             let emit = format!("-femit-bin={bin_s}");
-            let mut args = vec!["build-exe", &src, emit.as_str()];
-            if mode == Mode::Check {
-                args = vec!["ast-check", &src];
-            }
+            let mut args = if mode == Mode::Check { vec!["ast-check", &src] } else { vec!["build-exe", &src, emit.as_str()] };
             args.extend(flags_ref.iter());
-            BuildPlan {
-                kind: "zig",
-                steps: vec![Step::new(z, &args, &dir)],
-                binary: (mode != Mode::Check).then(|| binary.clone()),
-                cargo_dir: None,
-                output_dir: None,
-                runs_itself: false,
-            }
+            BuildPlan::new("zig", vec![Step::new(z, &args, &dir)], false)
+                .with_binary((mode != Mode::Check).then(|| binary.clone()))
         }
         "go" => {
             let g = pick(compiler, &["go"]).ok_or_else(|| none_found("Go toolchain"))?;
@@ -1036,14 +893,8 @@ pub fn plan_build(
                 _ => vec!["build", "-gcflags=all=-N -l", "-o", &bin_s, &src],
             };
             args.extend(flags_ref.iter());
-            BuildPlan {
-                kind: "go",
-                steps: vec![Step::new(g, &args, &dir)],
-                binary: matches!(mode, Mode::Build | Mode::Run).then(|| binary.clone()),
-                cargo_dir: None,
-                output_dir: None,
-                runs_itself: mode == Mode::Test,
-            }
+            BuildPlan::new("go", vec![Step::new(g, &args, &dir)], mode == Mode::Test)
+                .with_binary(matches!(mode, Mode::Build | Mode::Run).then(|| binary.clone()))
         }
         "java" => {
             let j = pick(compiler, &["javac"]).ok_or_else(|| none_found("Java compiler"))?;
@@ -1054,7 +905,7 @@ pub fn plan_build(
             if mode == Mode::Run {
                 steps.push(Step::new("java", &["-cp", &out, &stem], &dir));
             }
-            BuildPlan { kind: "java", steps, binary: None, cargo_dir: None, output_dir: None, runs_itself: mode == Mode::Run }
+            BuildPlan::new("java", steps, mode == Mode::Run)
         }
         "py" => {
             let py = pick(compiler, &["python3", "python"]).ok_or_else(|| none_found("Python interpreter"))?;
@@ -1065,31 +916,28 @@ pub fn plan_build(
             } else {
                 vec![Step::new(py, &["-m", "py_compile", &src], &dir)]
             };
-            BuildPlan { kind: "python", steps, binary: None, cargo_dir: None, output_dir: None, runs_itself: mode == Mode::Run }
+            BuildPlan::new("python", steps, mode == Mode::Run)
         }
         "js" | "mjs" | "cjs" => {
             let n = pick(compiler, &["node"]).ok_or_else(|| none_found("Node.js"))?;
-            let steps = if mode == Mode::Run {
-                vec![Step::new(n, &[&src], &dir)]
-            } else {
-                vec![Step::new(n, &["--check", &src], &dir)]
-            };
-            BuildPlan { kind: "node", steps, binary: None, cargo_dir: None, output_dir: None, runs_itself: mode == Mode::Run }
+            let args: &[&str] = if mode == Mode::Run { &[&src] } else { &["--check", &src] };
+            BuildPlan::new("node", vec![Step::new(n, args, &dir)], mode == Mode::Run)
         }
         "ts" | "tsx" => {
             let t = pick(compiler, &["tsc"]).ok_or_else(|| none_found("TypeScript compiler (tsc)"))?;
-            let mut args = vec!["--noEmit", "--pretty", "false", src.as_str()];
-            if find_upwards(target, "tsconfig.json", project_root).is_some() {
-                args = vec!["--noEmit", "--pretty", "false", "-p", "."];
-            }
+            let mut args = if find_upwards(target, "tsconfig.json", project_root).is_some() {
+                vec!["--noEmit", "--pretty", "false", "-p", "."]
+            } else {
+                vec!["--noEmit", "--pretty", "false", src.as_str()]
+            };
             args.extend(flags_ref.iter());
-            BuildPlan { kind: "tsc", steps: vec![Step::new(t, &args, &dir)], binary: None, cargo_dir: None, output_dir: None, runs_itself: false }
+            BuildPlan::new("tsc", vec![Step::new(t, &args, &dir)], false)
         }
         "h" | "hpp" | "hh" | "hxx" => {
             let cxx = pick(compiler, &["g++", "clang++"]).ok_or_else(|| none_found("C++ compiler"))?;
             let mut args = vec!["-fsyntax-only", "-Wall", "-x", "c++-header", src.as_str()];
             args.extend(flags_ref.iter());
-            BuildPlan { kind: "native", steps: vec![Step::new(cxx, &args, &dir)], binary: None, cargo_dir: None, output_dir: None, runs_itself: false }
+            BuildPlan::new("native", vec![Step::new(cxx, &args, &dir)], false)
         }
         _ => {
             let Some(c) = compiler else {
@@ -1099,7 +947,7 @@ pub fn plan_build(
             };
             let mut args = flags_ref.clone();
             args.push(&src);
-            BuildPlan { kind: "custom", steps: vec![Step::new(c, &args, &dir)], binary: None, cargo_dir: None, output_dir: None, runs_itself: false }
+            BuildPlan::new("custom", vec![Step::new(c, &args, &dir)], false)
         }
     };
     if matches!(plan.kind, "native" | "zig" | "go" | "java") {

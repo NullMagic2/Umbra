@@ -15,27 +15,13 @@ pub(super) struct Tints {
     preview: bool,
 }
 
-impl Tints {
-    pub fn view(
-        self: &Rc<Self>,
-        clipboard: &tk::text_view::TextViewClipboardServices,
-    ) -> Result<TextView> {
-        let view = TextView::with_class(
-            None,
-            tk::im_context::ImMulticontext::default().context(),
-            self.clone(),
-        )?;
-        configure_view(view, clipboard, true, !self.preview)
-    }
-}
-
-fn band(top: f64, bottom: f64, width: f64, color: GdkRgba) -> Result<VectorFill> {
+fn band(left: f64, top: f64, right: f64, bottom: f64, color: GdkRgba) -> Result<VectorFill> {
     use PathCommand::{Close, Line, Move};
     let path = PathSnapshot::from_commands(vec![
-        Move(PathPoint::new(0., top)?),
-        Line(PathPoint::new(width, top)?),
-        Line(PathPoint::new(width, bottom)?),
-        Line(PathPoint::new(0., bottom)?),
+        Move(PathPoint::new(left, top)?),
+        Line(PathPoint::new(right, top)?),
+        Line(PathPoint::new(right, bottom)?),
+        Line(PathPoint::new(left, bottom)?),
         Close,
     ])?;
     Ok(VectorFill {
@@ -63,13 +49,16 @@ impl TextViewClass for Tints {
         // HexTk measures unwrapped rows as they enter the viewport. A newly
         // exposed long line can extend the horizontal range without a resize.
         let horizontal = view.get_hadjustment();
-        if layout.width + 1.0 > horizontal.get_upper() {
+        if view.get_wrap_mode() == tk::text_attributes::TextAttributeWrap::None
+            && layout.width + 1.0 > horizontal.get_upper()
+        {
             horizontal
                 .set_upper(layout.width + 1.0)
                 .map_err(|e| TextViewError::Source(e.to_string()))?;
         }
         let marks = self.changes.borrow();
-        if marks.is_empty() {
+        let selection = view.get_buffer().get_selection_bounds();
+        if marks.is_empty() && !selection.selected {
             return Ok(());
         }
         let rect = view.get_visible_rect()?;
@@ -98,7 +87,7 @@ impl TextViewClass for Tints {
                 GdkRgba::new(0.95, 0.30, 0.32, 0.27)
             };
             fills.push(
-                band(top, bottom, width, color)
+                band(0., top, width, bottom, color)
                     .map_err(|e| TextViewError::Source(e.to_string()))?,
             );
             Ok::<_, TextViewError>(())
@@ -109,6 +98,33 @@ impl TextViewClass for Tints {
         for &i in marks.removed.keys() {
             if self.preview || !marks.added.contains(&i) {
                 paint(i, false)?;
+            }
+        }
+        if selection.selected {
+            // HexTk fills individual glyph clusters. Back them with continuous
+            // bands, including the line breaks, without changing the copied range.
+            let [start, top, _, height] = layout.iter_rectangle(selection.start)?;
+            let [end, last, _, last_height] = layout.iter_rectangle(selection.end)?;
+            let left = f64::from(view.get_left_margin());
+            let color =
+                GdkRgba::parse("#bfd6fb").map_err(|e| TextViewError::Source(e.to_string()))?;
+            let mut fill = |x: f64, y: f64, right: f64, bottom: f64| {
+                let y = y.round().max(f64::from(rect.y));
+                let bottom = bottom.round().min(f64::from(rect.y + rect.height));
+                if right > x && bottom > y {
+                    fills.push(
+                        band(x, y, right, bottom, color)
+                            .map_err(|e| TextViewError::Source(e.to_string()))?,
+                    );
+                }
+                Ok::<_, TextViewError>(())
+            };
+            if top == last {
+                fill(start.min(end), top, start.max(end), top + height)?;
+            } else {
+                fill(start, top, width, top + height)?;
+                fill(left, top + height, width, last)?;
+                fill(left, last, end, last + last_height)?;
             }
         }
         Ok(())
@@ -148,11 +164,11 @@ impl Ui {
 
     pub(super) fn diff_view(&self, text: &str) -> Result<TextView> {
         let marks = ModelChanges::preview(text);
-        let view = Rc::new(Tints {
+        let tints = Rc::new(Tints {
             changes: RefCell::new(Arc::new(marks)),
             preview: true,
-        })
-        .view(&self.clipboard)?;
+        });
+        let view = configure_view(tints, &self.clipboard, true, false)?;
         view.get_buffer().set_text(text)?;
         view.set_cursor_visible(false)?;
         Ok(view)

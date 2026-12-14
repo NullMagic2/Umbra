@@ -69,7 +69,9 @@ const ENTRY_TEXT_AREA_EVENTS: crate::gdk_event::GdkEventMask =
         .union(crate::gdk_event::GdkEventMask::BUTTON3_MOTION)
         .union(crate::gdk_event::GdkEventMask::POINTER_MOTION)
         .union(crate::gdk_event::GdkEventMask::ENTER_NOTIFY)
-        .union(crate::gdk_event::GdkEventMask::LEAVE_NOTIFY);
+        .union(crate::gdk_event::GdkEventMask::LEAVE_NOTIFY)
+        .union(crate::gdk_event::GdkEventMask::SCROLL)
+        .union(crate::gdk_event::GdkEventMask::SMOOTH_SCROLL);
 /// Smallest native extent of the text area window; X windows cannot be empty.
 const ENTRY_TEXT_AREA_MIN_EXTENT: i32 = 1;
 /// The cursor name GTK gives a sensitive Entry's text area and plain icons.
@@ -1059,7 +1061,6 @@ impl EntryClass for DefaultEntryClass {}
 pub enum EntryProperty {
     Attributes,
     Tabs,
-    Completion,
     ActivatesDefault,
     Buffer,
     CapsLockWarning,
@@ -1095,7 +1096,6 @@ pub enum EntryProperty {
 const ENTRY_PROPERTY_METADATA: &[(EntryProperty, &str)] = &[
     (EntryProperty::Attributes, "attributes"),
     (EntryProperty::Tabs, "tabs"),
-    (EntryProperty::Completion, "completion"),
     (EntryProperty::ActivatesDefault, "activates-default"),
     (EntryProperty::Buffer, "buffer"),
     (EntryProperty::CapsLockWarning, "caps-lock-warning"),
@@ -1162,7 +1162,6 @@ impl EntryProperty {
 pub enum EntryPropertyValue {
     Attributes(Option<crate::widget::LabelAttributes>),
     Tabs(Option<crate::text_attributes::TextTabArray>),
-    Completion(Option<crate::entry_completion::EntryCompletion>),
     ActivatesDefault(bool),
     Buffer(Option<EditableBuffer>),
     CapsLockWarning(bool),
@@ -1186,7 +1185,7 @@ pub enum EntryPropertyValue {
     ProgressPulseStep(f64),
     ScrollOffset(i32),
     SelectionBound(usize),
-    ShadowType(crate::frame::FrameShadowType),
+    ShadowType(crate::widget_layout::FrameShadowType),
     Text(String),
     TextLength(usize),
     TruncateMultiline(bool),
@@ -1277,7 +1276,6 @@ struct Inner {
     widget: WidgetState,
     editable: EditableModel,
     class: RefCell<Option<Rc<dyn EntryClass>>>,
-    search_owner: RefCell<Option<crate::search_entry::WeakSearchEntry>>,
     allocation: EntryAllocation,
     display: RefCell<EntryDisplayPolicy>,
     display_changed: Signal<EntryDisplayChange>,
@@ -1288,8 +1286,9 @@ struct Inner {
     attributes: RefCell<Option<crate::widget::LabelAttributes>>,
     tabs: RefCell<Option<crate::text_attributes::TextTabArray>>,
     inner_border: Cell<Option<crate::widget_layout::Border>>,
-    shadow_type: Cell<crate::frame::FrameShadowType>,
+    shadow_type: Cell<crate::widget_layout::FrameShadowType>,
     scroll_offset: Cell<i32>,
+    manual_scroll: Cell<bool>,
     recompute_pending: Cell<bool>,
     /// Open scopes that hold the edit-driven recompute until they end (GTK recomputes after
     /// set_positions thaws and after the buffer's text and length notifications).
@@ -1340,9 +1339,6 @@ struct Inner {
     progress: Cell<EntryProgressSnapshot>,
     progress_changed: Signal<EntryProgressChange>,
     progress_tick: Cell<Option<crate::widget::WidgetTickId>>,
-    completion: RefCell<Option<crate::entry_completion::EntryCompletion>>,
-    completion_handler: Cell<Option<HandlerId>>,
-    completion_insert_handler: Cell<Option<HandlerId>>,
     selecting_on_focus: Cell<bool>,
     suppress_focus_selection: Cell<bool>,
     /// Set while the class grab-focus runs; it selects after the focus moves.
@@ -1455,14 +1451,6 @@ impl Entry {
         Self::with_model_class(editable, |class| class)
     }
 
-    /// Subclass constructor: wrap receives the Entry widget class and returns the installed
-    /// class, which chains to it as a GTK subclass chains to its parent class.
-    pub(crate) fn with_class_wrapper(
-        text: &str,
-        wrap: impl FnOnce(Rc<dyn crate::widget::WidgetClass>) -> Rc<dyn crate::widget::WidgetClass>,
-    ) -> Result<Self, EntryError> {
-        Self::with_model_class(EditableModel::new(text)?, wrap)
-    }
 
     fn with_model_class(
         editable: EditableModel,
@@ -1477,7 +1465,6 @@ impl Entry {
                 ),
                 editable,
                 class: RefCell::new(None),
-                search_owner: RefCell::new(None),
                 allocation: EntryAllocation::default(),
                 display: RefCell::new(EntryDisplayPolicy::default()),
                 display_changed: Signal::new(),
@@ -1491,8 +1478,9 @@ impl Entry {
                 attributes: RefCell::new(None),
                 tabs: RefCell::new(None),
                 inner_border: Cell::new(None),
-                shadow_type: Cell::new(crate::frame::FrameShadowType::In),
+                shadow_type: Cell::new(crate::widget_layout::FrameShadowType::In),
                 scroll_offset: Cell::new(0),
+                manual_scroll: Cell::new(false),
                 recompute_pending: Cell::new(false),
                 recompute_deferrals: Cell::new(0),
                 recompute_wanted: Cell::new(false),
@@ -1540,9 +1528,6 @@ impl Entry {
                 progress: Cell::new(EntryProgressSnapshot::default()),
                 progress_changed: Signal::new(),
                 progress_tick: Cell::new(None),
-                completion: RefCell::new(None),
-                completion_handler: Cell::new(None),
-                completion_insert_handler: Cell::new(None),
                 selecting_on_focus: Cell::new(false),
                 suppress_focus_selection: Cell::new(false),
                 grabbing_focus: Cell::new(false),
@@ -1601,14 +1586,6 @@ impl Entry {
         let weak = entry.downgrade();
         entry.widget().connect_size_allocate(move |_| {
             let Some(entry) = weak.upgrade() else { return };
-            if let Some(completion) = entry.get_completion() {
-                let owned = completion
-                    .get_entry()
-                    .is_some_and(|owner| owner.widget().shares_state_with(&entry.widget()));
-                if owned && completion.apply_popup_width().is_err() {
-                    entry.record(Err(EntryError::InvalidProperty));
-                }
-            }
             entry.recompute();
             entry.refresh_cursor_adjustment();
         })?;
@@ -1646,10 +1623,6 @@ impl Entry {
             if set {
                 self.replace_icon(position, crate::image::Image::new());
             }
-        }
-        if let Some(completion) = self.inner.completion.take() {
-            let unbound = self.unbind_completion(&completion);
-            self.record(unbound);
         }
         let editable = &self.inner.editable;
         // The swap emits no "changed": GTK's set_buffer(NULL) only notifies.
@@ -1697,10 +1670,6 @@ impl Entry {
         }
     }
 
-    /// Keep a subclass failure for take_runtime_error.
-    pub(crate) fn record_error(&self, result: Result<(), EntryError>) {
-        self.record(result);
-    }
 
     pub fn take_runtime_error(&self) -> Option<EntryError> {
         self.inner.runtime_error.take()
@@ -1735,24 +1704,6 @@ impl Entry {
         self.ensure_interactive()?;
         self.get_buffer()?;
         self.ensure_interactive()
-    }
-
-    // A derived SearchEntry shares this exact base body. Its reverse identity is
-    // weak so a retained Entry cannot keep a retired derived class alive.
-    pub(crate) fn bind_search_owner(
-        &self,
-        owner: &crate::search_entry::SearchEntry,
-    ) -> Result<(), EntryError> {
-        if !self.widget().shares_state_with(&owner.widget()) {
-            return Err(EntryError::InvalidProperty);
-        }
-        self.inner.search_owner.replace(Some(owner.downgrade()));
-        Ok(())
-    }
-
-    pub(crate) fn search_owner(&self) -> Option<crate::search_entry::SearchEntry> {
-        let owner = self.inner.search_owner.borrow().clone();
-        owner.and_then(|owner| owner.upgrade())
     }
 
     fn attach_editable_forwarders(&self) {
@@ -1880,7 +1831,6 @@ impl Entry {
             EntryProperty::Attributes => V::Attributes(self.get_attributes()),
             EntryProperty::Tabs => V::Tabs(self.get_tabs()),
             EntryProperty::PopulateAll => V::PopulateAll(self.get_populate_all()),
-            EntryProperty::Completion => V::Completion(self.get_completion()),
             EntryProperty::ActivatesDefault => V::ActivatesDefault(self.activates_default()),
             EntryProperty::Buffer => V::Buffer(Some(self.get_buffer()?)),
             EntryProperty::CapsLockWarning => V::CapsLockWarning(self.get_caps_lock_warning()),
@@ -1928,9 +1878,6 @@ impl Entry {
             V::Attributes(value) => self.set_attributes(value.as_ref())?,
             V::Tabs(value) => self.set_tabs(value.as_ref())?,
             V::PopulateAll(value) => self.set_populate_all(value),
-            V::Completion(value) => {
-                self.set_completion(value.as_ref())?;
-            }
             V::ActivatesDefault(value) => self.set_activates_default(value),
             V::Buffer(value) => self.set_buffer_optional(value.as_ref())?,
             V::CapsLockWarning(value) => self.set_caps_lock_warning(value),
@@ -1988,7 +1935,7 @@ impl Entry {
     }
 
     // GTK3.20+ retains shadow-type but CSS owns the actual border.
-    pub fn set_shadow_type(&self, shadow: crate::frame::FrameShadowType) {
+    pub fn set_shadow_type(&self, shadow: crate::widget_layout::FrameShadowType) {
         if self.write_refused() {
             return;
         }
@@ -1997,7 +1944,7 @@ impl Entry {
         }
     }
 
-    pub fn get_shadow_type(&self) -> crate::frame::FrameShadowType {
+    pub fn get_shadow_type(&self) -> crate::widget_layout::FrameShadowType {
         self.inner.shadow_type.get()
     }
 
@@ -2736,11 +2683,6 @@ impl Entry {
         if self.get_buffer()?.text() == text {
             return Ok(());
         }
-        let _blocked = self
-            .inner
-            .completion_handler
-            .get()
-            .and_then(|handler| self.editable().block_text_changed(handler));
         let _changed = self.editable().freeze_text_changed();
         let _freeze = self.widget().freeze_notify();
         self.editable().delete_text(0, None)?;
@@ -4243,80 +4185,6 @@ impl Entry {
         }
         result
     }
-
-    /// Disconnects the entry's completion handlers and clears the completion's entry.
-    fn unbind_completion(
-        &self,
-        completion: &crate::entry_completion::EntryCompletion,
-    ) -> Result<(), EntryError> {
-        if let Some(handler) = self.inner.completion_handler.take() {
-            self.editable().disconnect_text_changed(handler);
-        }
-        if let Some(handler) = self.inner.completion_insert_handler.take() {
-            self.editable().disconnect_change(handler);
-        }
-        completion
-            .set_entry(None)
-            .map_err(|_| EntryError::InvalidProperty)
-    }
-
-    pub fn get_completion(&self) -> Option<crate::entry_completion::EntryCompletion> {
-        self.inner.completion.borrow().clone()
-    }
-
-    /// Returns whether the completion changed; a completion bound to another Entry moves here,
-    /// that Entry keeping its reference, as in GTK.
-    pub fn set_completion(
-        &self,
-        completion: Option<&crate::entry_completion::EntryCompletion>,
-    ) -> Result<bool, EntryError> {
-        self.ensure_writable()?;
-        let before = self.get_completion();
-        let same = match (&before, completion) {
-            (Some(before), Some(completion)) => before.same_completion(completion),
-            (None, None) => true,
-            _ => false,
-        };
-        if same {
-            return Ok(false);
-        }
-        if let Some(before) = &before {
-            self.unbind_completion(before)?;
-        }
-        if let Some(completion) = completion {
-            completion
-                .set_entry(Some(self))
-                .map_err(|_| EntryError::InvalidProperty)?;
-            let weak = self.downgrade();
-            let handler = self.editable().connect_text_changed(move |_| {
-                if let Some(entry) = weak.upgrade() {
-                    if let Some(completion) = entry.get_completion() {
-                        completion.entry_changed(&entry);
-                    }
-                }
-            });
-            self.inner.completion_handler.set(Some(handler));
-            let weak = self.downgrade();
-            let handler = self.editable().connect_change(move |change| {
-                let inserted = matches!(
-                    change.kind,
-                    crate::editable::EditableChangeKind::Inserted { .. }
-                );
-                if let (true, Some(entry)) = (inserted, weak.upgrade()) {
-                    if let Some(completion) = entry.get_completion() {
-                        completion.entry_inserted(&entry);
-                    }
-                }
-            });
-            self.inner.completion_insert_handler.set(Some(handler));
-        }
-        drop(self.inner.completion.replace(completion.cloned()));
-        // gtk_entry_set_completion returns before its notify when the completion is removed.
-        if completion.is_some() {
-            self.notify_property(EntryProperty::Completion);
-        }
-        Ok(true)
-    }
 }
 
 // The gadget's last outer allocation and current CSS determine frame queries; the text rectangle is
@@ -4683,6 +4551,7 @@ impl Entry {
     /// gtk_entry_recompute (3.24.52) runs at once: its IM cursor update lays the text out,
     /// creating a lazy buffer, and a realized entry adjusts its scroll offset.
     fn recompute(&self) {
+        self.inner.manual_scroll.set(false);
         self.record(self.refresh_cursor_blink());
         if self.widget().is_destroyed() {
             return;
@@ -4722,15 +4591,6 @@ impl Entry {
                 self.notify_property(EntryProperty::ScrollOffset);
             }
             self.record(widget.queue_draw().map(drop).map_err(EntryError::Widget));
-            let mode = self
-                .text_handle()
-                .map_or(crate::text_handle::TextHandleMode::None, |handle| {
-                    handle.get_mode()
-                });
-            if mode != crate::text_handle::TextHandleMode::None {
-                let result = self.update_handles(mode);
-                self.keep_interaction(result);
-            }
         }
     }
 
@@ -4799,26 +4659,28 @@ impl Entry {
             (aligned, aligned)
         };
         let mut offset = i64::from(previous).clamp(minimum, maximum);
-        let (strong, weak) = match geometry.dragged_selection_bound_x {
-            Some(bound) => (i64::from(bound), i64::from(bound)),
-            None => (
-                i64::from(geometry.strong_cursor_x),
-                i64::from(geometry.weak_cursor_x),
-            ),
-        };
-        let mut strong_visible = strong - offset;
-        if strong_visible < 0 {
-            offset += strong_visible;
-            strong_visible = 0;
-        } else if strong_visible > width {
-            offset += strong_visible - width;
-            strong_visible = width;
-        }
-        let weak_visible = weak - offset;
-        if weak_visible < 0 && strong_visible - weak_visible <= width {
-            offset += weak_visible;
-        } else if weak_visible > width && strong_visible - (weak_visible - width) >= 0 {
-            offset += weak_visible - width;
+        if !self.inner.manual_scroll.get() {
+            let (strong, weak) = match geometry.dragged_selection_bound_x {
+                Some(bound) => (i64::from(bound), i64::from(bound)),
+                None => (
+                    i64::from(geometry.strong_cursor_x),
+                    i64::from(geometry.weak_cursor_x),
+                ),
+            };
+            let mut strong_visible = strong - offset;
+            if strong_visible < 0 {
+                offset += strong_visible;
+                strong_visible = 0;
+            } else if strong_visible > width {
+                offset += strong_visible - width;
+                strong_visible = width;
+            }
+            let weak_visible = weak - offset;
+            if weak_visible < 0 && strong_visible - weak_visible <= width {
+                offset += weak_visible;
+            } else if weak_visible > width && strong_visible - (weak_visible - width) >= 0 {
+                offset += weak_visible - width;
+            }
         }
         let offset = pixel(offset)?;
         if offset != previous {
@@ -4827,6 +4689,63 @@ impl Entry {
             self.widget().queue_draw()?;
         }
         Ok(offset)
+    }
+
+    /// Scroll an overflowing single-line Entry horizontally in response to mouse wheel / smooth
+    /// scroll events. Returns false when text fits or scroll is already at the boundary so an
+    /// enclosing ScrolledWindow can continue handling the event.
+    fn handle_scroll_event(&self, event: &crate::gdk_event::GdkEvent) -> bool {
+        use crate::gdk_event::GdkScrollDirection as Direction;
+        if !self.widget().get_realized() {
+            return false;
+        }
+        let delta = if let Some(deltas) = event.get_scroll_deltas() {
+            if deltas.x != 0.0 {
+                deltas.x
+            } else {
+                deltas.y
+            }
+        } else if let Some(direction) = event.get_scroll_direction() {
+            match direction {
+                Direction::Left | Direction::Up => -1.0,
+                Direction::Right | Direction::Down => 1.0,
+                Direction::Smooth => 0.0,
+            }
+        } else {
+            return false;
+        };
+        if delta == 0.0 || !delta.is_finite() {
+            return false;
+        }
+        let Ok(renderer) = EntryRenderer::new(self.clone(), true) else {
+            return false;
+        };
+        let Ok((bounds, text)) = renderer.allocated_text_geometry() else {
+            return false;
+        };
+        let Ok(paint) = renderer.text_paint(bounds, text, renderer.style.computed().color) else {
+            return false;
+        };
+        let Ok(geometry) = paint.entry_scroll_geometry() else {
+            return false;
+        };
+        if geometry.text_width <= geometry.viewport_width || geometry.viewport_width <= 0 {
+            return false;
+        }
+        let max_offset = i64::from(geometry.text_width - geometry.viewport_width);
+        let step = (f64::from(geometry.viewport_width) * 0.25).clamp(24.0, 96.0);
+        let previous = self.get_scroll_offset();
+        let next = (f64::from(previous) + delta * step)
+            .round()
+            .clamp(0.0, max_offset as f64) as i32;
+        if next == previous {
+            return false;
+        }
+        self.inner.manual_scroll.set(true);
+        self.inner.scroll_offset.set(next);
+        self.notify_property(EntryProperty::ScrollOffset);
+        let _ = self.widget().queue_draw();
+        true
     }
 
     /// Scroll a prepared paint by the realized offset; unrealized entries keep the paint as is.
@@ -4852,7 +4771,8 @@ impl Entry {
     fn display_snapshot(
         &self,
         focused: bool,
-        direction: WidgetLayoutDirection,
+        #[allow(dead_code)]
+    direction: WidgetLayoutDirection,
     ) -> EntryDisplaySnapshot {
         let policy = self.display_policy();
         let presentation = self.presentation();
@@ -4899,7 +4819,8 @@ impl Entry {
     pub(crate) fn capture_layout_text(
         &self,
         focused: bool,
-        direction: WidgetLayoutDirection,
+        #[allow(dead_code)]
+    direction: WidgetLayoutDirection,
     ) -> Result<EntryLayoutSnapshot, EntryError> {
         self.get_buffer()?;
         let context = self.input_method()?;
@@ -5252,9 +5173,6 @@ impl EntryRenderer {
         widget
             .ensure_computed_style()
             .map_err(|error| entry_render_failure("style admission", error))?;
-        widget
-            .get_pango_context()
-            .map_err(EntryRenderError::TextContext)?;
         let services = widget
             .effective_text_render_services()
             .map_err(|error| entry_render_failure("text services", error))?
@@ -5262,13 +5180,12 @@ impl EntryRenderer {
         let context = entry
             .editable_style_context()
             .map_err(EntryRenderError::Entry)?;
-        let style = context
-            .capture()
-            .map_err(|error| entry_render_failure("computed style", error))?;
-        let font_description = context
-            .get_font_for_render(context.get_state())
-            .map_err(|error| entry_render_failure("font description", error))?
-            .ok_or(EntryRenderError::MissingFontDescription)?;
+        // The font resolution captures this context's style on the way.
+        let (font_description, style) = context
+            .font_and_capture(context.get_state(), true)
+            .map_err(|error| entry_render_failure("font description", error))?;
+        let font_description =
+            font_description.ok_or(EntryRenderError::MissingFontDescription)?;
         let font_size =
             f64::from(font_description.size) / f64::from(crate::text_attributes::TEXT_FONT_SCALE);
         if !font_description.absolute_size || !font_size.is_finite() || font_size <= 0.0 {
@@ -5881,35 +5798,10 @@ impl EntryRenderer {
     /// While a selection handle on the selection bound is dragged, scrolling follows the bound.
     fn dragged_bound_x(
         &self,
-        source: &EntryLayoutSnapshot,
-        paint: &crate::widget_paint::WidgetPaint,
+        _source: &EntryLayoutSnapshot,
+        _paint: &crate::widget_paint::WidgetPaint,
     ) -> Result<Option<i32>, EntryRenderError> {
-        use crate::text_handle::{TextHandleMode, TextHandlePosition};
-        let Some(handle) = self.entry.text_handle() else {
-            return Ok(None);
-        };
-        if handle.get_mode() != TextHandleMode::Selection {
-            return Ok(None);
-        }
-        let current = self.entry.editable().snapshot();
-        let (cursor, bound) = (current.cursor, current.selection_anchor);
-        let dragged_end = if handle.get_is_dragged(TextHandlePosition::SELECTION_END) {
-            Some(cursor.max(bound))
-        } else if handle.get_is_dragged(TextHandlePosition::SelectionStart) {
-            Some(cursor.min(bound))
-        } else {
-            None
-        };
-        let (Some(end), Some(text)) = (dragged_end, paint.shaped_layout_text()) else {
-            return Ok(None);
-        };
-        if end != bound || bound == cursor {
-            return Ok(None);
-        }
-        let byte = scalar_byte(text, source.selection().anchor);
-        let pixels = shaped_cursor_pixels(paint, byte)
-            .map_err(|error| entry_render_failure("selection bound", error))?;
-        Ok(Some(pixels.strong_x))
+        Ok(None)
     }
 
     /// Cursor and selection-bound x in text-area pixels (layout position minus scroll) and the
@@ -6165,16 +6057,31 @@ impl EntryRenderer {
             } else {
                 0
             };
-            let fills =
-                crate::scale::ScalePainter::rounded_fills(&css, bounds, draw.context.clip, border)
-                    .map_err(|error| entry_render_failure("rounded frame", error))?;
-            draw.context
-                .paint_vector_paints(&fills)
-                .map_err(|error| entry_render_failure("rounded paint", error))?;
+            let mut box_css = css.clone();
+            box_css.border_width = border;
+            let painted_fast = draw
+                .context
+                .paint_rounded_css_box(bounds, &box_css)
+                .map_err(|error| entry_render_failure("rounded box", error))?;
+            if !painted_fast {
+                let fills = crate::css_paint::CssBoxPainter::rounded_fills(
+                    &css,
+                    bounds,
+                    draw.context.clip,
+                    border,
+                )
+                .map_err(|error| entry_render_failure("rounded frame", error))?;
+                draw.context
+                    .paint_vector_paints(&fills)
+                    .map_err(|error| entry_render_failure("rounded paint", error))?;
+            }
         }
         let mut mixed = painted
             .with_background_image((!rounded).then_some(&css))
             .map_err(|error| entry_render_failure("background paint", error))?;
+        // Carets are painted on their own below: a caret that moves or blinks
+        // must not change the scene of the whole box.
+        let mut carets = Vec::new();
         for cursor in dnd_cursor.into_iter().chain(cursor) {
             let caret_width = (cursor.height * caret_aspect)
                 .ceil()
@@ -6202,12 +6109,13 @@ impl EntryRenderer {
                 let fill =
                     crate::widget_paint::rectangle_fill(rectangle, color, self.services.flatten)
                         .map_err(|error| entry_render_failure("cursor paint", error))?;
-                mixed
-                    .paints
-                    .push(crate::vector_render::VectorClippedPaintFill {
+                carets.push((
+                    rectangle,
+                    crate::vector_render::VectorClippedPaintFill {
                         fill: fill.into(),
                         clip: Some(clip),
-                    });
+                    },
+                ));
             }
         }
         let mut icons = self.icon_gadgets()?;
@@ -6219,12 +6127,55 @@ impl EntryRenderer {
             .clip
             .intersection(bounds)
             .ok_or(EntryRenderError::UnsupportedPolicy("empty paint clip"))?;
-        context
-            .paint_vector_paints_with_compositing(
-                &mixed.paints,
-                crate::vector_render::VectorCompositing::LinearSamples,
-            )
-            .map_err(|error| entry_render_failure("vector output", error))?;
+        // The general renderer resolves every fill at every pixel of the box. Glyphs
+        // take the cached coverage masks Label and TextView paint with instead.
+        use crate::vector_render::{VectorClippedFill, VectorFill, VectorPaint};
+        let mut glyphs = Vec::new();
+        let mut chrome = Vec::with_capacity(mixed.paints.len());
+        for paint in std::mem::take(&mut mixed.paints) {
+            match &paint.fill.paint {
+                VectorPaint::Solid(color) if paint.fill.path.glyph_shape != 0 => {
+                    glyphs.push(VectorClippedFill {
+                        fill: VectorFill {
+                            path: paint.fill.path.clone(),
+                            color: *color,
+                            rule: paint.fill.rule,
+                        },
+                        clip: paint.clip,
+                    });
+                }
+                _ => chrome.push(paint),
+            }
+        }
+        let vector = |paints: &[crate::vector_render::VectorClippedPaintFill]| {
+            context
+                .paint_vector_paints_with_compositing(
+                    paints,
+                    crate::vector_render::VectorCompositing::LinearSamples,
+                )
+                .map_err(|error| entry_render_failure("vector output", error))
+        };
+        vector(&chrome)?;
+        if !glyphs.is_empty()
+            && !context
+                .paint_gray_text(&[], &glyphs)
+                .map_err(|error| entry_render_failure("text output", error))?
+        {
+            let glyphs: Vec<_> = glyphs.into_iter().map(Into::into).collect();
+            vector(&glyphs)?;
+        }
+        for (rectangle, caret) in carets {
+            if let Some(clip) = context.clip.intersection(rectangle) {
+                let mut narrow = context.clone();
+                narrow.clip = clip;
+                narrow
+                    .paint_vector_paints_with_compositing(
+                        std::slice::from_ref(&caret),
+                        crate::vector_render::VectorCompositing::LinearSamples,
+                    )
+                    .map_err(|error| entry_render_failure("cursor output", error))?;
+            }
+        }
         for icon in icons {
             if let Some(image) = icon.image {
                 context
@@ -6409,6 +6360,9 @@ impl EntryWidgetClass {
 }
 
 impl crate::widget::WidgetClass for EntryWidgetClass {
+    fn can_draw_directly(&self) -> bool {
+        true
+    }
     fn grab_focus(&self, widget: &WidgetState) -> Result<bool, WidgetError> {
         match self.entry() {
             Some(entry) => entry.grab_focus_selecting(),
@@ -6493,6 +6447,11 @@ impl crate::widget::WidgetClass for EntryWidgetClass {
             entry.update_cached_style_values();
             entry.recompute();
         }
+    }
+
+    fn scroll_event(&self, event: &crate::widget::WidgetEvent) -> bool {
+        self.entry()
+            .is_some_and(|entry| entry.handle_scroll_event(&event.event))
     }
 
     /// GObject dispose disconnects every handler: the action, clipboard, popup, preedit and
@@ -6721,18 +6680,6 @@ impl crate::widget::WidgetClass for EntryWidgetClass {
             entry.record(entry.reset_cursor_blink());
             let result = entry.selection_bubble_unset();
             entry.keep_interaction(result);
-            if !event.event.send_event() {
-                entry.set_handle_mode(crate::text_handle::TextHandleMode::None);
-            }
-            // The completion's key-press-event handler runs before the class handler.
-            let completion = entry.get_completion();
-            if let (Some(completion), Some(keyval)) = (completion, event.event.get_keyval()) {
-                match completion.key_press(&entry, keyval) {
-                    Ok(true) => return true,
-                    Ok(false) => {}
-                    Err(_) => entry.record(Err(EntryError::InvalidProperty)),
-                }
-            }
         }
         let handled = event.widget.key_event_default(event);
         if handled || event.widget.is_destroyed() {
@@ -6757,9 +6704,7 @@ impl crate::widget::WidgetClass for EntryWidgetClass {
         if event.widget.is_destroyed() {
             return false;
         }
-        self.entry()
-            .and_then(|entry| entry.search_owner())
-            .is_some_and(|search| search.dispatch_binding_event(&event.event))
+        false
     }
 }
 
@@ -7369,17 +7314,6 @@ impl Entry {
         let text = text.split('\0').next().unwrap_or("");
         let text = first_line(text, self.truncate_multiline());
         let editable = self.editable();
-        let snapshot = editable.snapshot();
-        let at_end = snapshot.character_count == snapshot.cursor.max(snapshot.selection_anchor);
-        let mut _blocked = None;
-        if let Some(completion) = self.get_completion() {
-            if completion.popup_control().is_some() {
-                completion.dismiss_popup();
-            }
-            if let (false, Some(handler)) = (at_end, self.inner.completion_handler.get()) {
-                _blocked = editable.block_text_changed(handler);
-            }
-        }
         // end_change thaws notifications before the grouped changed emission.
         let _batch = editable.freeze_text_changed();
         let _freeze = self.widget().freeze_notify();
@@ -8334,7 +8268,7 @@ struct EntryEmojiState {
     show_icon: bool,
     icon_handler: Option<HandlerId>,
     chooser: Option<EntryEmojiChooser>,
-    completion: Option<crate::emoji_completion::EmojiCompletion>,
+    enable_completion: bool,
 }
 
 /// The chooser that the insert-emoji default presents. GTK3 creates a private popover relative
@@ -8392,31 +8326,15 @@ impl Entry {
     }
 
     pub fn get_enable_emoji_completion(&self) -> bool {
-        self.inner.emoji.borrow().completion.is_some()
+        self.inner.emoji.borrow().enable_completion
     }
 
-    /// The completion popover attached while enable-emoji-completion is set.
-    pub fn emoji_completion(&self) -> Option<crate::emoji_completion::EmojiCompletion> {
-        self.inner.emoji.borrow().completion.clone()
-    }
-
-    /// Enabling attaches a new emoji completion popover and disabling drops it; a change
-    /// notifies enable-emoji-completion.
     pub fn set_enable_emoji_completion(&self, enable: bool) -> Result<(), EntryError> {
         self.ensure_writable()?;
         if self.get_enable_emoji_completion() == enable {
             return Ok(());
         }
-        let completion = if enable {
-            Some(
-                crate::emoji_completion::EmojiCompletion::new(self)
-                    .map_err(|_| EntryError::EmojiCompletion)?,
-            )
-        } else {
-            None
-        };
-        let previous = std::mem::replace(&mut self.inner.emoji.borrow_mut().completion, completion);
-        drop(previous);
+        self.inner.emoji.borrow_mut().enable_completion = enable;
         self.notify_property(EntryProperty::EnableEmojiCompletion);
         Ok(())
     }
@@ -9073,14 +8991,14 @@ impl Entry {
     // gtk_entry_map: the text area, then the icon windows whose icon shows an image.
     async fn show_input_windows(&self) -> Result<(), crate::widget::WidgetNativeError> {
         if let Some(window) = self.text_area_window() {
-            window.show().await?;
+            window.show_unraised().await?;
         }
         for position in EntryIconPosition::ALL {
             if let Some(window) = self
                 .icon_window(position)
                 .filter(|_| self.icon_shows_image(position))
             {
-                window.show().await?;
+                window.show_unraised().await?;
             }
         }
         Ok(())
@@ -9337,11 +9255,6 @@ struct EntryPointer {
     select_lines: Cell<bool>,
     dnd_position: Cell<Option<usize>>,
     drop_position: Cell<Option<usize>>,
-    text_handle: RefCell<Option<crate::text_handle::TextHandle>>,
-    cursor_handle_dragged: Cell<bool>,
-    selection_handle_dragged: Cell<bool>,
-    handle_place_time: Cell<Option<std::time::Instant>>,
-    magnifier: RefCell<Option<(crate::popover::Popover, crate::magnifier::Magnifier)>>,
     bubble: RefCell<Option<crate::popover::Popover>>,
     bubble_timer: RefCell<Option<crate::context::RuntimeTimer>>,
     interaction_error: RefCell<Option<String>>,
@@ -9429,9 +9342,6 @@ impl Entry {
             self.grab_focus_without_selecting()?;
         }
         let touch = entry_touch_event(&event);
-        if touch {
-            self.ensure_text_handles();
-        }
         let pointer = &self.inner.pointer;
         pointer.in_drag.set(false);
         pointer.select_words.set(false);
@@ -9450,10 +9360,7 @@ impl Entry {
             }
         } else if button == GDK_BUTTON_PRIMARY {
             let shift = event.get_state().unwrap_or(0) & crate::accelerator::ACCEL_SHIFT != 0;
-            let mode = self.primary_press(hit, press, shift, touch)?;
-            if touch {
-                self.update_handles(mode)?;
-            }
+            self.primary_press(hit, press, shift, touch)?;
         }
         if press.count >= ENTRY_LINE_PRESSES {
             gesture
@@ -9465,23 +9372,17 @@ impl Entry {
     }
 
     /// Primary press: shift extends by the clicked unit; otherwise one press arms a drag (a touch
-    /// toggles the bubble) or moves, two select a word, three all. Returns the touch handle mode.
+    /// toggles the bubble) or moves, two select a word, three all.
     fn primary_press(
         &self,
         hit: EntryHit,
         press: &crate::gesture::GesturePress,
         extend: bool,
         touch: bool,
-    ) -> Result<crate::text_handle::TextHandleMode, EntryError> {
-        use crate::text_handle::TextHandleMode;
+    ) -> Result<(), EntryError> {
         let pointer = &self.inner.pointer;
         let model = self.editable();
         let current = model.snapshot();
-        let mut mode = match (touch, current.cursor != current.selection_anchor) {
-            (false, _) => TextHandleMode::None,
-            (true, true) => TextHandleMode::Selection,
-            (true, false) => TextHandleMode::Cursor,
-        };
         let position = hit.position.min(current.character_count);
         let mut start = current.cursor.min(current.selection_anchor);
         let mut end = current.cursor.max(current.selection_anchor);
@@ -9494,7 +9395,7 @@ impl Entry {
             } else {
                 self.selection_bubble_set();
             }
-            return Ok(mode);
+            return Ok(());
         }
         if press.count == 1 && !inside {
             self.selection_bubble_unset()?;
@@ -9508,34 +9409,22 @@ impl Entry {
                 }
                 1 => {
                     model.set_position(Some(position));
-                    pointer
-                        .handle_place_time
-                        .set(Some(std::time::Instant::now()));
                 }
                 2 => {
                     pointer.select_words.set(true);
                     self.select_word()?;
-                    if touch {
-                        mode = TextHandleMode::Selection;
-                    }
                 }
                 ENTRY_LINE_PRESSES => {
                     pointer.select_lines.set(true);
                     model.select_region(0, None);
-                    if touch {
-                        mode = TextHandleMode::Selection;
-                    }
                 }
                 _ => {}
             }
-            return Ok(mode);
+            return Ok(());
         }
         self.reset_im_context()?;
         if start == end {
             (start, end) = (current.cursor, current.cursor);
-        }
-        if touch && press.count > 1 {
-            mode = TextHandleMode::Selection;
         }
         if position > start && position < end {
             if position - start > end - position {
@@ -9543,7 +9432,7 @@ impl Entry {
             } else {
                 model.select_region(start, Some(position));
             }
-            return Ok(mode);
+            return Ok(());
         }
         let (unit_start, unit_end) = match press.count {
             2 => {
@@ -9570,7 +9459,7 @@ impl Entry {
         } else {
             model.select_region(start, Some(unit_end));
         }
-        Ok(mode)
+        Ok(())
     }
 
     /// gtk_entry_select_word: whitespace-stopping word edges around the cursor.
@@ -9625,7 +9514,7 @@ impl Entry {
         };
         if !pointer.select_words.get() {
             model.select_region(current.selection_anchor, Some(position));
-            return self.touch_drag_update(gesture, x);
+            return Ok(());
         }
         let words = self.word_map(&current)?;
         let minimum = words.backward_stopping(position, true);
@@ -9645,51 +9534,19 @@ impl Entry {
             cursor = minimum;
         }
         model.select_region(bound, Some(cursor));
-        self.touch_drag_update(gesture, x)
+        Ok(())
     }
 
-    /// Touch drags place the cursor or selection handles and show the magnifier at the point.
-    fn touch_drag_update(
-        &self,
-        gesture: &crate::gesture::Gesture,
-        x: f64,
-    ) -> Result<(), EntryError> {
-        let touch = gesture
-            .get_last_event(gesture.get_current_sequence())
-            .is_some_and(|event| entry_touch_event(&event));
-        if !touch {
-            return Ok(());
-        }
-        self.ensure_text_handles();
-        let current = self.editable().snapshot();
-        let mode = if current.cursor == current.selection_anchor {
-            crate::text_handle::TextHandleMode::Cursor
-        } else {
-            crate::text_handle::TextHandleMode::Selection
-        };
-        self.update_handles(mode)?;
-        self.show_magnifier(x.round() as i32)
-    }
-
-    /// gtk_entry_drag_gesture_end: hide the magnifier, place the cursor for an undragged press in
-    /// the selection, show the cursor handle for a touch without selection, republish PRIMARY.
     fn pointer_drag_end(&self, gesture: &crate::gesture::Gesture) -> Result<(), EntryError> {
         let pointer = &self.inner.pointer;
         let in_drag = pointer.in_drag.replace(false);
-        self.hide_magnifier()?;
         let sequence = gesture.get_current_sequence();
         if !gesture.handles_sequence(sequence) {
             return Ok(());
         }
-        let touch = gesture
-            .get_last_event(sequence)
-            .is_some_and(|event| entry_touch_event(&event));
         if in_drag {
             let position = self.hit_test(pointer.drag_start_x.get())?.position;
             self.editable().set_position(Some(position));
-        }
-        if touch && !self.editable().get_selection_bounds().selected {
-            self.update_handles(crate::text_handle::TextHandleMode::Cursor)?;
         }
         self.update_primary_selection();
         Ok(())
@@ -9721,12 +9578,6 @@ const ENTRY_BUBBLE_MARGIN: i16 = 10;
 const ENTRY_BUBBLE_POINTING_PADDING: i32 = 5;
 const ENTRY_TOUCH_SELECTION_CLASS: &str = "touch-selection";
 const ENTRY_IMAGE_BUTTON_CLASS: &str = "image-button";
-/// gtk_entry_ensure_magnifier: size request, magnification, style class and border.
-const ENTRY_MAGNIFIER_WIDTH: i32 = 100;
-const ENTRY_MAGNIFIER_HEIGHT: i32 = 60;
-const ENTRY_MAGNIFICATION: f64 = 2.0;
-const ENTRY_MAGNIFIER_CLASS: &str = "magnifier";
-const ENTRY_MAGNIFIER_BORDER: i16 = 4;
 /// GTK_DEBUG flags under which gtk_simulate_touchscreen treats every pointer as a touchscreen.
 const ENTRY_DEBUG_ENVIRONMENT: &str = "GTK_DEBUG";
 const ENTRY_DEBUG_TOUCHSCREEN: &str = "touchscreen";
@@ -10120,123 +9971,6 @@ impl Entry {
         Ok(())
     }
 
-    fn text_handle(&self) -> Option<crate::text_handle::TextHandle> {
-        self.inner.pointer.text_handle.borrow().clone()
-    }
-
-    /// gtk_entry_ensure_text_handles: drag-started clears the dragged flags, handle-dragged
-    /// moves the cursor or selection end, drag-finished selects a word or shows the bubble.
-    fn ensure_text_handles(&self) -> crate::text_handle::TextHandle {
-        if let Some(handle) = self.text_handle() {
-            return handle;
-        }
-        let handle = crate::text_handle::TextHandle::new(&self.widget());
-        let weak = self.downgrade();
-        handle.connect_drag_started(move |_| {
-            if let Some(entry) = weak.upgrade() {
-                entry.inner.pointer.cursor_handle_dragged.set(false);
-                entry.inner.pointer.selection_handle_dragged.set(false);
-            }
-        });
-        let weak = self.downgrade();
-        handle.connect_handle_dragged(move |drag| {
-            if let Some(entry) = weak.upgrade() {
-                let result = entry.handle_dragged(drag);
-                entry.keep_interaction(result);
-            }
-        });
-        let weak = self.downgrade();
-        handle.connect_drag_finished(move |_| {
-            if let Some(entry) = weak.upgrade() {
-                let result = entry.handle_drag_finished();
-                entry.keep_interaction(result);
-            }
-        });
-        self.inner.pointer.text_handle.replace(Some(handle.clone()));
-        handle
-    }
-
-    fn set_handle_mode(&self, mode: crate::text_handle::TextHandleMode) {
-        if let Some(handle) = self.text_handle() {
-            handle.set_mode(mode);
-        }
-    }
-
-    /// gtk_entry_update_handles: the cursor handle, or both selection handles, at the laid-out
-    /// cursor and selection-bound positions on the bottom edge of the text area.
-    fn update_handles(&self, mode: crate::text_handle::TextHandleMode) -> Result<(), EntryError> {
-        use crate::text_handle::{TextHandleMode, TextHandlePosition};
-        let Some(handle) = self.text_handle() else {
-            return Ok(());
-        };
-        handle.set_mode(mode);
-        if mode == TextHandleMode::None {
-            return Ok(());
-        }
-        let locations = self.cursor_locations()?;
-        let text = self.get_text_area()?;
-        if mode == TextHandleMode::Selection {
-            let current = self.editable().snapshot();
-            let (start, end) = if current.selection_anchor > current.cursor {
-                (locations.cursor, locations.bound)
-            } else {
-                (locations.bound, locations.cursor)
-            };
-            self.move_handle(
-                &handle,
-                TextHandlePosition::SelectionStart,
-                start,
-                text,
-                locations,
-            );
-            self.move_handle(
-                &handle,
-                TextHandlePosition::SELECTION_END,
-                end,
-                text,
-                locations,
-            );
-        } else {
-            self.move_handle(
-                &handle,
-                TextHandlePosition::Cursor,
-                locations.cursor,
-                text,
-                locations,
-            );
-        }
-        Ok(())
-    }
-
-    /// gtk_entry_move_handle: a handle that is not dragged hides once it leaves the text area.
-    fn move_handle(
-        &self,
-        handle: &crate::text_handle::TextHandle,
-        position: crate::text_handle::TextHandlePosition,
-        x: i32,
-        text: GdkRectangle,
-        locations: EntryCursorLocations,
-    ) {
-        if !handle.get_is_dragged(position) && (x < 0 || x > text.width) {
-            handle.set_visible(position, false);
-            return;
-        }
-        handle.set_visible(position, true);
-        handle.set_position(
-            position,
-            GdkRectangle {
-                x: x.saturating_add(text.x),
-                y: text.y,
-                width: 1,
-                height: text.height,
-            },
-        );
-        handle.set_direction(position, locations.direction);
-        if let Some(error) = handle.take_error() {
-            self.keep_interaction(Err(self.touch_error(error)));
-        }
-    }
-
     fn cursor_locations(&self) -> Result<EntryCursorLocations, EntryError> {
         EntryRenderer::new(self.clone(), true)
             .and_then(|renderer| renderer.cursor_locations())
@@ -10244,162 +9978,6 @@ impl Entry {
                 self.inner.render_error.replace(Some(error));
                 EntryError::AllocationGeometryUnavailable
             })
-    }
-
-    /// gtk_entry_handle_dragged: the cursor handle moves the cursor; a selection handle moves its
-    /// end, keeping at least one character selected. The magnifier follows the handle.
-    fn handle_dragged(&self, drag: &crate::text_handle::TextHandleDrag) -> Result<(), EntryError> {
-        use crate::text_handle::{TextHandleMode, TextHandlePosition};
-        self.selection_bubble_unset()?;
-        let Some(handle) = self.text_handle() else {
-            return Ok(());
-        };
-        let mode = handle.get_mode();
-        let model = self.editable();
-        let current = model.snapshot();
-        let length = current.character_count;
-        let (mut cursor, mut bound) = (current.cursor, current.selection_anchor);
-        let position = self.hit_test(f64::from(drag.x))?.position.min(length);
-        let cursor_is_max = mode == TextHandleMode::Cursor || cursor >= bound;
-        if drag.position == TextHandlePosition::SELECTION_END {
-            let mut value = position;
-            if mode == TextHandleMode::Selection {
-                let minimum = if cursor_is_max { bound } else { cursor };
-                value = value.max(minimum + 1).min(length);
-            }
-            if cursor_is_max {
-                cursor = value;
-            } else {
-                bound = value;
-            }
-        } else if mode == TextHandleMode::Selection {
-            let maximum = if cursor_is_max { cursor } else { bound };
-            let value = position.min(maximum.saturating_sub(1));
-            if cursor_is_max {
-                bound = value;
-            } else {
-                cursor = value;
-            }
-        }
-        if cursor != current.cursor || bound != current.selection_anchor {
-            let pointer = &self.inner.pointer;
-            if mode == TextHandleMode::Cursor {
-                pointer.cursor_handle_dragged.set(true);
-                model.set_position(Some(cursor));
-            } else {
-                pointer.selection_handle_dragged.set(true);
-                model.select_region(bound, Some(cursor));
-            }
-            self.update_handles(mode)?;
-        }
-        self.show_magnifier(drag.x)
-    }
-
-    /// gtk_entry_handle_drag_finished: an undragged handle tapped within the double-click time of
-    /// placing the cursor selects the word, otherwise shows the selection bubble.
-    fn handle_drag_finished(&self) -> Result<(), EntryError> {
-        let pointer = &self.inner.pointer;
-        if !pointer.cursor_handle_dragged.get() && !pointer.selection_handle_dragged.get() {
-            let double_click = self.widget().setting_integer(
-                "gtk-double-click-time",
-                i64::from(crate::settings::DEFAULT_DOUBLE_CLICK_MILLISECONDS),
-            );
-            let limit = std::time::Duration::from_millis(u64::try_from(double_click).unwrap_or(0));
-            let recent = pointer
-                .handle_place_time
-                .get()
-                .is_some_and(|placed| placed.elapsed() < limit);
-            if recent {
-                self.select_word()?;
-                self.update_handles(crate::text_handle::TextHandleMode::Selection)?;
-            } else {
-                self.selection_bubble_set();
-            }
-        }
-        self.hide_magnifier()
-    }
-
-    /// gtk_entry_ensure_magnifier: a non-modal "magnifier" Popover holding a 100x60 Magnifier of
-    /// this Entry at twice the size, inside a 4 pixel border.
-    fn ensure_magnifier(
-        &self,
-    ) -> Result<(crate::popover::Popover, crate::magnifier::Magnifier), EntryError> {
-        if let Some(pair) = self.inner.pointer.magnifier.borrow().clone() {
-            return Ok(pair);
-        }
-        let magnifier = crate::magnifier::Magnifier::new(&self.widget())
-            .map_err(|error| self.touch_error(error))?;
-        let widget = magnifier.widget();
-        widget
-            .set_size_request(ENTRY_MAGNIFIER_WIDTH, ENTRY_MAGNIFIER_HEIGHT)
-            .map_err(|error| self.touch_error(error))?;
-        widget
-            .set_margins(crate::widget_layout::WidgetMargins {
-                left: ENTRY_MAGNIFIER_BORDER,
-                right: ENTRY_MAGNIFIER_BORDER,
-                top: ENTRY_MAGNIFIER_BORDER,
-                bottom: ENTRY_MAGNIFIER_BORDER,
-            })
-            .map_err(|error| self.touch_error(error))?;
-        magnifier
-            .set_magnification(ENTRY_MAGNIFICATION)
-            .map_err(|error| self.touch_error(error))?;
-        widget.show()?;
-        let popover = crate::popover::Popover::new(Some(&self.widget()))
-            .map_err(|error| self.touch_error(error))?;
-        popover
-            .widget()
-            .get_style_context()
-            .map_err(|error| self.touch_error(error))?
-            .add_class(ENTRY_MAGNIFIER_CLASS)
-            .map_err(|error| self.touch_error(error))?;
-        popover
-            .set_modal(false)
-            .map_err(|error| self.touch_error(error))?;
-        popover
-            .set_child(Some(&crate::widget_object::OwnedWidget::new(
-                magnifier.clone(),
-            )))
-            .map_err(|error| self.touch_error(error))?;
-        let pair = (popover, magnifier);
-        self.inner.pointer.magnifier.replace(Some(pair.clone()));
-        Ok(pair)
-    }
-
-    /// gtk_entry_show_magnifier: the magnifier centers the text-area middle at x and points at it.
-    fn show_magnifier(&self, x: i32) -> Result<(), EntryError> {
-        let (popover, magnifier) = self.ensure_magnifier()?;
-        let text = self.get_text_area()?;
-        let rectangle = GdkRectangle {
-            x,
-            y: text.y,
-            width: 1,
-            height: text.height,
-        };
-        magnifier
-            .set_coords(
-                f64::from(rectangle.x),
-                f64::from(rectangle.y + rectangle.height / HALF_EXTENT),
-            )
-            .map_err(|error| self.touch_error(error))?;
-        popover
-            .set_pointing_to(Some(rectangle))
-            .map_err(|error| self.touch_error(error))?;
-        popover.popup().map_err(|error| self.touch_error(error))
-    }
-
-    fn hide_magnifier(&self) -> Result<(), EntryError> {
-        let popover = self
-            .inner
-            .pointer
-            .magnifier
-            .borrow()
-            .as_ref()
-            .map(|(popover, _)| popover.clone());
-        if let Some(popover) = popover {
-            popover.popdown().map_err(|error| self.touch_error(error))?;
-        }
-        Ok(())
     }
 
     /// gtk_entry_selection_bubble_popup_set: the bubble shows after a short delay on the Entry's
@@ -10470,14 +10048,6 @@ impl Entry {
         popover
             .set_modal(false)
             .map_err(|error| self.touch_error(error))?;
-        let weak = self.downgrade();
-        popover
-            .widget()
-            .connect_notify(Some("visible"), move |event| {
-                if let Some(entry) = weak.upgrade() {
-                    entry.show_or_hide_handles(event.widget.is_visible());
-                }
-            });
         let content =
             crate::widget_box::WidgetBox::new(BoxOrientation::Vertical, ENTRY_BUBBLE_SPACING);
         content
@@ -10612,29 +10182,10 @@ impl Entry {
         }
     }
 
-    /// show_or_hide_handles: the touch handles hide while the bubble is visible.
-    fn show_or_hide_handles(&self, bubble_visible: bool) {
-        use crate::text_handle::{TextHandleMode, TextHandlePosition};
-        let Some(handle) = self.text_handle() else {
-            return;
-        };
-        match handle.get_mode() {
-            TextHandleMode::Cursor => {
-                handle.set_visible(TextHandlePosition::Cursor, !bubble_visible)
-            }
-            TextHandleMode::Selection => {
-                handle.set_visible(TextHandlePosition::SelectionStart, !bubble_visible);
-                handle.set_visible(TextHandlePosition::SELECTION_END, !bubble_visible);
-            }
-            TextHandleMode::None => {}
-        }
-    }
-
-    /// Key presses and focus loss pop the bubble down and clear the handle mode.
+    /// Key presses and focus loss pop the bubble down.
     fn dismiss_touch_selection(&self) {
         let result = self.selection_bubble_unset();
         self.keep_interaction(result);
-        self.set_handle_mode(crate::text_handle::TextHandleMode::None);
     }
 
     fn release_touch_selection(&self) {
@@ -10642,11 +10193,6 @@ impl Entry {
         if let Some(bubble) = self.inner.pointer.bubble.take() {
             bubble.widget().destroy();
         }
-        if let Some((popover, magnifier)) = self.inner.pointer.magnifier.take() {
-            popover.widget().destroy();
-            magnifier.widget().destroy();
-        }
-        drop(self.inner.pointer.text_handle.take());
     }
 }
 
@@ -10656,6 +10202,7 @@ impl Entry {
 struct EntryCursorLocations {
     cursor: i32,
     bound: i32,
+    #[allow(dead_code)]
     direction: WidgetLayoutDirection,
 }
 

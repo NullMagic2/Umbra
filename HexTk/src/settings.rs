@@ -936,7 +936,12 @@ impl Settings {
         } else {
             match &schema.spec.domain {
                 SettingDomain::Boolean => {
-                    SettingValue::Boolean(crate::builder::builder_boolean(text).map_err(invalid)?)
+                    let parsed = match text.trim().to_ascii_lowercase().as_str() {
+                        "1" | "t" | "true" | "y" | "yes" => Ok(true),
+                        "0" | "f" | "false" | "n" | "no" => Ok(false),
+                        _ => Err(()),
+                    };
+                    SettingValue::Boolean(parsed.map_err(invalid)?)
                 }
                 SettingDomain::Integer { .. } | SettingDomain::SignedInteger { .. } => {
                     SettingValue::Integer(text.trim().parse().map_err(invalid)?)
@@ -1759,7 +1764,7 @@ impl SettingsDirectories {
 
 #[derive(Debug)]
 pub enum SettingsKeyFileError {
-    Read(crate::print_settings::PrintDataError),
+    Read(std::io::Error),
     MissingGroup,
     Settings(SettingsError),
 }
@@ -1771,6 +1776,36 @@ impl std::fmt::Display for SettingsKeyFileError {
 }
 
 impl std::error::Error for SettingsKeyFileError {}
+
+fn parse_ini_group(text: &str, group: &str) -> Option<Vec<(String, String)>> {
+    let mut in_group = false;
+    let mut found = false;
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some(name) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            in_group = name == group;
+            found |= in_group;
+            continue;
+        }
+        if !in_group {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            let key = key.trim().to_owned();
+            let value = value.trim_start().to_owned();
+            if let Some(slot) = entries.iter_mut().find(|(k, _)| k == &key) {
+                slot.1 = value;
+            } else {
+                entries.push((key, value));
+            }
+        }
+    }
+    found.then_some(entries)
+}
 
 // GKeyFile typed readers: booleans accept true/false/1/0 and integers must fit 32 bits; trailing
 // whitespace is ignored and any other trailing text is an error.
@@ -1798,18 +1833,15 @@ impl Settings {
         path: &Path,
         source: SettingSource,
     ) -> Result<(), SettingsKeyFileError> {
-        let file = crate::print_settings::PrintKeyFile::from_file(path)
-            .map_err(SettingsKeyFileError::Read)?;
-        let keys = file
-            .keys(SETTINGS_KEY_FILE_GROUP)
+        let text = std::fs::read_to_string(path).map_err(SettingsKeyFileError::Read)?;
+        let entries = parse_ini_group(&text, SETTINGS_KEY_FILE_GROUP)
             .ok_or(SettingsKeyFileError::MissingGroup)?;
         let origin = path.to_string_lossy();
-        for key in keys {
+        for (key, raw) in &entries {
             let Ok(schema) = self.1.schema(key) else {
                 warn_settings_file(&format!("Unknown key {key} in {origin}"));
                 continue;
             };
-            let raw = file.get_value(SETTINGS_KEY_FILE_GROUP, key).unwrap_or("");
             let input = match &schema.spec.domain {
                 SettingDomain::Boolean => {
                     key_file_boolean(raw).map(|value| SettingInput::Long(i64::from(value)))
@@ -2053,14 +2085,57 @@ impl Drop for StyleBindingInner {
     }
 }
 
+const BUILTIN_GTK4_LIGHT_CSS: &str = r#"
+window.popup { background-color: transparent; }
+button { border-radius: 6px; }
+button:hover { background-color: #e5f1fb; border-color: #0078d4; }
+button:active { background-color: #cce4f7; border-color: #005a9e; }
+scrollbar button { min-width: 12px; min-height: 12px; padding: 1px; border: 0; border-radius: 3px; background-color: transparent; }
+scrollbar button:hover { background-color: #e2e5ea; border: 0; }
+scrollbar button:active { background-color: #cfd4dc; border: 0; }
+menu { background-color: #ffffff; color: #2e3436; border: 1px solid #d5d7dc; border-radius: 12px; padding: 6px; }
+menuitem { background-color: transparent; color: #2e3436; border-radius: 6px; padding: 6px 12px; margin: 1px 0; }
+menuitem:hover, menuitem:selected { background-color: #ebebee; color: #1e2226; }
+menuitem:disabled { color: #9a9fa8; }
+menu separator { min-height: 1px; background-color: #e4e6ea; margin: 5px 6px; }
+menubar { background-color: #f6f6f7; border-bottom: 1px solid #dcdee2; padding: 0 6px; }
+menubar > menuitem { border-radius: 6px; padding: 5px 10px; margin: 0 1px; }
+menubar > menuitem:hover, menubar > menuitem:selected { background-color: #e5f1fb; color: #1e2226; }
+"#;
+
+const BUILTIN_GTK4_DARK_CSS: &str = r#"
+window.popup { background-color: transparent; }
+button { border-radius: 6px; }
+button:hover { background-color: #294360; border-color: #4cc2ff; }
+button:active { background-color: #1f3650; border-color: #38a8e8; }
+scrollbar button { min-width: 12px; min-height: 12px; padding: 1px; border: 0; border-radius: 3px; background-color: transparent; }
+scrollbar button:hover { background-color: #363c46; border: 0; }
+scrollbar button:active { background-color: #454d5a; border: 0; }
+menu { background-color: #2e3239; color: #eceff4; border: 1px solid #454b56; border-radius: 12px; padding: 6px; }
+menuitem { background-color: transparent; color: #eceff4; border-radius: 6px; padding: 6px 12px; margin: 1px 0; }
+menuitem:hover, menuitem:selected { background-color: #3f4550; color: #ffffff; }
+menuitem:disabled { color: #7c8391; }
+menu separator { min-height: 1px; background-color: #434954; margin: 5px 6px; }
+menubar { background-color: #23262c; border-bottom: 1px solid #383d46; padding: 0 6px; }
+menubar > menuitem { border-radius: 6px; padding: 5px 10px; margin: 0 1px; }
+menubar > menuitem:hover, menubar > menuitem:selected { background-color: #294360; color: #ffffff; }
+"#;
+
 impl StyleBindingInner {
     // GTK's named load copies a registered named sheet or a theme directory stylesheet; a missing
-    // variant retries without it and a missing theme falls back to Adwaita, else stays empty.
+    // variant retries without it and a missing or empty stub theme falls back to built-in defaults.
     fn load_named(
         &self,
         name: &str,
         variant: Option<&str>,
     ) -> (crate::css::CssProvider, Option<PathBuf>) {
+        let builtin = |variant: Option<&str>| {
+            if variant == Some(DARK_THEME_VARIANT) {
+                BUILTIN_GTK4_DARK_CSS
+            } else {
+                BUILTIN_GTK4_LIGHT_CSS
+            }
+        };
         if let Some(named) = self.providers.get_named(name, variant) {
             let directory = named.theme_directory();
             return (named, directory);
@@ -2068,15 +2143,22 @@ impl StyleBindingInner {
         if let Some(path) = self.directories.find_theme(name, variant) {
             let provider = crate::css::CssProvider::new();
             let _ = provider.load_from_path(&path, STYLE_PROVIDER_PRIORITY_THEME);
+            if provider.stylesheet().rule_count() == 0 && variant != Some(KEY_THEME_VARIANT) {
+                let _ = provider.load_from_data(builtin(variant), STYLE_PROVIDER_PRIORITY_THEME);
+            }
             return (provider, path.parent().map(Path::to_path_buf));
         }
-        if variant.is_some() {
+        if variant.is_some() && name != DEFAULT_THEME_NAME {
             return self.load_named(name, None);
         }
         if name != DEFAULT_THEME_NAME {
-            return self.load_named(DEFAULT_THEME_NAME, None);
+            return self.load_named(DEFAULT_THEME_NAME, variant);
         }
-        (crate::css::CssProvider::new(), None)
+        let provider = crate::css::CssProvider::new();
+        if variant != Some(KEY_THEME_VARIANT) {
+            let _ = provider.load_from_data(builtin(variant), STYLE_PROVIDER_PRIORITY_THEME);
+        }
+        (provider, None)
     }
 
     fn replace(

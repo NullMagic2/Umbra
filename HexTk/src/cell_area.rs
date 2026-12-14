@@ -2559,16 +2559,21 @@ impl CellArea {
             paint.clipped_fills.extend(next.clipped_fills);
         }
         if let Some(bounds) = focus_bounds.filter(|bounds| paint_focus && !bounds.is_empty()) {
-            let mut request = crate::legacy_style::StyleRenderRequest::new(host.clone(), bounds);
-            request.context.state = CellRenderer::host_state(host, flags);
-            request.clip = Some(VectorClipRect::from_rect(background).map_err(failure)?);
-            let next = request
-                .paint_default(
-                    crate::legacy_style::StylePrimitive::Focus,
-                    style_context.as_ref(),
-                )
-                .map_err(failure)?;
-            paint.clipped_fills.extend(next.clipped_fills);
+            let state = CellRenderer::host_state(host, flags);
+            let style = match style_context.as_ref() {
+                Some(ctx) => ctx.computed_for_state(state).map_err(failure)?,
+                None => host
+                    .widget
+                    .get_style_context()
+                    .map_err(failure)?
+                    .computed_for_state(state)
+                    .map_err(failure)?,
+            };
+            let clip = VectorClipRect::from_rect(background).map_err(failure)?;
+            let mut painter =
+                crate::css_paint::CssBoxPainter::with_clip_rect(clip, crate::vector_path::FlattenOptions::default());
+            painter.paint_outline(&style, bounds).map_err(failure)?;
+            paint.clipped_fills.extend(painter.into_fills());
         }
         Ok(paint)
     }

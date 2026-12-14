@@ -15,7 +15,6 @@ use crate::accelerator::{
 };
 use crate::box_layout::BoxMeasurement;
 use crate::geometry::{GeometryError, PixelDimensions, PixelRect};
-use crate::header_bar::{HeaderBar, HeaderBarError, WeakHeaderBar};
 use crate::identity::OwnerId;
 use crate::signal::{HandlerId, Signal};
 use crate::widget::{
@@ -336,6 +335,8 @@ struct Inner {
     initial_focus: RefCell<Option<WindowFocusBinding>>,
     focus_visible: Cell<bool>,
     focus_state: WindowFocusState,
+    active_widget_menu: RefCell<Option<ActiveWidgetMenu>>,
+    gpu_preference: Cell<Option<crate::gpu::GpuPreference>>,
     focus_on_map: Cell<bool>,
     position: Cell<WindowPosition>,
     position_pending: Cell<bool>,
@@ -507,6 +508,7 @@ impl crate::widget::WidgetClass for WindowWidgetClass {
             {
                 let maximized = crate::gdk_window::GDK_WINDOW_STATE_MAXIMIZED;
                 let fullscreen = crate::gdk_window::GDK_WINDOW_STATE_FULLSCREEN;
+                let focused = crate::gdk_window::GDK_WINDOW_STATE_FOCUSED;
                 if *changed_mask & fullscreen != 0 {
                     owner
                         .inner
@@ -515,6 +517,9 @@ impl crate::widget::WidgetClass for WindowWidgetClass {
                 }
                 if *changed_mask & maximized != 0 {
                     owner.observe_maximized(*new_window_state & maximized != 0);
+                }
+                if *changed_mask & focused != 0 {
+                    owner.observe_wm_focus_state(*new_window_state & focused != 0);
                 }
                 // gtk_window_state_event: window buttons and the titlebar follow both states.
                 if *changed_mask & (maximized | fullscreen) != 0 {
@@ -1317,6 +1322,8 @@ impl Window {
                 initial_focus: RefCell::new(None),
                 focus_visible: Cell::new(true),
                 focus_state: WindowFocusState::default(),
+                active_widget_menu: RefCell::new(None),
+                gpu_preference: Cell::new(None),
                 focus_on_map: Cell::new(true),
                 position: Cell::new(WindowPosition::None),
                 position_pending: Cell::new(false),
@@ -1373,6 +1380,7 @@ impl Window {
             .set_owned_body_capture(move || body_source.upgrade().map(OwnedWidget::new))
             .expect("fresh window body capture");
         window.widget().tag_window(window.downgrade());
+        register_live_window(&window.inner);
         let weak = window.downgrade();
         let handler = window
             .widget()
@@ -1733,6 +1741,16 @@ struct WindowFocusState {
     active: Cell<bool>,
     toplevel: Cell<bool>,
     focused: Cell<bool>,
+    wm_focused: Cell<Option<bool>>,
+    ever_observed: Cell<bool>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ActiveWidgetMenu {
+    pub(crate) menu: crate::menu::WeakMenu,
+    pub(crate) anchor: WeakWidgetState,
+    pub(crate) widget_anchor: crate::gdk_window::GdkGravity,
+    pub(crate) menu_anchor: crate::gdk_window::GdkGravity,
 }
 
 struct WindowMnemonicQuery {
@@ -2267,10 +2285,145 @@ impl Window {
         self.inner.focus_state.toplevel.get()
     }
 
+    /// Sets a per-window hardware acceleration preference (`Some(Auto | Vulkan | OpenGl | Cpu)`),
+    /// or clears it (`None`) so this window follows the global [`crate::gpu::set_gpu_preference`].
+    /// Takes effect immediately on the next frame, cleanly releasing any previous GPU surface.
+    pub fn set_gpu_preference(&self, preference: Option<crate::gpu::GpuPreference>) {
+        self.inner.gpu_preference.set(preference);
+        if let Some(native) = self.widget().get_window() {
+            native.set_gpu_preference(preference);
+        }
+        let _ = self.widget().queue_draw();
+    }
+
+    /// Returns this window's effective hardware acceleration preference
+    /// (per-window override if set, otherwise the global [`crate::gpu::gpu_preference`]).
+    pub fn gpu_preference(&self) -> crate::gpu::GpuPreference {
+        self.inner
+            .gpu_preference
+            .get()
+            .unwrap_or_else(crate::gpu::gpu_preference)
+    }
+
+    /// Returns this window's explicit per-window hardware acceleration override, if any.
+    pub fn gpu_preference_override(&self) -> Option<crate::gpu::GpuPreference> {
+        self.inner.gpu_preference.get()
+    }
+
+    /// Returns the currently active rendering backend for this window (`Vulkan`, `OpenGl`, or `Cpu`).
+    pub fn active_gpu_backend(&self) -> crate::gpu::GpuBackendKind {
+        self.widget()
+            .get_window()
+            .and_then(|native| native.active_gpu_backend())
+            .unwrap_or(crate::gpu::GpuBackendKind::Cpu)
+    }
+
+    /// Returns full hardware device info if this window is currently GPU-accelerated.
+    pub fn gpu_device_info(&self) -> Option<crate::gpu::GpuDeviceInfo> {
+        self.widget()
+            .get_window()
+            .and_then(|native| native.gpu_device_info())
+    }
+
+    pub(crate) fn set_active_widget_menu(&self, active: Option<ActiveWidgetMenu>) {
+        self.inner.active_widget_menu.replace(active);
+    }
+
+    pub(crate) fn active_widget_menu(&self) -> Option<ActiveWidgetMenu> {
+        self.inner.active_widget_menu.borrow().clone()
+    }
+
+    pub(crate) fn clear_active_widget_menu_for(&self, menu: &crate::menu::Menu) {
+        let mut slot = self.inner.active_widget_menu.borrow_mut();
+        if slot
+            .as_ref()
+            .and_then(|active| active.menu.upgrade())
+            .is_some_and(|current| current.widget().shares_state_with(&menu.widget()))
+        {
+            *slot = None;
+        }
+    }
+
+    pub(crate) fn popdown_active_widget_menu(&self) {
+        let active = self.inner.active_widget_menu.borrow_mut().take();
+        if let Some(menu) = active.and_then(|active| active.menu.upgrade()) {
+            let _ = menu.shell().deactivate();
+            let _ = menu.popdown();
+        }
+    }
+
+    /// True while this window (or a popup's transient parent) is focused for interactive input.
+    /// Headless or unmapped test windows with no observed focus events remain interactive.
+    pub(crate) fn is_focused_for_input(&self) -> bool {
+        if self.inner.window_type == WindowType::Popup {
+            return self
+                .transient_for()
+                .is_none_or(|parent| parent.is_focused_for_input());
+        }
+        if self
+            .widget()
+            .get_state_flags()
+            .contains(crate::widget::WidgetStateFlags::BACKDROP)
+        {
+            return false;
+        }
+        let state = &self.inner.focus_state;
+        if let Some(wm) = state.wm_focused.get() {
+            return wm || self.is_active();
+        }
+        if state.ever_observed.get() {
+            let native_focused = self
+                .widget()
+                .get_window()
+                .is_some_and(|native| native.has_toplevel_focus_window());
+            return self.is_active() || native_focused;
+        }
+        if let Some(native) = self.widget().get_window() {
+            let (mapped, focused) = native.mapped_focus_state();
+            if mapped {
+                return self.is_active() || focused;
+            }
+        }
+        true
+    }
+
+    fn observe_wm_focus_state(&self, focused: bool) {
+        let state = &self.inner.focus_state;
+        state.ever_observed.set(true);
+        state.wm_focused.set(Some(focused));
+        self.sync_backdrop_state(!focused);
+        if !focused {
+            self.popdown_active_widget_menu();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_wm_focus_state_for_test(&self, focused: bool) {
+        self.observe_wm_focus_state(focused);
+    }
+
+    fn sync_backdrop_state(&self, backdrop: bool) {
+        let widget = self.widget();
+        if widget.is_destroyed() {
+            return;
+        }
+        let has_backdrop = widget
+            .get_state_flags()
+            .contains(crate::widget::WidgetStateFlags::BACKDROP);
+        if backdrop != has_backdrop {
+            let _ = if backdrop {
+                widget.set_state_flags(crate::widget::WidgetStateFlags::BACKDROP, false)
+            } else {
+                widget.unset_state_flags(crate::widget::WidgetStateFlags::BACKDROP)
+            };
+        }
+    }
+
     /// Updates has-toplevel-focus then is-active, propagating combined focus to the selected
     /// widget before each notification. Focus-in starts the mnemonic query; focus-out hides them.
     fn observe_focus_state(&self, focused: bool) {
         let state = &self.inner.focus_state;
+        state.ever_observed.set(true);
         for (flag, name) in [
             (&state.toplevel, "has-toplevel-focus"),
             (&state.active, "is-active"),
@@ -2285,10 +2438,21 @@ impl Window {
             self.notify_property(name);
         }
         if focused {
+            self.sync_backdrop_state(false);
             self.queue_mnemonic_focus();
         } else {
             self.inner.mnemonics.focused.set(false);
             let _ = self.set_mnemonics_visible(false);
+            // A grab by our own popup sends FocusOut(NotifyGrab) while has_focus_window remains
+            // true; only real deactivation puts the window into backdrop and closes popups.
+            let still_focus_window = self
+                .widget()
+                .get_window()
+                .is_some_and(|native| native.has_toplevel_focus_window());
+            if !still_focus_window {
+                self.sync_backdrop_state(true);
+                self.popdown_active_widget_menu();
+            }
         }
     }
 
@@ -3061,38 +3225,6 @@ pub struct WindowTitleForwarding {
     pub accepted: bool,
 }
 
-/// Why a titlebar control plan no longer matches its Window.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WindowTitlebarStaleness {
-    /// The plan belongs to another Window, or its Window is gone or destroyed.
-    Owner,
-    Revision,
-    /// The admitted HeaderBar is no longer this Window's titlebar.
-    Titlebar,
-    /// The chain of transient parents changed.
-    Transient,
-}
-
-/// Window and HeaderBar control plan: the bar's desired controls stay readable while the
-/// Window revision, admitted titlebar and transient ancestry captured with it are checked.
-pub struct WindowTitlebarControlPlan {
-    controls: crate::header_bar::HeaderBarDecorationPlan,
-    window: WeakWindow,
-    revision: u64,
-    titlebar: WeakWidgetState,
-    transients: Vec<OwnerId>,
-}
-
-impl WindowTitlebarControlPlan {
-    pub fn controls(&self) -> &crate::header_bar::HeaderBarDecorationPlan {
-        &self.controls
-    }
-
-    pub const fn revision(&self) -> u64 {
-        self.revision
-    }
-}
-
 /// Payload of the set-focus signal.
 #[derive(Clone)]
 pub struct WindowFocusRequest {
@@ -3170,23 +3302,9 @@ impl fmt::Debug for WindowChange {
     }
 }
 
-struct TitlebarHook {
-    source: WeakHeaderBar,
-    handler: HandlerId,
-}
-
-impl TitlebarHook {
-    fn disconnect(self) {
-        if let Some(header) = self.source.upgrade() {
-            header.disconnect_changed(self.handler);
-        }
-    }
-}
-
 struct State {
     snapshot: Rc<WindowSnapshot>,
     handlers: [Option<HandlerId>; WINDOW_SLOT_COUNT],
-    titlebar_hook: Option<TitlebarHook>,
 }
 
 impl Default for State {
@@ -3205,7 +3323,6 @@ impl Default for State {
                 content: None,
             }),
             handlers: [None; WINDOW_SLOT_COUNT],
-            titlebar_hook: None,
         }
     }
 }
@@ -3213,9 +3330,6 @@ impl Default for State {
 impl State {
     /// Disconnects child observers and releases the slot parent claims of the current children.
     fn release(&mut self, owner: OwnerId) {
-        if let Some(hook) = self.titlebar_hook.take() {
-            hook.disconnect();
-        }
         for slot in [WindowSlot::Titlebar, WindowSlot::Content] {
             if let Some(child) = self.snapshot.child(slot) {
                 if let Some(handler) = self.handlers[slot.index()].take() {
@@ -4287,7 +4401,7 @@ impl Window {
         &self,
         slot: WindowSlot,
         object: &OwnedWidget,
-    ) -> Result<(WindowChildSnapshot, HandlerId, Option<TitlebarHook>), WindowError> {
+    ) -> Result<(WindowChildSnapshot, HandlerId), WindowError> {
         let owner = self.inner.owner;
         let widget = object.widget_state();
         widget.claim_container_parent(owner, &self.widget())?;
@@ -4317,37 +4431,14 @@ impl Window {
                 return Err(error.into());
             }
         };
-        let header = object
-            .downcast_ref::<HeaderBar>()
-            .filter(|_| slot == WindowSlot::Titlebar);
-        let hook = match header {
-            Some(header) => {
-                let weak = self.downgrade();
-                let source = header.downgrade();
-                let callback_source = source.clone();
-                let handler = header.connect_changed(move |change| {
-                    if change.kind != crate::header_bar::HeaderBarChangeKind::Title {
-                        return;
-                    }
-                    if let (Some(window), Some(header)) =
-                        (weak.upgrade(), callback_source.upgrade())
-                    {
-                        window.forward_titlebar(&header);
-                    }
-                });
-                Some(TitlebarHook { source, handler })
-            }
-            None => None,
-        };
         let child = WindowChildSnapshot {
             object: object.clone(),
             widget,
         };
-        Ok((child, handler, hook))
+        Ok((child, handler))
     }
 
-    /// Replaces one slot child and returns the detached body undestroyed. Parent transitions
-    /// publish after the composition commit; a HeaderBar titlebar contributes its title.
+    /// Replaces one slot child and returns the detached body undestroyed.
     fn replace(
         &self,
         slot: WindowSlot,
@@ -4370,27 +4461,18 @@ impl Window {
                     .prepare_parent_transition(Some(&self.widget()))?,
             );
         }
-        let (child, handler, hook) = match object {
+        let (child, handler) = match object {
             Some(object) => {
-                let (child, handler, hook) = self.adopt(slot, object)?;
-                (Some(child), Some(handler), hook)
+                let (child, handler) = self.adopt(slot, object)?;
+                (Some(child), Some(handler))
             }
-            None => (None, None, None),
+            None => (None, None),
         };
-        let header = hook.as_ref().and_then(|hook| hook.source.upgrade());
         let (before, after) = self.install(|snapshot| snapshot.set_child(slot, child));
-        let (old_handler, old_hook) = {
+        let old_handler = {
             let mut state = self.inner.state.borrow_mut();
-            let old_handler = std::mem::replace(&mut state.handlers[slot.index()], handler);
-            let old_hook = match slot {
-                WindowSlot::Titlebar => std::mem::replace(&mut state.titlebar_hook, hook),
-                WindowSlot::Content => None,
-            };
-            (old_handler, old_hook)
+            std::mem::replace(&mut state.handlers[slot.index()], handler)
         };
-        if let Some(hook) = old_hook {
-            hook.disconnect();
-        }
         if let Some(old) = &old {
             if let Some(handler) = old_handler {
                 old.widget.disconnect_changed(handler);
@@ -4402,9 +4484,6 @@ impl Window {
             .into_iter()
             .map(|transition| transition.publish_now())
             .collect();
-        if let Some(header) = header {
-            self.forward_titlebar(&header);
-        }
         self.publish(WindowChangeKind::Slot(slot), before, after);
         for result in published {
             result.map_err(|error| match error {
@@ -4413,52 +4492,6 @@ impl Window {
             })?;
         }
         Ok(old.map(|child| child.object))
-    }
-
-    /// HeaderBar-to-Window title forwarding for the installed titlebar; never echoes back.
-    fn forward_titlebar(&self, header: &HeaderBar) {
-        let current = self
-            .snapshot()
-            .titlebar
-            .as_ref()
-            .is_some_and(|child| child.widget.shares_state_with(&header.widget()));
-        if !current || header.widget().is_destroyed() {
-            return;
-        }
-        let Some(ordinal) = self.begin_title_forwarding() else {
-            return;
-        };
-        let title = header.title();
-        let accepted = self.set_title_internal(title.as_deref(), false).is_ok();
-        self.complete_title_forwarding(WindowTitleForwarding {
-            ordinal,
-            direction: WindowTitleDirection::FromTitlebar,
-            title,
-            accepted,
-        });
-    }
-
-    // Each automatic forwarding takes the next checked ordinal; once none is left, forwarding
-    // stops for good.
-    fn begin_title_forwarding(&self) -> Option<u64> {
-        if self.inner.title_exhausted.get() {
-            return None;
-        }
-        let next = self.inner.title_ordinal.get().checked_add(1);
-        match next {
-            Some(ordinal) => self.inner.title_ordinal.set(ordinal),
-            None => self.inner.title_exhausted.set(true),
-        }
-        next
-    }
-
-    // Only an outcome newer than every completed one is published and raises the watermark.
-    fn complete_title_forwarding(&self, outcome: WindowTitleForwarding) {
-        if outcome.ordinal <= self.inner.title_watermark.get() {
-            return;
-        }
-        self.inner.title_watermark.set(outcome.ordinal);
-        self.inner.title_outcome.replace(Some(outcome));
     }
 
     /// The newest completed title forwarding; an older outer one finishing later never replaces it.
@@ -4485,17 +4518,8 @@ impl Window {
         true
     }
 
-    /// Commit a nullable title; equal values skip synchronization. An installed HeaderBar
-    /// gets None as an empty string before change observers run.
+    /// Commit a nullable title.
     pub fn set_title(&self, title: Option<&str>) -> Result<(), WindowError> {
-        self.set_title_internal(title, true)
-    }
-
-    fn set_title_internal(
-        &self,
-        title: Option<&str>,
-        update_titlebar: bool,
-    ) -> Result<(), WindowError> {
         self.live()?;
         if title.is_some_and(|text| text.contains('\0')) {
             return Err(WindowError::InvalidTitle);
@@ -4504,22 +4528,6 @@ impl Window {
             return Ok(());
         }
         let (before, after) = self.install(|snapshot| snapshot.title = title.map(Arc::from));
-        let header = after
-            .titlebar
-            .as_ref()
-            .and_then(|child| child.object.downcast_ref::<HeaderBar>())
-            .filter(|_| update_titlebar);
-        let ordinal = header.and_then(|_| self.begin_title_forwarding());
-        if let (Some(header), Some(ordinal)) = (header, ordinal) {
-            let title: Arc<str> = after.title.clone().unwrap_or_else(|| Arc::from(""));
-            let accepted = header.set_title(Some(&*title)).is_ok();
-            self.complete_title_forwarding(WindowTitleForwarding {
-                ordinal,
-                direction: WindowTitleDirection::ToTitlebar,
-                title: Some(title),
-                accepted,
-            });
-        }
         self.publish(WindowChangeKind::Title, before, after);
         Ok(())
     }
@@ -4665,7 +4673,6 @@ impl Window {
             let retired = State {
                 snapshot: before.clone(),
                 handlers: std::mem::take(&mut state.handlers),
-                titlebar_hook: state.titlebar_hook.take(),
             };
             state.snapshot = after.clone();
             retired
@@ -4964,142 +4971,8 @@ impl Window {
         })
     }
 
-    /// _gtk_window_titlebar_shows_app_menu: a HeaderBar titlebar currently showing the
-    /// application menu control.
     pub(crate) fn titlebar_shows_app_menu(&self) -> bool {
-        self.titlebar_header()
-            .is_ok_and(|header| header.shows_app_menu())
-    }
-
-    fn titlebar_header(&self) -> Result<HeaderBar, WindowError> {
-        self.snapshot()
-            .titlebar
-            .as_ref()
-            .and_then(|child| child.object.downcast_ref::<HeaderBar>().cloned())
-            .ok_or(WindowError::MissingHeaderBar)
-    }
-
-    /// Merge window close/resize policy into caller native observations for the HeaderBar
-    /// titlebar; later changes need a new plan.
-    pub fn capture_titlebar_decorations(
-        &self,
-        mut context: crate::header_bar::HeaderBarDecorationContext,
-        fallback: Option<&str>,
-    ) -> Result<crate::header_bar::HeaderBarDecorationPlan, WindowTitlebarDecorationError> {
-        let header = self.titlebar_header()?;
-        context.resizable = self.resizable();
-        context.deletable = self.deletable();
-        Ok(header.capture_decorations(context, fallback))
-    }
-
-    pub fn request_titlebar_decoration_action(
-        &self,
-        plan: &crate::header_bar::HeaderBarDecorationPlan,
-        index: usize,
-    ) -> Result<(), WindowTitlebarDecorationError> {
-        self.titlebar_header()?
-            .request_decoration_action(plan, index)?;
-        Ok(())
-    }
-
-    /// Like capture_titlebar_decorations, also capturing this Window's revision, the admitted
-    /// HeaderBar and the transient-parent chain that requests check first.
-    pub fn capture_titlebar_controls(
-        &self,
-        context: crate::header_bar::HeaderBarDecorationContext,
-        fallback: Option<&str>,
-    ) -> Result<WindowTitlebarControlPlan, WindowTitlebarDecorationError> {
-        self.live()?;
-        let header = self.titlebar_header()?;
-        let controls = self.capture_titlebar_decorations(context, fallback)?;
-        Ok(WindowTitlebarControlPlan {
-            controls,
-            window: self.downgrade(),
-            revision: self.revision(),
-            titlebar: header.widget().downgrade(),
-            transients: self.transient_chain(),
-        })
-    }
-
-    /// Refuse a stale plan before any request (owner, titlebar, transients, then revision);
-    /// otherwise dispatch like request_titlebar_decoration_action. Controls stay readable.
-    pub fn request_titlebar_control(
-        &self,
-        plan: &WindowTitlebarControlPlan,
-        index: usize,
-    ) -> Result<(), WindowTitlebarDecorationError> {
-        let stale = |reason| Err(WindowTitlebarDecorationError::Stale(reason));
-        let owner = plan.window.upgrade();
-        if !owner.is_some_and(|owner| owner.owner_id() == self.owner_id())
-            || self.widget().is_destroyed()
-        {
-            return stale(WindowTitlebarStaleness::Owner);
-        }
-        let header = self.titlebar_header()?;
-        if !plan
-            .titlebar
-            .upgrade()
-            .is_some_and(|titlebar| titlebar.shares_state_with(&header.widget()))
-        {
-            return stale(WindowTitlebarStaleness::Titlebar);
-        }
-        if plan.transients != self.transient_chain() {
-            return stale(WindowTitlebarStaleness::Transient);
-        }
-        if plan.revision != self.revision() {
-            return stale(WindowTitlebarStaleness::Revision);
-        }
-        header.request_decoration_action(&plan.controls, index)?;
-        Ok(())
-    }
-
-    // Owners of the transient parents from the nearest outward, stopping at a repeat.
-    fn transient_chain(&self) -> Vec<OwnerId> {
-        let mut chain = Vec::new();
-        let mut current = self.transient_for();
-        while let Some(parent) = current {
-            if parent.owner_id() == self.owner_id() || chain.contains(&parent.owner_id()) {
-                break;
-            }
-            chain.push(parent.owner_id());
-            current = parent.transient_for();
-        }
-        chain
-    }
-}
-
-#[derive(Debug)]
-pub enum WindowTitlebarDecorationError {
-    Window(WindowError),
-    HeaderBar(HeaderBarError),
-    Stale(WindowTitlebarStaleness),
-}
-
-impl From<WindowError> for WindowTitlebarDecorationError {
-    fn from(error: WindowError) -> Self {
-        Self::Window(error)
-    }
-}
-
-impl From<HeaderBarError> for WindowTitlebarDecorationError {
-    fn from(error: HeaderBarError) -> Self {
-        Self::HeaderBar(error)
-    }
-}
-
-impl fmt::Display for WindowTitlebarDecorationError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "window titlebar decoration rejected: {self:?}")
-    }
-}
-
-impl std::error::Error for WindowTitlebarDecorationError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Window(error) => Some(error),
-            Self::HeaderBar(error) => Some(error),
-            Self::Stale(_) => None,
-        }
+        false
     }
 }
 
@@ -5120,7 +4993,6 @@ pub enum WindowNativeError {
     Desktop(crate::gdk_desktop::GdkNativeDesktopError),
     Layout(crate::widget::WidgetClassError),
     Settings(crate::settings::SettingsError),
-    HeaderBar(HeaderBarError),
 }
 
 impl fmt::Display for WindowNativeError {
@@ -5444,6 +5316,9 @@ impl WindowNative {
         if native.get_user_data().is_none() {
             owner.widget().register_window(native.clone())?;
         }
+        if let Some(pref) = owner.inner.gpu_preference.get() {
+            native.set_gpu_preference(Some(pref));
+        }
         let mapped = attributes.map_state != crate::x11::X11WindowMapState::Unmapped;
         if !owner.widget().get_realized() && !mapped {
             Self::initialize_wm_class(owner, native, display).await?;
@@ -5681,11 +5556,7 @@ impl WindowNative {
         let constrained = native.get_cached_state_flags()
             & (crate::gdk_window::GDK_WINDOW_STATE_MAXIMIZED
                 | crate::gdk_window::GDK_WINDOW_STATE_FULLSCREEN)
-            != 0
-            || matches!(
-                native.get_snap_state().await?,
-                crate::desktop_snap::DesktopSnapState::Placed(_)
-            );
+            != 0;
         let widget = self.0.owner.widget();
         let mut allocation = widget.allocation();
         if constrained {
@@ -6705,6 +6576,25 @@ impl WindowNative {
         {
             self.reconcile_placement().await?;
         }
+        owner
+            .widget()
+            .sync_window_background_from_css(&self.0.native);
+        let current_alloc = owner.widget().allocation();
+        if current_alloc.width <= 0 || current_alloc.height <= 0 {
+            if let Ok(geometry) = self.0.native.get_geometry().await {
+                let w = geometry.width.round() as i32;
+                let h = geometry.height.round() as i32;
+                if w > 0 && h > 0 {
+                    let rect = crate::geometry::GdkRectangle {
+                        x: 0,
+                        y: 0,
+                        width: w,
+                        height: h,
+                    };
+                    let _ = owner.widget().size_allocate_with_baseline(rect, -1);
+                }
+            }
+        }
         owner.widget().map().await?;
         self.0.initial_size_applied.set(true);
         self.synchronize_modal_grab()?;
@@ -6712,6 +6602,10 @@ impl WindowNative {
         if !owner.widget().get_mapped() {
             return Ok(());
         }
+        // Paint and present the initial frame immediately on map so the compositor never
+        // fades in an unpainted or black window/child widget.
+        self.0.native.mark_tree_full_damage();
+        let _ = self.0.native.process_updates(true).await;
         self.0.native.raise().await?;
         if !activate || (!focus_on_map && unmapped) {
             return Ok(());
@@ -7688,14 +7582,6 @@ impl Window {
     fn update_titlebar(&self) -> Result<(), WindowError> {
         let snapshot = self.snapshot();
         if let Some(titlebar) = snapshot.titlebar.as_ref() {
-            if let Some(header) = titlebar.object.downcast_ref::<HeaderBar>() {
-                header
-                    .update_window_buttons()
-                    .map_err(|error| match error {
-                        HeaderBarError::Widget(error) => WindowError::Widget(error),
-                        _ => WindowError::MissingHeaderBar,
-                    })?;
-            }
             let visible = self.titlebar_policy_visible();
             if titlebar.widget.is_child_visible() != visible {
                 titlebar.widget.set_child_visible(visible)?;
@@ -7788,30 +7674,6 @@ impl Window {
         }
     }
 
-    /// Applies a dialog MODAL flag through the parent's, else this window's, main context;
-    /// without either the request is only recorded for get_modal.
-    pub(crate) fn request_owned_modal(
-        &self,
-        parent: Option<&Window>,
-        modal: bool,
-    ) -> Result<(), WindowNativeError> {
-        let context = parent
-            .into_iter()
-            .chain(std::iter::once(self))
-            .find_map(|window| {
-                let bound = window.inner.decoration_context.borrow();
-                bound
-                    .as_ref()
-                    .and_then(crate::context::WeakMainContext::upgrade)
-            });
-        match context {
-            Some(context) => self.configure_owned_presentation(&context, modal),
-            None => {
-                self.inner.owned_presentation.modal.set(Some(modal));
-                Ok(())
-            }
-        }
-    }
 
     pub(crate) fn configure_owned_presentation(
         &self,
@@ -8059,11 +7921,10 @@ struct WindowChromeQueue {
     pending: Cell<bool>,
     handler: Cell<Option<HandlerId>>,
     policy_handler: Cell<Option<HandlerId>>,
-    header: RefCell<Option<WindowChromeHeader>>,
 }
 
 impl WindowChromeQueue {
-    /// Cancels queued work and disconnects owner and header hooks; the adapter drop calls it.
+    /// Cancels queued work and disconnects owner hooks; the adapter drop calls it.
     fn release(&mut self, owner: &Window) {
         if let (Some(task), Some(context)) = (self.task.take(), owner.widget_work_context()) {
             context.cancel(task);
@@ -8074,7 +7935,6 @@ impl WindowChromeQueue {
         if let Some(handler) = self.policy_handler.take() {
             owner.disconnect_policy_changed(handler);
         }
-        self.header.get_mut().take();
     }
 }
 
@@ -8119,16 +7979,6 @@ impl Window {
         }
         Ok(())
     }
-
-    /// Whether header is the body in this window's titlebar slot.
-    fn has_titlebar_header(&self, header: &HeaderBar) -> bool {
-        self.snapshot().titlebar.as_ref().is_some_and(|child| {
-            child
-                .object
-                .widget_state()
-                .shares_state_with(&header.widget())
-        })
-    }
 }
 
 impl WindowNative {
@@ -8168,75 +8018,10 @@ impl WindowNative {
         if native.decorated().await? != server {
             native.set_decorated(server).await?;
         }
-        let Some(titlebar) = source.titlebar.as_ref() else {
-            self.0.chrome.header.replace(None);
+        if source.titlebar.is_none() {
             return Ok(());
-        };
-        match titlebar.object.downcast_ref::<HeaderBar>() {
-            Some(header) => self.bind_chrome_header(header)?,
-            None => drop(self.0.chrome.header.replace(None)),
         }
         Ok(owner.update_titlebar()?)
-    }
-
-    /// Callback source for header hooks: the adapter and header while it is still the titlebar.
-    fn chrome_header_source(
-        &self,
-        header: &HeaderBar,
-    ) -> impl Fn() -> Option<(WindowNative, HeaderBar)> + 'static {
-        let adapter = Rc::downgrade(&self.0);
-        let header = header.downgrade();
-        move || {
-            let adapter = WindowNative(adapter.upgrade()?);
-            let header = header.upgrade()?;
-            adapter
-                .0
-                .owner
-                .has_titlebar_header(&header)
-                .then_some((adapter, header))
-        }
-    }
-
-    /// Routes HeaderBar changes and settings changes of the titlebar header to chrome
-    /// synchronization, replacing any binding to a previous header.
-    fn bind_chrome_header(&self, header: &HeaderBar) -> Result<(), WindowNativeError> {
-        let bound = self
-            .0
-            .chrome
-            .header
-            .borrow()
-            .as_ref()
-            .and_then(|binding| binding.header.upgrade())
-            .is_some_and(|old| old.widget().shares_state_with(&header.widget()));
-        if bound {
-            return Ok(());
-        }
-        self.0.chrome.header.replace(None);
-        let source = self.chrome_header_source(header);
-        let changed = header.connect_changed(move |_| {
-            if let Some((adapter, _)) = source() {
-                adapter.queue_chrome();
-            }
-        });
-        let source = self.chrome_header_source(header);
-        let settings = header.widget().connect_settings_changed(move |_| {
-            if let Some((adapter, _)) = source() {
-                adapter.queue_chrome();
-            }
-        });
-        let settings = match settings {
-            Ok(handler) => handler,
-            Err(error) => {
-                header.disconnect_changed(changed);
-                return Err(WindowNativeError::Window(error.into()));
-            }
-        };
-        self.0.chrome.header.replace(Some(WindowChromeHeader {
-            header: header.downgrade(),
-            changed,
-            settings,
-        }));
-        Ok(())
     }
 
     /// gtk_window_set_title on a realized window: the native title follows the stored one, an
@@ -8262,48 +8047,6 @@ impl WindowNative {
         });
     }
 
-    /// Runs a title-button action on the decoration context: Close takes the window close path,
-    /// the others are native WM requests. Failures have no observer and are dropped.
-    fn queue_control_action(&self, action: WindowControlRequest) {
-        let Some(context) = self.0.owner.widget_work_context() else {
-            return;
-        };
-        let adapter = Rc::downgrade(&self.0);
-        let _ = context.spawn_local(async move {
-            let Some(adapter) = adapter.upgrade().map(WindowNative) else {
-                return;
-            };
-            match action {
-                WindowControlRequest::Close => {
-                    let _ = adapter.0.owner.close_attached();
-                }
-                WindowControlRequest::Minimize => {
-                    let _ = adapter.iconify().await;
-                }
-                WindowControlRequest::Maximize => {
-                    let _ = adapter.maximize().await;
-                }
-                WindowControlRequest::Restore => {
-                    let _ = adapter.unmaximize().await;
-                }
-            }
-        });
-    }
-}
-
-struct WindowChromeHeader {
-    header: WeakHeaderBar,
-    changed: HandlerId,
-    settings: HandlerId,
-}
-
-impl Drop for WindowChromeHeader {
-    fn drop(&mut self) {
-        if let Some(header) = self.header.upgrade() {
-            header.disconnect_changed(self.changed);
-            header.widget().disconnect_settings_changed(self.settings);
-        }
-    }
 }
 
 impl Window {
@@ -8315,28 +8058,7 @@ impl Window {
             .and_then(crate::context::WeakEventRuntime::upgrade)
     }
 
-    /// _gtk_window_set_is_toplevel: a plug joined to a same-process socket stops being a
-    /// toplevel so it can be parented; leaving the socket makes it a toplevel again.
-    pub(crate) fn set_is_toplevel(&self, toplevel: bool) {
-        if toplevel {
-            self.widget().tag_window(self.downgrade());
-        } else {
-            self.widget().untag_window();
-        }
-    }
 
-    /// Title buttons of any HeaderBar inside this window, as GTK connects them: close runs
-    /// gtk_window_close, minimize iconifies and maximize toggles the is-maximized state.
-    pub(crate) fn run_title_button(&self, action: WindowControlRequest, toggle_maximized: bool) {
-        let action = match (toggle_maximized, self.is_maximized()) {
-            (true, true) => WindowControlRequest::Restore,
-            (true, false) => WindowControlRequest::Maximize,
-            (false, _) => action,
-        };
-        if let Some(adapter) = self.native_adapter() {
-            adapter.queue_control_action(action);
-        }
-    }
 
     // Terminal owners may release borrowed content before the remaining child
     // graph is destroyed. The Window is already terminal during this delivery.
@@ -9118,6 +8840,47 @@ impl Window {
         };
         Ok(WindowTitlebarAction::from_setting(value.as_deref()))
     }
+
+    /// Renders the live window subtree (including child native subwindows) directly into an
+    /// offscreen straight-RGBA `CpuSurface` at the window's current allocation and scale factor.
+    pub fn capture_surface(&self) -> Result<crate::surface::CpuSurface, WidgetError> {
+        let widget = self.widget();
+        widget.ensure_live()?;
+        let alloc = widget.allocation();
+        if alloc.width <= 0 || alloc.height <= 0 {
+            return Err(WidgetError::HierarchyUnavailable);
+        }
+        let scale = widget
+            .get_window()
+            .map(|window| window.get_scale_factor())
+            .unwrap_or_else(|| self.inner.raster_scale.get());
+        let logical = PixelDimensions::new(alloc.width as u32, alloc.height as u32)
+            .map_err(|_| WidgetError::HierarchyUnavailable)?;
+        let phys_rect = scale
+            .snap_rect(logical.bounds())
+            .map_err(|_| WidgetError::HierarchyUnavailable)?;
+        let physical = PixelDimensions::new(phys_rect.width(), phys_rect.height())
+            .map_err(|_| WidgetError::HierarchyUnavailable)?;
+        let background = widget
+            .get_style_context()
+            .ok()
+            .and_then(|ctx| ctx.capture().ok())
+            .map(|snap| {
+                let c = snap.computed().background.to_pixel();
+                crate::surface::RgbaPixel::new(c.red, c.green, c.blue, 255)
+            })
+            .unwrap_or(crate::surface::RgbaPixel::WHITE);
+        let staged = Rc::new(RefCell::new(
+            crate::surface::CpuSurface::new(physical, background)
+                .map_err(|_| WidgetError::HierarchyUnavailable)?,
+        ));
+        let context = crate::widget::WidgetDrawContext::new(staged.clone(), logical.bounds())
+            .with_scale(scale)?
+            .with_direct_surface(true);
+        widget.draw(&context)?;
+        let surface = staged.borrow().clone();
+        Ok(surface)
+    }
 }
 
 impl WindowNative {
@@ -9301,20 +9064,7 @@ fn titlebar_background(
     target: &WidgetState,
     titlebar: &OwnedWidget,
 ) -> Result<bool, WindowTitlebarActionError> {
-    if target.shares_state_with(&titlebar.widget_state()) {
-        return Ok(true);
-    }
-    let Some(header) = titlebar.downcast_ref::<HeaderBar>() else {
-        return Ok(false);
-    };
-    let snapshot = header.snapshot();
-    let Some(title) = snapshot.builtin_title.as_ref() else {
-        return Ok(false);
-    };
-    Ok(target.shares_state_with(&title.display.widget)
-        || target
-            .is_ancestor(&title.display.widget)
-            .map_err(WindowTitlebarActionError::Widget)?)
+    Ok(target.shares_state_with(&titlebar.widget_state()))
 }
 
 #[derive(Debug)]
@@ -9679,7 +9429,8 @@ impl OffscreenWindow {
             .draw(
                 &crate::widget::WidgetDrawContext::new(staged.clone(), dimensions.bounds())
                     .with_scale(scale)
-                    .map_err(OffscreenWindowError::Widget)?,
+                    .map_err(OffscreenWindowError::Widget)?
+                    .with_direct_surface(true),
             )
             .map_err(OffscreenWindowError::Widget)?;
         let completed = staged.borrow().clone();
@@ -9946,60 +9697,6 @@ pub enum WindowRelativeResizeError {
 }
 
 impl Window {
-    /// Queues a native height change by delta from the server geometry. The task holds weak owners,
-    /// stops when source_current turns false, and recenters CenterAlways windows afterwards.
-    pub(crate) fn queue_relative_height_resize(
-        &self,
-        delta: i32,
-        source_current: Rc<dyn Fn() -> bool>,
-    ) -> Result<crate::context::TaskId, WindowRelativeResizeError> {
-        let adapter = self
-            .inner
-            .native_bridge
-            .borrow()
-            .upgrade()
-            .ok_or(WindowRelativeResizeError::MissingNative)?;
-        if !self.widget().get_realized() {
-            return Err(WindowRelativeResizeError::MissingNative);
-        }
-        let context = self
-            .inner
-            .decoration_context
-            .borrow()
-            .as_ref()
-            .and_then(crate::context::WeakMainContext::upgrade)
-            .ok_or(WindowRelativeResizeError::MissingContext)?;
-        if !source_current() {
-            return Err(WindowRelativeResizeError::ObsoleteSource);
-        }
-        let native = adapter.native.clone();
-        let owner = self.downgrade();
-        let task = context.spawn_local(async move {
-            let Ok(geometry) = native.get_geometry().await else {
-                return;
-            };
-            let height = geometry.height + f64::from(delta);
-            if !source_current()
-                || !height.is_finite()
-                || height <= 0.0
-                || height > f64::from(crate::layout::MAX_PIXEL_COUNT)
-                || native.resize(geometry.width, height).await.is_err()
-            {
-                return;
-            }
-            let Some(owner) = owner.upgrade() else {
-                return;
-            };
-            if owner.get_position_policy() == WindowPosition::CenterAlways {
-                owner.inner.position_pending.set(true);
-                let adapter = owner.inner.native_bridge.borrow().upgrade();
-                if let Some(adapter) = adapter {
-                    WindowNative(adapter).queue_placement();
-                }
-            }
-        });
-        Ok(task)
-    }
 }
 
 /// A native window the body created for itself, with the adapter binding it and the event
@@ -10034,34 +9731,8 @@ pub(crate) struct WindowPlugRole {
 }
 
 impl Window {
-    pub(crate) fn set_plug_role(&self, role: Option<WindowPlugRole>) {
-        let retired = self.inner.plug_role.replace(role);
-        drop(retired);
-    }
 
-    /// XEMBED WINDOW_(DE)ACTIVATE sets is-active and FOCUS_IN/OUT has-toplevel-focus, each
-    /// alone, propagating the combined focus to the focus widget like a native focus change.
-    pub(crate) fn observe_embedded_focus(&self, toplevel: bool, focused: bool) {
-        let state = &self.inner.focus_state;
-        let (flag, name) = if toplevel {
-            (&state.toplevel, "has-toplevel-focus")
-        } else {
-            (&state.active, "is-active")
-        };
-        if flag.replace(focused) == focused {
-            return;
-        }
-        let combined = state.toplevel.get() && state.active.get();
-        if state.focused.replace(combined) != combined {
-            let _ = self.propagate_focus_state(combined);
-        }
-        self.notify_property(name);
-    }
 
-    /// The (keyval, modifiers) pairs of the window key table: mnemonics, then group accelerators.
-    pub(crate) fn key_bindings(&self) -> Result<Vec<AcceleratorKey>, WindowError> {
-        Ok(self.key_table()?.iter().map(|entry| entry.key).collect())
-    }
 }
 
 /// One enable-debugging emission: the window and whether the request toggles.
@@ -10087,14 +9758,6 @@ fn same_native_screen(
 }
 
 impl Window {
-    /// gtk_window_set_interactive_debugging: opens or hides the environment's inspector.
-    pub fn set_interactive_debugging(
-        environment: &WindowEnvironment,
-        enable: bool,
-    ) -> Result<(), crate::inspector::InspectorError> {
-        crate::inspector::set_debugging(environment, enable, false, false)
-    }
-
     pub fn connect_enable_debugging(
         &self,
         callback: impl Fn(&WindowDebuggingRequest) -> bool + 'static,
@@ -10114,15 +9777,11 @@ impl Window {
             || self.inner.debugging.after.disconnect(handler)
     }
 
-    /// Overrides the enable_debugging virtual method; None restores GTK's class handler, which
-    /// consults the inspector keybinding setting.
     pub fn set_enable_debugging_handler(&self, handler: Option<Rc<dyn Fn(&Window, bool) -> bool>>) {
         let retired = self.inner.debugging.class.replace(handler);
         drop(retired);
     }
 
-    /// The RUN_LAST enable-debugging action: ordinary handlers, the class handler, then after
-    /// handlers. Without an accumulator the last handler's return value is the result.
     pub fn emit_enable_debugging(&self, toggle: bool) -> bool {
         let request = WindowDebuggingRequest {
             window: self.clone(),
@@ -10133,7 +9792,7 @@ impl Window {
         let class = signals.class.borrow().clone();
         let mut result = match class {
             Some(handler) => handler(self, toggle),
-            None => crate::inspector::enable_debugging(self, toggle),
+            None => false,
         };
         signals.after.emit_until(&request, |_, value| {
             result = value;
@@ -10149,12 +9808,6 @@ impl Window {
             .replace(Some(area.downgrade()));
     }
 
-    /// True makes the environment hold GTK's toolkit reference until destroy; false leaves the
-    /// window to the caller's handles, the language-binding mode Rust handles start in.
-    pub(crate) fn set_subclass_map_step(&self, step: Option<WindowSubclassMapStep>) {
-        let retired = self.inner.subclass_map.replace(step);
-        drop(retired);
-    }
 
     fn run_subclass_map_step(&self, mapped: bool) {
         let step = self.inner.subclass_map.borrow().clone();
@@ -10190,17 +9843,7 @@ impl Window {
         Ok(())
     }
 
-    /// gtk_window_get_type_hint: the last requested or written hint, Normal by default.
-    pub(crate) fn requested_type_hint(&self) -> crate::gdk_window::GdkWindowTypeHint {
-        let hints = self.inner.initial_hints.get();
-        hints
-            .type_hint
-            .unwrap_or(crate::gdk_window::GdkWindowTypeHint::Normal)
-    }
 
-    pub(crate) fn requested_skip_taskbar(&self) -> Option<bool> {
-        self.inner.initial_hints.get().skip_taskbar
-    }
 
     /// Type and taskbar hints written to a native window this body creates for itself.
     pub(crate) fn request_initial_hints(
@@ -10666,6 +10309,13 @@ impl Window {
         // gtk_window_realize: allocate the tree, measured on its screen, at the configure request
         // and create the window at that size; a failed allocation stays queued for layout.
         self.widget().adopt_native_screen(&screen)?;
+        // The native binding below adopts the screen's settings. Bound here, the tree is
+        // measured once with them instead of again after their announcement.
+        if self.widget().bound_settings()?.is_none() {
+            if let Ok(settings) = screen.get_settings() {
+                self.widget().set_settings(Some(settings))?;
+            }
+        }
         let request = self.requested_size();
         let _ = self.allocate_configure_request(request);
         let geometry = self.initial_native_geometry(scale, request)?;
@@ -10822,5 +10472,38 @@ impl Window {
         if destroy && !native.is_destroyed() {
             let _ = native.destroy_queued();
         }
+    }
+}
+
+thread_local! {
+    static LIVE_WINDOWS: RefCell<Vec<Weak<Inner>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn register_live_window(inner: &Rc<Inner>) {
+    LIVE_WINDOWS.with(|slot| {
+        let mut windows = slot.borrow_mut();
+        windows.retain(|weak| weak.strong_count() > 0);
+        windows.push(Rc::downgrade(inner));
+    });
+}
+
+pub(crate) fn notify_global_gpu_preference_changed() {
+    let windows: Vec<Window> = LIVE_WINDOWS.with(|slot| {
+        let mut list = slot.borrow_mut();
+        list.retain(|weak| weak.strong_count() > 0);
+        list.iter()
+            .filter_map(|weak| weak.upgrade().map(|inner| Window { inner }))
+            .collect()
+    });
+    for window in windows {
+        if window.inner.gpu_preference.get().is_some() {
+            continue;
+        }
+        if let Some(native) = window.widget().get_window() {
+            if native.gpu_preference_override().is_none() {
+                native.reset_gpu_presenter();
+            }
+        }
+        let _ = window.widget().queue_draw();
     }
 }

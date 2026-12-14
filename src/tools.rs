@@ -375,164 +375,108 @@ pub fn computer_tool_definitions(perms: &crate::settings::ToolPermissions) -> Ve
 }
 
 fn base_computer_tool_definitions() -> Vec<Value> {
+    use crate::util::strict_tool_def;
+    let read_desc = format!(
+        "For code use codegraph_symbol_source first. Without a range, supported code returns a CodeGraph outline when available. Use start_line and end_line (1-based, inclusive) for specific lines. Other text starts at line 1. One call returns up to {} lines, with line numbers; if truncated is true, continue from next_start_line. Archives use inspect_archive.",
+        read_file_max_lines()
+    );
     vec![
-        json!({
-            "type": "function",
-            "function": {
-                "name": "request_directory_access",
-                "description": "Ask the user to allow editing another directory and its subdirectories for this task, or remember the approval for the current project. Call before using any tool to modify files outside opened project folders or already approved directories. A denial must be respected.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": {"type": "string", "description": "Exact directory path. Relative paths use the editor working_directory."},
-                        "reason": {"type": "string", "description": "Explain why this directory is needed and what will be changed."}
-                    },
-                    "required": ["path", "reason"], "additionalProperties": false
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "run_command",
-                "description": "Run a shell command in the opened project by default. For project tests use command 'cargo test' without a directory argument. To work elsewhere, use a directory_id returned by list_directory or request_directory_access. Do not invent a cwd path. Spaces in the selected directory are handled by Umbra.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "command": { "type": "string", "description": "Shell command to run." },
-                        "directory_id": {"type": "string", "description": "Omit for the opened project, or use 'project'. Other IDs must come from the known_directories catalog, list_directory, or request_directory_access. This is an ID, not a filesystem path."},
-                        "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 30, max 120)." },
-                        "write_directories": {"type": "array", "items": {"type": "string"}, "description": "Declare any additional directories the command will modify, including absolute paths outside cwd. Umbra requests approval for each unapproved directory. Directory grants do not replace the tool execution mode."}
-                    },
-                    "required": ["command"],
-                    "additionalProperties": false
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "read_file",
-                "description": format!("For code use codegraph_symbol_source first. Without a range, supported code returns a CodeGraph outline when available. Use start_line and end_line (1-based, inclusive) for specific lines. Other text starts at line 1. One call returns up to {} lines, with line numbers; if truncated is true, continue from next_start_line. Archives use inspect_archive.", read_file_max_lines()),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string", "description": "Exact observed file path, including extension." },
-                        "start_line": { "type": "integer", "description": "1-based start line." },
-                        "end_line": { "type": "integer", "description": "1-based inclusive end line." }
-                    },
-                    "required": ["path"],
-                    "additionalProperties": false
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "write_file",
-                "description": "Create or replace a text file. Check saved before assuming it is on disk.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string" },
-                        "content": { "type": "string" }
-                    },
-                    "required": ["path", "content"],
-                    "additionalProperties": false
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "list_directory",
-                "description": "List the opened project by omitting all arguments. To list a discovered subdirectory, copy its directory_id from a previous listing instead of retyping its name or path. The listing provides verified file choices for numbered reads. A path may also be used for new directory discovery; relative paths use the opened project.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string" },
-                        "directory_id": {"type": "string", "description": "Known directory ID from a previous listing, or 'project'. Do not supply both directory_id and path."}
-                    },
-                    "required": [],
-                    "additionalProperties": false
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "take_screenshot",
-                "description": "Take a photo/screenshot of the Umbra application window, the desktop screen, or the webcam, save it as PNG, and attach it for visual inspection if the model supports vision.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "target": {
-                            "type": "string",
-                            "enum": ["umbra", "screen", "camera"],
-                            "description": "What to capture: 'umbra' (the editor window), 'screen' (full desktop), or 'camera' (webcam photo)."
-                        },
-                        "filename": { "type": "string", "description": "Optional filename (saved inside Umbra's screenshots folder)." }
-                    },
-                    "additionalProperties": false
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "edit_module",
-                "description": "Change code in a project file. The edit is applied in Umbra's editor. Check `saved` before assuming it is on disk. \
+        strict_tool_def(
+            "request_directory_access",
+            "Ask the user to allow editing another directory and its subdirectories for this task, or remember the approval for the current project. Call before using any tool to modify files outside opened project folders or already approved directories. A denial must be respected.",
+            json!({
+                "path": {"type": "string", "description": "Exact directory path. Relative paths use the editor working_directory."},
+                "reason": {"type": "string", "description": "Explain why this directory is needed and what will be changed."}
+            }),
+            &["path", "reason"],
+        ),
+        strict_tool_def(
+            "run_command",
+            "Run a shell command in the opened project by default. For project tests use command 'cargo test' without a directory argument. To work elsewhere, use a directory_id returned by list_directory or request_directory_access. Do not invent a cwd path. Spaces in the selected directory are handled by Umbra.",
+            json!({
+                "command": { "type": "string", "description": "Shell command to run." },
+                "directory_id": {"type": "string", "description": "Omit for the opened project, or use 'project'. Other IDs must come from the known_directories catalog, list_directory, or request_directory_access. This is an ID, not a filesystem path."},
+                "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 30, max 120)." },
+                "write_directories": {"type": "array", "items": {"type": "string"}, "description": "Declare any additional directories the command will modify, including absolute paths outside cwd. Umbra requests approval for each unapproved directory. Directory grants do not replace the tool execution mode."}
+            }),
+            &["command"],
+        ),
+        strict_tool_def(
+            "read_file",
+            &read_desc,
+            json!({
+                "path": { "type": "string", "description": "Exact observed file path, including extension." },
+                "start_line": { "type": "integer", "description": "1-based start line." },
+                "end_line": { "type": "integer", "description": "1-based inclusive end line." }
+            }),
+            &["path"],
+        ),
+        strict_tool_def(
+            "write_file",
+            "Create or replace a text file. Check saved before assuming it is on disk.",
+            json!({ "path": { "type": "string" }, "content": { "type": "string" } }),
+            &["path", "content"],
+        ),
+        strict_tool_def(
+            "list_directory",
+            "List the opened project by omitting all arguments. To list a discovered subdirectory, copy its directory_id from a previous listing instead of retyping its name or path. The listing provides verified file choices for numbered reads. A path may also be used for new directory discovery; relative paths use the opened project.",
+            json!({
+                "path": { "type": "string" },
+                "directory_id": {"type": "string", "description": "Known directory ID from a previous listing, or 'project'. Do not supply both directory_id and path."}
+            }),
+            &[],
+        ),
+        strict_tool_def(
+            "take_screenshot",
+            "Take a photo/screenshot of the Umbra application window, the desktop screen, or the webcam, save it as PNG, and attach it for visual inspection if the model supports vision.",
+            json!({
+                "target": { "type": "string", "enum": ["umbra", "screen", "camera"], "description": "What to capture: 'umbra' (the editor window), 'screen' (full desktop), or 'camera' (webcam photo)." },
+                "filename": { "type": "string", "description": "Optional filename (saved inside Umbra's screenshots folder)." }
+            }),
+            &[],
+        ),
+        strict_tool_def(
+            "edit_module",
+            "Change code in a project file. The edit is applied in Umbra's editor. Check `saved` before assuming it is on disk. \
 action \"insert\": put `code` before start_line (use the last line + 1 to append). \
 action \"replace\": replace lines start_line..end_line (1-based, inclusive) with `code`. \
 action \"delete\": remove lines start_line..end_line. \
 Look up the current lines first so the numbers are exact. Prefer this over write_file for changes to project code. \
 The result shows the edited lines. Live CodeGraph queries refresh edited files; obtain a new outline if symbol IDs have changed.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "action": { "type": "string", "enum": ["insert", "replace", "delete"] },
-                        "module": { "type": "string", "description": "CodeGraph module name or file path." },
-                        "start_line": { "type": "integer", "description": "1-based line: where to insert before, or the first line to replace/delete." },
-                        "end_line": { "type": "integer", "description": "Last line to replace/delete (inclusive). Not used for insert." },
-                        "code": { "type": "string", "description": "The new code, with its indentation. Not used for delete." }
-                    },
-                    "required": ["action", "module", "start_line"],
-                    "additionalProperties": false
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "control_app",
-                "description": "Control and test the running Umbra Code Editor UI directly: inspect state, open/create/switch tabs, read/set editor text, save, change theme, toggle panels, resize window, or run find.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "action": {
-                            "type": "string",
-                            "enum": [
-                                "get_state", "open_file", "new_tab", "switch_tab",
-                                "set_text", "get_text", "save_file", "set_theme",
-                                "toggle_panel", "resize_window", "find_text"
-                            ]
-                        },
-                        "path": { "type": "string", "description": "File path for open_file." },
-                        "index": { "type": "integer", "description": "0-based tab index for switch_tab." },
-                        "text": { "type": "string", "description": "Replacement text for set_text." },
-                        "start_line": { "type": "integer", "description": "1-based start line for get_text." },
-                        "end_line": { "type": "integer", "description": "1-based end line for get_text." },
-                        "theme": { "type": "string", "description": "Theme name (or 'Default') for set_theme." },
-                        "panel": { "type": "string", "enum": ["project", "agent", "line_numbers"], "description": "Panel to toggle for toggle_panel." },
-                        "width": { "type": "integer", "description": "Window width for resize_window." },
-                        "height": { "type": "integer", "description": "Window height for resize_window." },
-                        "needle": { "type": "string", "description": "Search text for find_text." }
-                    },
-                    "required": ["action"],
-                    "additionalProperties": false
-                }
-            }
-        }),
+            json!({
+                "action": { "type": "string", "enum": ["insert", "replace", "delete"] },
+                "module": { "type": "string", "description": "CodeGraph module name or file path." },
+                "start_line": { "type": "integer", "description": "1-based line: where to insert before, or the first line to replace/delete." },
+                "end_line": { "type": "integer", "description": "Last line to replace/delete (inclusive). Not used for insert." },
+                "code": { "type": "string", "description": "The new code, with its indentation. Not used for delete." }
+            }),
+            &["action", "module", "start_line"],
+        ),
+        strict_tool_def(
+            "control_app",
+            "Control and test the running Umbra Code Editor UI directly: inspect state, open/create/switch tabs, read/set editor text, save, change theme, toggle panels, resize window, or run find.",
+            json!({
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "get_state", "open_file", "new_tab", "switch_tab",
+                        "set_text", "get_text", "save_file", "set_theme",
+                        "toggle_panel", "resize_window", "find_text"
+                    ]
+                },
+                "path": { "type": "string", "description": "File path for open_file." },
+                "index": { "type": "integer", "description": "0-based tab index for switch_tab." },
+                "text": { "type": "string", "description": "Replacement text for set_text." },
+                "start_line": { "type": "integer", "description": "1-based start line for get_text." },
+                "end_line": { "type": "integer", "description": "1-based end line for get_text." },
+                "theme": { "type": "string", "description": "Theme name (or 'Default') for set_theme." },
+                "panel": { "type": "string", "enum": ["project", "agent", "line_numbers"], "description": "Panel to toggle for toggle_panel." },
+                "width": { "type": "integer", "description": "Window width for resize_window." },
+                "height": { "type": "integer", "description": "Window height for resize_window." },
+                "needle": { "type": "string", "description": "Search text for find_text." }
+            }),
+            &["action"],
+        ),
     ]
 }
 
@@ -1164,11 +1108,7 @@ fn control_app_tool(
 }
 
 fn truncate_text(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
-    }
-    let end = text.char_indices().nth(max_chars).map(|(i, _)| i).unwrap_or(text.len());
-    format!("{}\n… [truncated]", &text[..end])
+    crate::util::truncate_block(text, max_chars)
 }
 
 #[cfg(test)]

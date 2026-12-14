@@ -916,7 +916,7 @@ impl DesktopApp {
         }
         let exec = string("Exec").filter(|exec| !exec.is_empty());
         if let Some(exec) = &exec {
-            let argv = crate::printing::shell_parse_argv(exec).ok()?;
+            let argv = shell_parse_argv(exec).ok()?;
             find_program(&argv[0])?;
         }
         let localized_names = groups
@@ -1875,7 +1875,6 @@ fn expand_exec_optional(
     exec: &str,
     uri: Option<&str>,
 ) -> Result<Vec<String>, UriLaunchError> {
-    use crate::printing::shell_quote;
     let used = std::cell::Cell::new(false);
     let expand_single = |macro_: char| -> Option<String> {
         let uri = uri?;
@@ -1922,7 +1921,7 @@ fn expand_exec_optional(
         line.push(' ');
         expand('f', &mut line);
     }
-    crate::printing::shell_parse_argv(&line)
+    shell_parse_argv(&line)
         .map_err(|_| UriLaunchError::InvalidDesktopEntry(app.path.clone()))
 }
 
@@ -1999,8 +1998,7 @@ pub fn launch_command_line(
     if command.len() > MAX_COMMAND_BYTES || command.contains('\0') {
         return Err(UriLaunchError::InvalidCommand);
     }
-    let argv =
-        crate::printing::shell_parse_argv(command).map_err(|_| UriLaunchError::InvalidCommand)?;
+    let argv = shell_parse_argv(command).map_err(|_| UriLaunchError::InvalidCommand)?;
     let program = argv
         .first()
         .filter(|program| !program.is_empty())
@@ -2169,4 +2167,66 @@ pub fn show_uri_on_window(
         Err(error) if exported => Ok(UriLaunchFuture::ready(Err(error))),
         launched => launched,
     }
+}
+
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+fn shell_parse_argv(command: &str) -> Result<Vec<String>, ()> {
+    let mut words = Vec::new();
+    let mut current: Option<String> = None;
+    let mut characters = command.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            ' ' | '\t' | '\n' => words.extend(current.take()),
+            '#' if current.is_none() => {
+                for skipped in characters.by_ref() {
+                    if skipped == '\n' {
+                        break;
+                    }
+                }
+            }
+            '\'' => {
+                let word = current.get_or_insert_with(String::new);
+                loop {
+                    match characters.next() {
+                        Some('\'') => break,
+                        Some(quoted) => word.push(quoted),
+                        None => return Err(()),
+                    }
+                }
+            }
+            '"' => {
+                let word = current.get_or_insert_with(String::new);
+                loop {
+                    match characters.next() {
+                        Some('"') => break,
+                        Some('\\') => match characters.next() {
+                            Some(escaped @ ('"' | '\\' | '$' | '`')) => word.push(escaped),
+                            Some('\n') => {}
+                            Some(other) => {
+                                word.push('\\');
+                                word.push(other);
+                            }
+                            None => return Err(()),
+                        },
+                        Some(quoted) => word.push(quoted),
+                        None => return Err(()),
+                    }
+                }
+            }
+            '\\' => match characters.next() {
+                Some('\n') => {}
+                Some(escaped) => current.get_or_insert_with(String::new).push(escaped),
+                None => return Err(()),
+            },
+            other => current.get_or_insert_with(String::new).push(other),
+        }
+    }
+    words.extend(current);
+    if words.is_empty() {
+        return Err(());
+    }
+    Ok(words)
 }

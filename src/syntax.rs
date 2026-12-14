@@ -1654,15 +1654,6 @@ impl SyntaxWorkerPool {
         }
         ready
     }
-
-    pub fn invalidate_tab(&self, tab_key: u64) {
-        if let Ok(mut cache) = self.cache.lock() {
-            cache.remove(&tab_key);
-        }
-        if let Ok(mut rev) = self.latest_revision.lock() {
-            rev.remove(&tab_key);
-        }
-    }
 }
 
 impl Default for SyntaxWorkerPool {

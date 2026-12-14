@@ -18,7 +18,7 @@ use crate::box_layout::BoxOrientation;
 use crate::desktop_bus::{BusMessage, BusMessageKind, BusValue as V, DesktopBusConnection};
 use crate::identity::OwnerId;
 use crate::image::ImageGicon;
-use crate::menu::{Menu, MenuEnvironment, MenuError};
+use crate::menu::{MenuEnvironment, MenuError};
 use crate::signal::{HandlerId, Signal};
 use crate::variant::VariantValue;
 use crate::widget::{WidgetChange, WidgetError, WidgetState};
@@ -126,7 +126,6 @@ pub enum ApplicationError {
     DetailedAction(crate::action::DetailedActionNameError),
     Session(ApplicationSessionError),
     Settings(crate::settings::SettingsError),
-    ShortcutOverlay(Box<crate::shortcuts_window::ShortcutsWindowError>),
     NativeWindow(Box<crate::window::WindowNativeError>),
     TransientWindow(Box<crate::window::WindowTransientError>),
     Context(crate::context::ContextError),
@@ -134,8 +133,6 @@ pub enum ApplicationError {
     Bus(crate::desktop_bus::DesktopBusError),
     /// The operation needs an application flag that is not set, such as HANDLES_OPEN.
     FlagRequired,
-    /// An automatic resource (gtk/menus.ui, gtk/help-overlay.ui) failed to build.
-    Resource(crate::builder::BuilderError),
 }
 
 impl std::fmt::Display for ApplicationError {
@@ -152,7 +149,6 @@ impl std::error::Error for ApplicationError {
             Self::Bus(error) => Some(error),
             Self::NativeWindow(error) => Some(error.as_ref()),
             Self::TransientWindow(error) => Some(error.as_ref()),
-            Self::ShortcutOverlay(error) => Some(error.as_ref()),
             _ => None,
         }
     }
@@ -210,14 +206,12 @@ struct RuntimeInner {
     owners: RefCell<BTreeMap<OwnerId, Weak<ApplicationInner>>>,
     bodies: RefCell<BTreeMap<OwnerId, Weak<ApplicationWindowInner>>>,
     debug: RuntimeDebug,
-    legacy_styles: crate::legacy_style::LegacyStyleDefaults,
     app_menu_preference: Cell<Option<bool>>,
     context: crate::context::MainContext,
     // gtk_main's loop: the context's default loop, which also times the runtime's events.
     main_loop: crate::context::MainLoop,
     window_environment: crate::window_group::WindowEnvironment,
-    // Registered resource bundles, most recent first (g_resources_register order).
-    resources: RefCell<Vec<crate::builder::BuilderResources>>,
+    resources: RefCell<Vec<crate::resource_registry::BuilderResources>>,
 }
 
 impl RuntimeInner {
@@ -245,7 +239,6 @@ impl RuntimeInner {
         Self {
             owners: RefCell::default(),
             bodies: RefCell::default(),
-            legacy_styles: crate::legacy_style::LegacyStyleDefaults::with_display_manager(&manager),
             debug: RuntimeDebug {
                 manager,
                 slots: RefCell::default(),
@@ -613,12 +606,6 @@ impl ApplicationMenu {
             .find_map(|model| model.find(id))
     }
 
-    pub(crate) fn create_menu(
-        &self,
-        environment: &MenuEnvironment,
-    ) -> Result<Menu, ApplicationError> {
-        Menu::new_from_model(environment, self).map_err(ApplicationError::from)
-    }
 }
 
 /// Overridable startup, command_line, window_added, window_removed and query_end handlers.
@@ -718,8 +705,6 @@ pub(crate) struct ApplicationInner {
     startup: Signal<()>,
     command_line: Signal<ApplicationCommandLine, i32>,
     resource_base_path: RefCell<Option<String>>,
-    menus_builder: RefCell<Option<crate::builder::Builder>>,
-    help_overlay_path: RefCell<Option<String>>,
 }
 
 impl Drop for ApplicationInner {
@@ -812,8 +797,6 @@ impl Application {
             startup: Signal::new(),
             command_line: Signal::new(),
             resource_base_path: RefCell::new(id.map(default_resource_base_path)),
-            menus_builder: RefCell::new(None),
-            help_overlay_path: RefCell::new(None),
         }));
         Ok(application)
     }
@@ -872,11 +855,6 @@ impl Application {
         {
             return Err(ApplicationError::StaleOperation);
         }
-        let styles = &self.0.runtime.0.legacy_styles;
-        window
-            .widget()
-            .bind_legacy_style_defaults(Some(styles))
-            .map_err(ApplicationError::Style)?;
         let id = self.0.next_window.get() + 1;
         self.0.next_window.set(id);
         let weak = Rc::downgrade(&self.0);
@@ -933,31 +911,9 @@ impl Application {
         Ok(())
     }
 
-    /// The resource bundle registered with this application's runtime that holds path.
-    pub(crate) fn resource_bundle(&self, path: &str) -> Option<crate::builder::BuilderResources> {
-        self.0.runtime.resource_bundle(path)
-    }
 
-    /// gtk_application_window_added: an ApplicationWindow gets the help_overlay object of the
-    /// automatic gtk/help-overlay.ui resource when startup found one.
-    fn install_help_overlay(&self, window: &ApplicationWindow) -> Result<(), ApplicationError> {
-        let Some(path) = self.0.help_overlay_path.borrow().clone() else {
-            return Ok(());
-        };
-        let Some(resources) = self.0.runtime.resource_bundle(&path) else {
-            return Ok(());
-        };
-        let builder = crate::builder::Builder::from_resource(&path, resources)
-            .map_err(ApplicationError::Resource)?;
-        let overlay = builder.get_object(HELP_OVERLAY_OBJECT).and_then(|object| {
-            object
-                .widget_ref::<crate::shortcuts_window::ShortcutsWindow>()
-                .cloned()
-        });
-        match overlay {
-            Some(overlay) => window.set_help_overlay(Some(&overlay.window())),
-            None => Ok(()),
-        }
+    fn install_help_overlay(&self, _window: &ApplicationWindow) -> Result<(), ApplicationError> {
+        Ok(())
     }
 
     pub fn remove_window(&self, window: &Window) -> Result<(), ApplicationError> {
@@ -1478,19 +1434,12 @@ impl Application {
         Ok(())
     }
 
-    /// gtk_application_get_menu_by_id: a menu of the automatic gtk/menus.ui, then registered menus.
     pub fn get_menu_by_id(&self, id: &str) -> Option<ApplicationMenu> {
-        let automatic = self.0.menus_builder.borrow().as_ref().and_then(|builder| {
-            let object = builder.get_object(id)?;
-            object.object_ref::<ApplicationMenu>().cloned()
-        });
-        automatic.or_else(|| {
-            self.0
-                .resources
-                .borrow()
-                .values()
-                .find_map(|menu| menu.find(id))
-        })
+        self.0
+            .resources
+            .borrow()
+            .values()
+            .find_map(|menu| menu.find(id))
     }
 
     // The first valid query fixes the preference for this shared runtime, as
@@ -2994,22 +2943,6 @@ impl SessionWorker {
     }
 }
 
-/// The installed shortcuts overlay; dropping it disconnects its delete handler and destroys it.
-struct ApplicationHelpOverlay {
-    shortcuts: crate::shortcuts_window::ShortcutsWindow,
-    delete_handler: Cell<Option<HandlerId>>,
-}
-
-impl Drop for ApplicationHelpOverlay {
-    fn drop(&mut self) {
-        let widget = self.shortcuts.widget();
-        if let Some(handler) = self.delete_handler.take() {
-            widget.disconnect_event(handler);
-        }
-        widget.destroy();
-    }
-}
-
 struct ApplicationWindowInner {
     runtime: ApplicationRuntime,
     window: Window,
@@ -3017,7 +2950,6 @@ struct ApplicationWindowInner {
     content: Alignment,
     menu: Alignment,
     show_menubar: Cell<bool>,
-    help: RefCell<Option<Rc<ApplicationHelpOverlay>>>,
     owner_destroyed: Cell<Option<HandlerId>>,
     overlay_error: RefCell<Option<ApplicationError>>,
     actions: RefCell<BTreeMap<String, Action>>,
@@ -3079,7 +3011,6 @@ impl ApplicationWindow {
             content,
             menu,
             show_menubar: Cell::new(true),
-            help: RefCell::new(None),
             owner_destroyed: Cell::new(None),
             overlay_error: RefCell::new(None),
             actions: RefCell::default(),
@@ -3095,22 +3026,12 @@ impl ApplicationWindow {
                     return;
                 }
                 if let Some(owner) = weak.upgrade().map(ApplicationWindow) {
-                    if let Err(error) = owner.update_menubar() {
-                        owner.store_overlay_error(error);
-                    }
+                    let _ = owner.update_menubar();
                 }
             });
             body.0.settings_watch.replace(Some((settings, handler)));
         }
-        let weak = Rc::downgrade(&body.0);
-        let handler = body.window().widget().connect_changed(move |change| {
-            if matches!(change, WidgetChange::Destroyed) {
-                if let Some(inner) = weak.upgrade() {
-                    let retired = inner.help.borrow_mut().take();
-                    drop(retired);
-                }
-            }
-        })?;
+        let handler = body.window().widget().connect_changed(move |_change| {})?;
         body.0.owner_destroyed.set(Some(handler));
         {
             let mut bodies = runtime.0.bodies.borrow_mut();
@@ -3250,24 +3171,7 @@ impl ApplicationWindow {
     }
 
     pub fn get_help_overlay(&self) -> Option<Window> {
-        self.0
-            .help
-            .borrow()
-            .as_ref()
-            .map(|overlay| overlay.shortcuts.window())
-    }
-
-    pub fn get_shortcuts_overlay(&self) -> Option<crate::shortcuts_window::ShortcutsWindow> {
-        self.0
-            .help
-            .borrow()
-            .as_ref()
-            .map(|overlay| overlay.shortcuts.clone())
-    }
-
-    fn store_overlay_error(&self, error: ApplicationError) {
-        let retired = self.0.overlay_error.replace(Some(error));
-        drop(retired);
+        None
     }
 
     pub fn take_overlay_error(&self) -> Option<ApplicationError> {
@@ -3275,110 +3179,11 @@ impl ApplicationWindow {
     }
 
     pub fn show_help_overlay(&self) -> Result<(), ApplicationError> {
-        let overlay = self.0.help.borrow().clone();
-        if let Some(overlay) = overlay {
-            overlay.shortcuts.widget().show()?;
-        }
         Ok(())
     }
 
-    /// Install a shortcuts overlay (the previous one is destroyed, as in GTK): transient, grouped,
-    /// hidden on delete and shown by win.show-help-overlay. Applied steps stay on failure.
-    pub fn set_help_overlay(&self, overlay: Option<&Window>) -> Result<(), ApplicationError> {
+    pub fn set_help_overlay(&self, _overlay: Option<&Window>) -> Result<(), ApplicationError> {
         self.window().widget().ensure_live()?;
-        let shortcuts = match overlay {
-            Some(window) => {
-                if window.owner_id() == self.window().owner_id() {
-                    return Err(ApplicationError::InvalidName);
-                }
-                let body = window
-                    .widget()
-                    .capture_typed_owned_body::<crate::shortcuts_window::ShortcutsWindow>()?;
-                let shortcuts = body
-                    .as_ref()
-                    .and_then(|body| {
-                        body.downcast_ref::<crate::shortcuts_window::ShortcutsWindow>()
-                    })
-                    .filter(|shortcuts| shortcuts.window().owner_id() == window.owner_id())
-                    .cloned()
-                    .ok_or(ApplicationError::InvalidName)?;
-                Some(shortcuts)
-            }
-            None => None,
-        };
-        let previous = self.0.help.borrow_mut().take();
-        drop(previous);
-        let Some(shortcuts) = shortcuts else {
-            return Ok(());
-        };
-        let incoming = Rc::new(ApplicationHelpOverlay {
-            shortcuts,
-            delete_handler: Cell::new(None),
-        });
-        *self.0.help.borrow_mut() = Some(incoming.clone());
-        let native_error = |error| ApplicationError::NativeWindow(Box::new(error));
-        let window = incoming.shortcuts.window();
-        window
-            .configure_owned_presentation(&self.0.runtime.context(), true)
-            .map_err(native_error)?;
-        window
-            .set_transient_for(Some(&self.window()))
-            .map_err(|error| ApplicationError::TransientWindow(Box::new(error)))?;
-        // Independent Rust window scopes have no implicit process-global group.
-        // Associating an ungrouped overlay joins the application's actual scope.
-        let parent_group = self.window().get_group();
-        if !window.has_group() && !window.get_group().same_group(&parent_group) {
-            parent_group
-                .add_window(&window)
-                .map_err(|error| native_error(crate::window::WindowNativeError::Group(error)))?;
-            window.retry_owned_presentation().map_err(native_error)?;
-        }
-        incoming
-            .shortcuts
-            .set_window(Some(&self.window()))
-            .map_err(|error| ApplicationError::ShortcutOverlay(Box::new(error)))?;
-        let weak = Rc::downgrade(&self.0);
-        let handler = window.widget().connect_specific_event(
-            crate::widget::WidgetEventKind::Delete,
-            move |event| {
-                event.widget.hide_on_delete().unwrap_or_else(|error| {
-                    if let Some(inner) = weak.upgrade() {
-                        ApplicationWindow(inner)
-                            .store_overlay_error(ApplicationError::Widget(error));
-                    }
-                    false
-                })
-            },
-        )?;
-        incoming.delete_handler.set(Some(handler));
-        let existing = self
-            .0
-            .parameter_actions
-            .action_info("show-help-overlay")
-            .is_some()
-            || self
-                .0
-                .actions
-                .borrow()
-                .contains_key("win.show-help-overlay");
-        if !existing {
-            let weak = Rc::downgrade(&self.0);
-            self.0.parameter_actions.add_action_with_state(
-                "show-help-overlay",
-                true,
-                crate::action::WidgetActionParameter::None,
-                None,
-                Rc::new(move |_| {
-                    let Some(owner) = weak.upgrade().map(ApplicationWindow) else {
-                        return Ok(());
-                    };
-                    owner.show_help_overlay().map_err(|error| {
-                        owner.store_overlay_error(error);
-                        ActionError::ProxyConstructionFailed
-                    })
-                }),
-            )?;
-        }
         Ok(())
     }
 
@@ -3407,7 +3212,7 @@ struct RuntimeDebug {
 
 impl ApplicationRuntime {
     /// g_resources_register for this runtime's applications; later bundles are searched first.
-    pub fn register_resources(&self, resources: crate::builder::BuilderResources) {
+    pub fn register_resources(&self, resources: crate::resource_registry::BuilderResources) {
         self.resource_registry().register(resources.clone());
         self.0.resources.borrow_mut().insert(0, resources);
     }
@@ -3418,15 +3223,6 @@ impl ApplicationRuntime {
         crate::resource_registry::ResourceRegistry::get_default()
     }
 
-    /// g_resources_get_info for a UI resource: the most recent bundle that holds path.
-    pub(crate) fn resource_bundle(&self, path: &str) -> Option<crate::builder::BuilderResources> {
-        self.0
-            .resources
-            .borrow()
-            .iter()
-            .find(|resources| resources.get(path).is_some())
-            .cloned()
-    }
 
     pub fn with_context(
         manager: &crate::gdk_desktop::GdkNativeDisplayManager,
@@ -3476,10 +3272,6 @@ impl ApplicationRuntime {
             boolean("gtk-shell-shows-app-menu")? && !boolean("gtk-shell-shows-menubar")?;
         self.0.app_menu_preference.set(Some(preference));
         Ok(Some(preference))
-    }
-
-    pub fn legacy_style_defaults(&self) -> crate::legacy_style::LegacyStyleDefaults {
-        self.0.legacy_styles.clone()
     }
 
     pub fn display_manager(&self) -> crate::gdk_desktop::GdkNativeDisplayManager {
@@ -3653,11 +3445,6 @@ line handling but does not implement g_application_command_line() and has no han
 connected to the 'command-line' signal.";
 const CANNOT_OPEN_FILES_MESSAGE: &str = "This application can not open files.";
 const RESOURCE_ICONS_SUFFIX: &str = "/icons/";
-const RESOURCE_MENUS_SUFFIX: &str = "/gtk/menus.ui";
-const RESOURCE_HELP_OVERLAY_SUFFIX: &str = "/gtk/help-overlay.ui";
-const HELP_OVERLAY_OBJECT: &str = "help_overlay";
-const HELP_OVERLAY_ACTION: &str = "win.show-help-overlay";
-const HELP_OVERLAY_ACCELERATORS: [&str; 2] = ["<Primary>F1", "<Primary>question"];
 const APPLICATION_APP_MENU_NAME: &str = "appmenu";
 const APPLICATION_MENUBAR_NAME: &str = "menubar";
 const MAX_APPLICATION_ID_BYTES: usize = 255;
@@ -5361,30 +5148,6 @@ impl Application {
                 .icon_theme()
                 .add_resource_path(&icons),
         );
-        let menus = format!("{base}{RESOURCE_MENUS_SUFFIX}");
-        if let Some(resources) = self.0.runtime.resource_bundle(&menus) {
-            let builder = crate::builder::Builder::from_resource(&menus, resources)
-                .map_err(ApplicationError::Resource)?;
-            let menu = |name: &str| {
-                builder
-                    .get_object(name)
-                    .and_then(|object| object.object_ref::<ApplicationMenu>().cloned())
-            };
-            let (app_menu, menubar) = (menu("app-menu"), menu("menubar"));
-            self.0.menus_builder.replace(Some(builder));
-            if let Some(menu) = app_menu {
-                self.set_app_menu(Some(menu))?;
-            }
-            if let Some(menu) = menubar {
-                self.set_menubar(Some(menu))?;
-            }
-        }
-        let help = format!("{base}{RESOURCE_HELP_OVERLAY_SUFFIX}");
-        if self.0.runtime.resource_bundle(&help).is_some() {
-            self.0.help_overlay_path.replace(Some(help));
-            let accels = HELP_OVERLAY_ACCELERATORS.map(str::to_owned);
-            self.set_accels_for_action(HELP_OVERLAY_ACTION, &accels)?;
-        }
         Ok(())
     }
 

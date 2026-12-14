@@ -132,10 +132,16 @@ fn notebook(root: &WidgetBox, pages: &[WidgetBox; 7], lang: UiLanguage, surface:
         b.connect_clicked(move |_| {
             for (j, tab) in tabs.iter().enumerate() {
                 if let Some(tab) = tab.upgrade() {
-                    let _ = tab.set_name(Some(if j == i { "currentPrefTab" } else { "prefTab" }));
+                    let target = if j == i { "currentPrefTab" } else { "prefTab" };
+                    if tab.name().as_deref() != Some(target) {
+                        let _ = tab.set_name(Some(target));
+                    }
                 }
                 if let Some(page) = pages[j].upgrade() {
-                    let _ = page.set_visible(i == j);
+                    let show = i == j;
+                    if page.is_visible() != show {
+                        let _ = page.set_visible(show);
+                    }
                 }
             }
         })?;
@@ -471,23 +477,28 @@ impl Ui {
             r.set_homogeneous(true)?;
             Ok(r)
         };
-        let cell = |grid: &WidgetBox, title: &str, width: i32| -> Result<WidgetBox> {
+        let label_width = 137;
+        let cell = |grid: &WidgetBox, title: &str| -> Result<WidgetBox> {
             let cell = row();
             label(&cell, title, false)?
                 .widget()
-                .set_size_request(width, 28)?;
+                .set_size_request(label_width, 28)?;
             add(grid, cell.clone(), true)?;
             Ok(cell)
         };
         let providers = grid()?;
-        let provider = cell(&providers, "AI provider:", 127)?;
+        let provider = cell(&providers, "AI provider:")?;
         let model = self.input(
-            &cell(&providers, "Model:", 127)?,
+            &cell(&providers, "Model:")?,
             s.active_model_key().unwrap_or(""),
             -1,
         )?;
-        let server = self.input(&field_row(&ai, "Server URL:", 127)?, s.active_ai_url(), -1)?;
-        let api = field_row(&ai, "API key:", 127)?;
+        let server = self.input(
+            &field_row(&ai, "Server URL:", label_width)?,
+            s.active_ai_url(),
+            -1,
+        )?;
+        let api = field_row(&ai, "API key:", label_width)?;
         let key = self.input(&api, s.active_ai_api_key(), -1)?;
         key.set_visibility(false);
         let reveal = key.clone();
@@ -507,30 +518,30 @@ impl Ui {
         add(&api, panel::control(show, "compact", 62, None)?, false)?;
         let params = grid()?;
         let limit = self.input(
-            &cell(&params, "Lines per file read:", 127)?,
+            &cell(&params, "Lines per file read:")?,
             &s.read_file_max_lines.to_string(),
             -1,
         )?;
         let temp = self.input(
-            &cell(&params, "Temperature:", 120)?,
+            &cell(&params, "Temperature:")?,
             &format!("{:.2}", s.ai_temperature),
             -1,
         )?;
         let delay = self.input(
-            &cell(&params, "Action bar delay (s):", 137)?,
+            &cell(&params, "Action bar delay (s):")?,
             &(s.selection_toolbar_delay_ms as f64 / 1000.).to_string(),
             -1,
         )?;
         let options = grid()?;
         let save = self.select(
-            &cell(&options, "AI edits:", 127)?,
+            &cell(&options, "AI edits:")?,
             &SaveMode::LABELS,
             s.ai_save_mode as usize,
             |_| {},
         )?;
         let right = row();
         add(&options, right.clone(), true)?;
-        let reasoning = cell(&right, "Thinking effort:", 127)?;
+        let reasoning = cell(&right, "Thinking effort:")?;
         reasoning.widget().set_no_show_all(true)?;
         let effort = self.select(
             &reasoning,
@@ -546,6 +557,9 @@ impl Ui {
             },
             |_| {},
         )?;
+        let scroll_cell = row();
+        add(&options, scroll_cell.clone(), true)?;
+        let scroll = tick(&scroll_cell, "Autoscroll", s.autoscroll)?;
         let aliases = self
             .models
             .iter()
@@ -570,9 +584,9 @@ impl Ui {
         });
         let strata = grid()?;
         let (a, b, c) = settings::strata_dry(&s.strata_sampling);
-        let strength = self.input(&cell(&strata, "DRY strength:", 127)?, &a.to_string(), -1)?;
-        let growth = self.input(&cell(&strata, "Growth:", 120)?, &b.to_string(), -1)?;
-        let free = self.input(&cell(&strata, "Free tokens:", 137)?, &c.to_string(), -1)?;
+        let strength = self.input(&cell(&strata, "DRY strength:")?, &a.to_string(), -1)?;
+        let growth = self.input(&cell(&strata, "Growth:")?, &b.to_string(), -1)?;
+        let free = self.input(&cell(&strata, "Free tokens:")?, &c.to_string(), -1)?;
         strata.widget().set_tooltip_text(Some(
             "Strata repetition penalty. Set strength to 0 to turn it off.",
         ))?;
@@ -582,8 +596,7 @@ impl Ui {
             .set_visible(s.ai_provider == AiProvider::Strata)?;
         let selected = {
             let (server, key, model) = (server.clone(), key.clone(), model.clone());
-            let mut preset = s.clone();
-            preset.model_key = None;
+            let preset = s.clone();
             self.select(
                 &provider,
                 &AiProvider::ALL.map(|p| p.label()),
@@ -604,11 +617,20 @@ impl Ui {
                 },
             )?
         };
+        let compact_row = line(&ai)?;
+        compact_row.set_spacing(10)?;
+        let auto_compact = tick(&compact_row, "Auto-compact conversation", s.auto_compact)?;
+        label(&compact_row, "Every (k tokens):", false)?;
+        let compact_k = self.input(&compact_row, &s.compact_every_k_tokens.to_string(), 58)?;
+        label(&compact_row, "Keep turns:", false)?;
+        let compact_keep = self.input(&compact_row, &s.compact_keep_recent_turns.to_string(), 46)?;
+        compact_row.widget().set_tooltip_text(Some(
+            "Automatically summarizes older conversation turns every N thousand tokens into a structured state ledger while keeping recent turns verbatim.",
+        ))?;
         let session = line(&ai)?;
         session.set_spacing(20)?;
         let reopen = tick(&session, "Reopen previous session", s.reopen_session)?;
         let recover = tick(&session, "Recovery snapshots", s.autosave_recovery)?;
-        let scroll = tick(&session, "Autoscroll", s.autoscroll)?;
         let review = group(
             self.surface,
             general,
@@ -624,7 +646,7 @@ impl Ui {
         let theme_editor = self.syntax_options(syntax, &dialog)?;
         let prompts = self.prompt_pages(system, report, &dialog)?;
         let permissions = pages::permissions(perm, &s)?;
-        let dirs = self.project_access(access, &dialog)?;
+        let dirs = self.project_access(access, &w)?;
         let saved = self.model.saved_tool_directories();
         let project_key = self.model.directory_permission_key();
         let embeddings = self.embedding_options(emb, &dialog)?;
@@ -705,6 +727,25 @@ impl Ui {
             edited.read_file_max_lines = limit.get_text()?.parse::<usize>()?.clamp(1, 10000);
 
             edited.autoscroll = scroll.is_active();
+            edited.auto_compact = auto_compact.is_active();
+            edited.compact_every_k_tokens = compact_k
+                .get_text()?
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| "Enter a compaction interval between 4 and 512 (k tokens)")?
+                .clamp(
+                    crate::compaction::MIN_COMPACT_EVERY_K_TOKENS,
+                    crate::compaction::MAX_COMPACT_EVERY_K_TOKENS,
+                );
+            edited.compact_keep_recent_turns = compact_keep
+                .get_text()?
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| "Enter a number of recent turns to keep (1 to 20)")?
+                .clamp(
+                    crate::compaction::MIN_COMPACT_KEEP_RECENT_TURNS,
+                    crate::compaction::MAX_COMPACT_KEEP_RECENT_TURNS,
+                );
             edited.reopen_session = reopen.is_active();
             edited.autosave_recovery = recover.is_active();
             edited.show_line_numbers = lines.is_active();

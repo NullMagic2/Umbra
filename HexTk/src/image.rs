@@ -17,7 +17,6 @@ use crate::icon_set::{
 };
 use crate::identity::OwnerId;
 use crate::layout::{LayoutError, MAX_PIXEL_COUNT, RequestedSize};
-use crate::pixdata::{PIXDATA_SIGNATURE, PixdataDecodeError, PixdataDecodeOptions, decode_pixdata};
 use crate::png::{PngDecodeError, PngDecodeOptions, decode_png_rgba};
 use crate::scaling::ScaleFactor;
 use crate::signal::{HandlerId, Signal};
@@ -59,7 +58,6 @@ const MISSING_IMAGE_SIZE: IconSize = IconSize::BUTTON;
 pub enum ImageError {
     Widget(WidgetError),
     Png(PngDecodeError),
-    Pixdata(PixdataDecodeError),
     Surface(SurfaceError),
     Geometry(GeometryError),
     Request(LayoutError),
@@ -78,9 +76,7 @@ pub enum ImageError {
     Style(Box<crate::widget::WidgetStyleError>),
     Theme(Box<crate::icon_theme::IconThemeError>),
     Jpeg(crate::jpeg::JpegDecodeError),
-    Gif(crate::gif::GifDecodeError),
     Svg(crate::svg::SvgError),
-    Xpm(crate::xpm::XpmDecodeError),
     UnknownFormat,
 }
 
@@ -95,7 +91,6 @@ impl std::error::Error for ImageError {
         match self {
             Self::Widget(error) => Some(error),
             Self::Png(error) => Some(error),
-            Self::Pixdata(error) => Some(error),
             Self::Surface(error) => Some(error),
             Self::Geometry(error) => Some(error),
             Self::Io(error) => Some(error),
@@ -103,9 +98,7 @@ impl std::error::Error for ImageError {
             Self::Style(error) => Some(error.as_ref()),
             Self::Theme(error) => Some(error.as_ref()),
             Self::Jpeg(error) => Some(error),
-            Self::Gif(error) => Some(error),
             Self::Svg(error) => Some(error),
-            Self::Xpm(error) => Some(error),
             _ => None,
         }
     }
@@ -207,23 +200,6 @@ impl ImagePixels {
         let profile = decoded.profile();
         let surface = CpuSurface::from_pixels(dimensions, decoded.into_pixels())?;
         Ok(Self::new(surface, profile))
-    }
-
-    pub fn from_pixdata(bytes: &[u8], options: PixdataDecodeOptions) -> Result<Self, ImageError> {
-        Ok(Self::decode_pixdata(bytes, options)?)
-    }
-
-    fn decode_pixdata(bytes: &[u8], options: PixdataDecodeOptions) -> Result<Self, DecodeFailure> {
-        let decoded = decode_pixdata(bytes, options).map_err(DecodeFailure::Pixdata)?;
-        let dimensions = decoded.dimensions();
-        let channels = decoded.channels();
-        let profile = decoded.profile();
-        let surface = CpuSurface::from_pixels(dimensions, decoded.into_pixels())?;
-        Ok(Self {
-            surface,
-            channels,
-            profile,
-        })
     }
 
     pub fn surface(&self) -> &CpuSurface {
@@ -834,13 +810,30 @@ impl ImageSnapshot {
             target.copy_rect_from(pixels.surface(), (0, 0), painted);
             return Ok(Some(painted));
         }
+        let surface = pixels.surface();
+        let stride = surface.dimensions().width() as usize;
+        let width = painted.width() as usize;
+        let direct = opacity == 1.0 && pixels.profile() == target_profile;
         for y in painted.y()..painted.bottom() {
-            for x in painted.x()..painted.right() {
-                let mut source = pixels
-                    .surface()
-                    .pixel((x - image.x()) as u32, (y - image.y()) as u32)
+            let first = (y - image.y()) as usize * stride + (painted.x() - image.x()) as usize;
+            let row = surface
+                .pixels()
+                .get(first..first + width)
+                .ok_or(SurfaceError::OutOfBounds)?;
+            // Opaque pixels of the target's own profile replace what is there.
+            if direct {
+                let out = target
+                    .row_mut(painted.x() as u32, y as u32, width)
                     .ok_or(SurfaceError::OutOfBounds)?;
-                if source.alpha == 0 {
+                for (out, source) in out.iter_mut().zip(row) {
+                    if source.alpha == u8::MAX {
+                        *out = *source;
+                    }
+                }
+            }
+            for (x, &pixel) in (painted.x()..).zip(row) {
+                let mut source = pixel;
+                if source.alpha == 0 || direct && source.alpha == u8::MAX {
                     continue;
                 }
                 let mut profile = pixels.profile();
@@ -882,6 +875,7 @@ pub struct ImageGeometry {
 enum ImageChangeKind {
     Content,
     Layout,
+    #[allow(dead_code)]
     RasterFrame,
     Capture,
     AnimationFrame,
@@ -1119,36 +1113,6 @@ impl Image {
         Ok(image)
     }
 
-    // Composite widgets keep the named descriptor even before theme pixels exist; caller resources
-    // fill the raster cache without changing it, and an unresolved request is not a text child.
-    pub(crate) fn new_from_named_resource(
-        name: &str,
-        size: IconSize,
-        pixels: Option<Arc<ImagePixels>>,
-    ) -> Result<Self, ImageError> {
-        validate_image_icon_name(name)?;
-        if size.0 < 0 {
-            return Err(ImageError::InvalidSource);
-        }
-        let storage = pixels.map_or(ImageStorage::Empty, ImageStorage::Pixels);
-        let image = Self::with_content(
-            storage,
-            Some(ImageOrigin::Icon(ImageIcon::Name(Arc::from(name)))),
-        );
-        let dimensions = image
-            .inner
-            .icon_sizes
-            .lookup(size)
-            .map(|(width, height)| icon_dimensions(width, height))
-            .transpose()?;
-        {
-            let mut snapshot = image.inner.snapshot.borrow_mut();
-            let snapshot = Rc::make_mut(&mut *snapshot);
-            snapshot.icon_size = size;
-            snapshot.pending_icon_dimensions = dimensions;
-        }
-        Ok(image)
-    }
 
     pub fn new_from_png(bytes: &[u8], options: PngDecodeOptions) -> Result<Self, ImageError> {
         let pixels = Arc::new(ImagePixels::from_png(bytes, options)?);
@@ -1303,30 +1267,6 @@ impl Image {
         )
     }
 
-    /// Replace the pixels of a surface or pixel image with a same-sized frame, if the image is
-    /// still showing the expected snapshot.
-    pub(crate) fn set_raster_frame(
-        &self,
-        pixels: Arc<ImagePixels>,
-        expected: &Rc<ImageSnapshot>,
-    ) -> Result<(), ImageError> {
-        if !matches!(
-            expected.origin,
-            Some(ImageOrigin::Surface | ImageOrigin::Pixels)
-        ) || expected.storage.pixels().is_none_or(|current| {
-            current.dimensions() != pixels.dimensions() || current.profile() != pixels.profile()
-        }) {
-            return Err(ImageError::InvalidSource);
-        }
-        self.edit(
-            ImageChangeKind::RasterFrame,
-            Some(expected),
-            None,
-            |snapshot| {
-                snapshot.storage = ImageStorage::Pixels(pixels);
-            },
-        )
-    }
 
     pub fn set_from_pixels(&self, pixels: Option<Arc<ImagePixels>>) -> Result<(), ImageError> {
         match pixels {
@@ -2750,24 +2690,8 @@ pub(crate) fn decode_image(
     let limit = options.max_decoded_bytes;
     let pixels = if bytes.starts_with(&PNG_SIGNATURE_BYTES) {
         ImagePixels::decode_png(bytes, options)?
-    } else if bytes.starts_with(PIXDATA_SIGNATURE) {
-        let options = PixdataDecodeOptions {
-            max_bytes: options.max_bytes,
-            max_decoded_bytes: options.max_decoded_bytes,
-            profile: options.unmarked_profile,
-        };
-        ImagePixels::decode_pixdata(bytes, options)?
     } else if crate::jpeg::is_jpeg(bytes) {
         crate::jpeg::decode_jpeg(bytes, limit).map_err(DecodeFailure::Jpeg)?
-    } else if crate::gif::is_gif(bytes) {
-        return Ok(
-            match crate::gif::decode_gif(bytes, limit).map_err(DecodeFailure::Gif)? {
-                crate::gif::GifImage::Static(pixels) => DecodedImage::Static(pixels),
-                crate::gif::GifImage::Animated(animation) => DecodedImage::Animated(animation),
-            },
-        );
-    } else if crate::xpm::is_xpm(bytes) {
-        crate::xpm::decode_xpm(bytes, limit).map_err(DecodeFailure::Xpm)?
     } else if crate::svg::is_svg(bytes) {
         let document = crate::svg::SvgDocument::parse(bytes).map_err(DecodeFailure::Svg)?;
         let (width, height) = document.intrinsic_size();
@@ -2860,11 +2784,8 @@ pub(crate) enum DecodeFailure {
     Surface(SurfaceError),
     Io(io::Error),
     ByteLimit,
-    Pixdata(PixdataDecodeError),
     Jpeg(crate::jpeg::JpegDecodeError),
-    Gif(crate::gif::GifDecodeError),
     Svg(crate::svg::SvgError),
-    Xpm(crate::xpm::XpmDecodeError),
     UnknownFormat,
 }
 
@@ -2893,11 +2814,8 @@ impl From<DecodeFailure> for ImageError {
             DecodeFailure::Surface(error) => Self::Surface(error),
             DecodeFailure::Io(error) => Self::Io(error),
             DecodeFailure::ByteLimit => Self::ByteLimit,
-            DecodeFailure::Pixdata(error) => Self::Pixdata(error),
             DecodeFailure::Jpeg(error) => Self::Jpeg(error),
-            DecodeFailure::Gif(error) => Self::Gif(error),
             DecodeFailure::Svg(error) => Self::Svg(error),
-            DecodeFailure::Xpm(error) => Self::Xpm(error),
             DecodeFailure::UnknownFormat => Self::UnknownFormat,
         }
     }
@@ -3393,7 +3311,6 @@ pub enum ImageFormatSaveError {
     NotWritable,
     Png(crate::png::PngEncodeError),
     Jpeg(crate::jpeg::JpegEncodeError),
-    Raster(crate::image_save::ImageSaveError),
 }
 
 impl fmt::Display for ImageFormatSaveError {
@@ -3435,20 +3352,14 @@ impl ImageFormat {
         }
     }
 
-    /// gdk_pixbuf_format_is_writable: gdk-pixbuf's PNG, JPEG, BMP, TIFF and ICO savers.
     pub fn is_writable(self) -> bool {
-        matches!(
-            self,
-            Self::Png | Self::Jpeg | Self::Bmp | Self::Tiff | Self::Ico
-        )
+        matches!(self, Self::Png | Self::Jpeg)
     }
 
-    /// Whether this crate decodes the format.
     pub fn is_loadable(self) -> bool {
-        !matches!(self, Self::Bmp | Self::Tiff | Self::Ico)
+        matches!(self, Self::Png | Self::Jpeg | Self::Svg)
     }
 
-    /// Decodes this format only; animations yield their first frame.
     pub fn decode(
         self,
         bytes: &[u8],
@@ -3457,10 +3368,8 @@ impl ImageFormat {
         let sniffed = match self {
             Self::Png => bytes.starts_with(&PNG_SIGNATURE_BYTES),
             Self::Jpeg => crate::jpeg::is_jpeg(bytes),
-            Self::Gif => crate::gif::is_gif(bytes),
-            Self::Xpm => crate::xpm::is_xpm(bytes),
             Self::Svg => crate::svg::is_svg(bytes),
-            Self::Bmp | Self::Tiff | Self::Ico => false,
+            Self::Gif | Self::Xpm | Self::Bmp | Self::Tiff | Self::Ico => false,
         };
         if self == Self::Png {
             return ImagePixels::from_png(bytes, options);
@@ -3480,11 +3389,8 @@ impl ImageFormat {
         })
     }
 
-    /// gdk_pixbuf_save_to_buffer with default options: PNG keeps alpha, JPEG uses quality 75,
-    /// BMP drops alpha, TIFF keeps it as an extra sample and ICO writes 32-bit icons.
     pub fn encode(self, pixels: &ImagePixels) -> Result<Vec<u8>, ImageFormatSaveError> {
         let dimensions = pixels.dimensions();
-        let srgb = || crate::image_save::srgb_pixels(pixels);
         match self {
             Self::Png => crate::png::encode_png_rgba(
                 dimensions,
@@ -3495,16 +3401,27 @@ impl ImageFormat {
             .map(crate::png::EncodedPng::into_bytes)
             .map_err(ImageFormatSaveError::Png),
             Self::Jpeg => {
-                crate::jpeg::encode_jpeg(dimensions, &srgb(), crate::jpeg::JPEG_DEFAULT_QUALITY)
+                let srgb: Vec<crate::surface::RgbaPixel> = if pixels.profile() == RgbProfile::Srgb {
+                    pixels.surface().pixels().to_vec()
+                } else {
+                    pixels
+                        .surface()
+                        .pixels()
+                        .iter()
+                        .map(|&p| {
+                            crate::color::ProfiledColor::from_pixel(p, pixels.profile())
+                                .convert(RgbProfile::Srgb)
+                                .color
+                                .to_pixel()
+                        })
+                        .collect()
+                };
+                crate::jpeg::encode_jpeg(dimensions, &srgb, crate::jpeg::JPEG_DEFAULT_QUALITY)
                     .map_err(ImageFormatSaveError::Jpeg)
             }
-            Self::Bmp => crate::image_save::encode_bmp(dimensions, &srgb())
-                .map_err(ImageFormatSaveError::Raster),
-            Self::Tiff => crate::image_save::encode_tiff(dimensions, &srgb(), pixels.has_alpha())
-                .map_err(ImageFormatSaveError::Raster),
-            Self::Ico => crate::image_save::encode_ico(dimensions, &srgb())
-                .map_err(ImageFormatSaveError::Raster),
-            Self::Gif | Self::Xpm | Self::Svg => Err(ImageFormatSaveError::NotWritable),
+            Self::Bmp | Self::Tiff | Self::Ico | Self::Gif | Self::Xpm | Self::Svg => {
+                Err(ImageFormatSaveError::NotWritable)
+            }
         }
     }
 }

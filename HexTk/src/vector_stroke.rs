@@ -30,8 +30,6 @@ const DEFAULT_MITER_LIMIT: f64 = 10.0;
 const DEFAULT_ARC_TOLERANCE: f64 = 0.25;
 const MAX_DASH_PHASE: f64 = 1.0e12;
 const MIN_CIRCLE_SEGMENTS: usize = 4;
-const CAIRO_FIXED_FRACTION_BITS: u32 = 8;
-const CAIRO_DASH_STEP_ERROR: f64 = 1.0 / (2.0 * (1_u32 << CAIRO_FIXED_FRACTION_BITS) as f64);
 
 /// Explicit end-of-run shape.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -252,30 +250,6 @@ impl StrokeGeometry {
         work.finish()
     }
 
-    pub(crate) fn prepare_cairo_line(
-        start: PathPoint,
-        end: PathPoint,
-        options: &StrokeOptions,
-    ) -> Result<Self, StrokeError> {
-        options.validate()?;
-        let mut work = StrokeWork::new(options);
-        if options.width != 0.0 {
-            if start == end {
-                let on = options
-                    .dash
-                    .as_ref()
-                    .filter(|dash| !dash.intervals.is_empty())
-                    .is_none_or(|dash| DashCursor::new(dash).on());
-                if on && options.cap == StrokeCap::Round {
-                    work.circle(start)?;
-                }
-            } else {
-                work.cairo_line(start, end)?;
-            }
-        }
-        work.finish()
-    }
-
     pub fn path(&self) -> &PathSnapshot {
         &self.path
     }
@@ -379,14 +353,6 @@ impl<'a> DashCursor<'a> {
         self.index = (self.index + 1) % self.dash.intervals.len();
         self.remaining = self.dash.intervals[self.index];
     }
-
-    fn cairo_step(&mut self, step: f64) {
-        self.remaining -= step;
-        if self.remaining < CAIRO_DASH_STEP_ERROR {
-            self.index = (self.index + 1) % self.dash.intervals.len();
-            self.remaining += self.dash.intervals[self.index];
-        }
-    }
 }
 
 struct StrokeWork<'a> {
@@ -414,63 +380,6 @@ impl<'a> StrokeWork<'a> {
         let path = self.builder.snapshot();
         let flattened = path.flatten(FlattenOptions::default())?;
         Ok(StrokeGeometry { path, flattened })
-    }
-
-    fn cairo_line(&mut self, start: PathPoint, end: PathPoint) -> Result<(), StrokeError> {
-        let (direction, length) = Direction::between(start, end)?;
-        let options = self.options;
-        let Some(dash) = options
-            .dash
-            .as_ref()
-            .filter(|dash| !dash.intervals.is_empty())
-        else {
-            self.rectangle(start, end, direction)?;
-            self.cap(start, direction, true)?;
-            return self.cap(end, direction, false);
-        };
-        let mut cursor = DashCursor::new(dash);
-        let mut remaining = length;
-        let mut point = start;
-        let mut ending_on_face = false;
-        while remaining > 0.0 {
-            let step = cursor.remaining.min(remaining);
-            let next_remaining = remaining - step;
-            if step < 0.0 || (step > 0.0 && next_remaining >= remaining) {
-                return Err(StrokeError::PrecisionLimit);
-            }
-            let next = if next_remaining == 0.0 {
-                end
-            } else {
-                let fraction = (length - next_remaining) / length;
-                PathPoint::new(
-                    start.x() * (1.0 - fraction) + end.x() * fraction,
-                    start.y() * (1.0 - fraction) + end.y() * fraction,
-                )?
-            };
-            if step > 0.0 && next == point {
-                return Err(StrokeError::PrecisionLimit);
-            }
-            if cursor.on() {
-                self.rectangle(point, next, direction)?;
-                // Zero on intervals have a known line tangent, so square caps form a full square
-                // and round caps a disk. No indeterminate zero-length subpath arises.
-                self.cap(point, direction, true)?;
-                self.cap(next, direction, false)?;
-                ending_on_face = next_remaining == 0.0;
-            } else {
-                ending_on_face = false;
-            }
-            cursor.cairo_step(step);
-            remaining = next_remaining;
-            point = next;
-        }
-        if cursor.on() && !ending_on_face {
-            // Cairo preserves the face of a transition onto the next dash at
-            // the exact path endpoint, including the otherwise degenerate caps.
-            self.cap(end, direction, true)?;
-            self.cap(end, direction, false)?;
-        }
-        Ok(())
     }
 
     fn dashed_runs(

@@ -900,12 +900,12 @@ impl CssUrlImage {
     pub(crate) fn load(
         &self,
         resources: Option<&crate::image::ImageResourceNamespace>,
-    ) -> Result<Option<Arc<ImagePixels>>, crate::legacy_style::StylePaintError> {
+    ) -> Result<Option<Arc<ImagePixels>>, crate::css_paint::StylePaintError> {
         match &self.recolor {
             Some(colors) if css_symbolic_svg(self.url.url()) => {
                 css_recolored_svg(&self.url, colors, resources)
             }
-            _ => crate::legacy_style::css_url_pixels(&self.url, resources),
+            _ => crate::css_paint::css_url_pixels(&self.url, resources),
         }
     }
 
@@ -975,8 +975,8 @@ fn css_recolored_svg(
     url: &CssImageUrl,
     colors: &IconSymbolicColors,
     resources: Option<&crate::image::ImageResourceNamespace>,
-) -> Result<Option<Arc<ImagePixels>>, crate::legacy_style::StylePaintError> {
-    use crate::legacy_style::StylePaintError;
+) -> Result<Option<Arc<ImagePixels>>, crate::css_paint::StylePaintError> {
+    use crate::css_paint::StylePaintError;
 
     let svg_error = |error| StylePaintError::ImageLoad(crate::image::ImageError::Svg(error));
     let palette = colors.svg_palette();
@@ -987,7 +987,7 @@ fn css_recolored_svg(
     let document = match &cache.document {
         Some(document) => document.clone(),
         None => {
-            let loaded = crate::legacy_style::load_css_image_bytes(
+            let loaded = crate::css_paint::load_css_image_bytes(
                 url,
                 resources,
                 crate::png::PngDecodeOptions::default(),

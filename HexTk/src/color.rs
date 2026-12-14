@@ -1053,22 +1053,6 @@ fn matrix_product(left: Matrix, right: Matrix) -> Matrix {
     })
 }
 
-/// Shared built-in linear-primary transform for native shader coefficients; channels stay
-/// unclipped, transfer encoding and gamut clipping belong to the renderer. No native calls.
-pub(crate) fn linear_profile_matrix(
-    source: RgbProfile,
-    destination: RgbProfile,
-) -> [[f64; CHANNEL_COUNT]; CHANNEL_COUNT] {
-    if source == destination {
-        return std::array::from_fn(|row| {
-            std::array::from_fn(|column| if row == column { 1.0 } else { 0.0 })
-        });
-    }
-    let to_xyz = source.to_xyz();
-    let from_xyz = destination.from_xyz();
-    matrix_product(from_xyz, to_xyz)
-}
-
 /// Shared unclipped builtin linear RGB to media-relative D50 XYZ coefficients, with the same
 /// primaries and Bradford adaptation as ProfiledColor::to_xyz_d50; no native service.
 pub(crate) fn linear_to_xyz_d50_matrix(

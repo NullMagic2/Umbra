@@ -39,6 +39,87 @@ fn request(
     }
     Err("Cancelled".into())
 }
+fn decode_file_uri(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    let rest = if let Some(stripped) = trimmed.strip_prefix("file://localhost") {
+        stripped
+    } else if let Some(stripped) = trimmed.strip_prefix("file://") {
+        stripped
+    } else {
+        return None;
+    };
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    Some(PathBuf::from(decoded))
+}
+
+pub(super) fn read_clipboard_images(clipboard: &tk::Clipboard) -> Vec<ImageAttachment> {
+    let mut images = Vec::new();
+    if clipboard.wait_is_image_available().unwrap_or(false)
+        && let Ok(Some(pixels)) = clipboard.wait_for_image()
+    {
+        let dims = pixels.dimensions();
+        let surface = pixels.surface();
+        if dims.width() > 0 && dims.height() > 0 {
+            let mut rgba = Vec::with_capacity(surface.pixels().len() * 4);
+            for px in surface.pixels() {
+                rgba.extend_from_slice(&[px.red, px.green, px.blue, px.alpha]);
+            }
+            if let Ok(att) =
+                ImageAttachment::from_rgba("clipboard.png", &rgba, dims.width(), dims.height())
+            {
+                images.push(att);
+                return images;
+            }
+        }
+    }
+    if clipboard.wait_is_uris_available().unwrap_or(false)
+        && let Ok(Some(uris)) = clipboard.wait_for_uris()
+    {
+        for uri in uris {
+            let path = decode_file_uri(&uri).unwrap_or_else(|| PathBuf::from(uri.trim()));
+            if path.is_file()
+                && tools::is_image_path(&path)
+                && let Ok(att) = ImageAttachment::from_file(&path)
+            {
+                images.push(att);
+            }
+        }
+        if !images.is_empty() {
+            return images;
+        }
+    }
+    if let Ok(Some(text)) = clipboard.wait_for_text() {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() && !trimmed.contains('\n') && trimmed.len() <= 2048 {
+            let path = decode_file_uri(trimmed)
+                .unwrap_or_else(|| PathBuf::from(trimmed.trim_matches('"').trim_matches('\'')));
+            if path.is_file()
+                && tools::is_image_path(&path)
+                && let Ok(att) = ImageAttachment::from_file(&path)
+            {
+                images.push(att);
+            }
+        }
+    }
+    images
+}
+
 impl Ui {
     pub(super) fn selection(&self) -> Option<String> {
         let buf = self.editor.get_buffer();
@@ -53,10 +134,58 @@ impl Ui {
         let key = self.model.settings.active_model_key()?;
         self.models.iter().find(|m| m.id == key)
     }
+    pub(super) fn attach_pasted_images(&mut self, images: Vec<ImageAttachment>) -> Result {
+        if images.is_empty() {
+            return Ok(());
+        }
+        let vision = self.selected_model().is_some_and(|m| m.supports_vision);
+        if !vision {
+            self.status("Select a vision-capable model to attach images.");
+            return Ok(());
+        }
+        let labels: Vec<String> = images.iter().map(|img| img.label.clone()).collect();
+        self.images.extend(images);
+        self.update_model()?;
+        self.status(&format!("Pasted image: {}", labels.join(", ")));
+        Ok(())
+    }
+    pub(super) fn attach_image_action(&mut self) -> Result {
+        let has_clip = self
+            .clipboard
+            .clipboard
+            .wait_is_image_available()
+            .unwrap_or(false)
+            || !read_clipboard_images(&self.clipboard.clipboard).is_empty();
+        if has_clip {
+            self.dropdown(
+                self.attach.clone(),
+                vec![
+                    "Paste image from clipboard".to_owned(),
+                    "Choose image file…".to_owned(),
+                ],
+                0,
+                |ui, i| {
+                    if i == 0 {
+                        let imgs = read_clipboard_images(&ui.clipboard.clipboard);
+                        if imgs.is_empty() {
+                            ui.status("No image found on clipboard.");
+                            Ok(())
+                        } else {
+                            ui.attach_pasted_images(imgs)
+                        }
+                    } else {
+                        ui.path_dialog("Attach image")
+                    }
+                },
+            )
+        } else {
+            self.path_dialog("Attach image")
+        }
+    }
     pub(super) fn update_model(&self) -> Result {
         let s = &self.model.settings;
         self.provider.set_text(s.ai_provider.api_label())?;
-        let key = s.active_model_key().unwrap_or("");
+        let key = s.active_model_key().unwrap_or("No model loaded");
         for (choice, text) in [
             (&self.model_button, key),
             (&self.tools, s.tool_execution_mode.label()),
@@ -80,47 +209,106 @@ impl Ui {
                     .set_opacity(if enabled { 1. } else { 0.28 })?;
             }
         }
-        self.image_status
-            .set_text(if vision || !self.images.is_empty() {
-                format!("Images: {} attached", self.images.len())
-            } else {
-                "Images: unavailable (model does not support vision)".to_owned()
-            })?;
+        self.image_status.set_text(if !self.images.is_empty() {
+            let names: Vec<&str> = self.images.iter().map(|i| i.label.as_str()).collect();
+            format!("Attached ({}): {}", self.images.len(), names.join(", "))
+        } else if vision {
+            "Images: ready (click image icon or Ctrl+V to paste)".to_owned()
+        } else if s.active_model_key().is_none() {
+            "Images: no model selected".to_owned()
+        } else {
+            "Images: unavailable (model does not support vision)".to_owned()
+        })?;
         Ok(())
     }
     pub(super) fn clear_conversation(&mut self) -> Result {
         if self.cancel.is_some() {
             return Err("Cancel the current task before clearing the conversation.".into());
         }
-        self.log.clear();
-        self.log_changed = true;
+        self.log = Default::default();
+        self.log.dirty = true;
         self.model.clear_conversation();
         Ok(())
     }
+    pub(super) fn compact_conversation(&mut self) -> Result {
+        if self.cancel.is_some() {
+            return Err("Cancel the current task before compacting the conversation.".into());
+        }
+        let client = self.model.make_agent_client()?;
+        let model = self
+            .model
+            .settings
+            .active_model_key()
+            .map(str::to_owned);
+        if let Some(info) = self.selected_model() {
+            client.set_context_window(info.context_window);
+        }
+        let mut history = self.model.conversation.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = Some(cancel.clone());
+        let tx = self.tx.clone();
+        self.status("Compacting conversation…");
+        thread::spawn(move || {
+            let result = client.compact_conversation_now(model.as_deref(), &mut history, &cancel);
+            let _ = tx.send(Box::new(move |ui| {
+                ui.cancel = None;
+                match result {
+                    Ok(report) => {
+                        ui.model.conversation = history;
+                        let msg = report.summary_line();
+                        ui.status(&msg);
+                        Ok(())
+                    }
+                    Err(err) => {
+                        ui.status(&err);
+                        Ok(())
+                    }
+                }
+            }));
+        });
+        Ok(())
+    }
     pub(super) fn refresh_models(&mut self) -> Result {
+        self.request_models(false)
+    }
+    pub(super) fn model_dialog(&mut self) -> Result {
+        self.request_models(true)
+    }
+    fn request_models(&mut self, open_menu: bool) -> Result {
+        self.model_refresh += 1;
+        let refresh = self.model_refresh;
         let client = self.model.make_agent_client()?;
         let tx = self.tx.clone();
         self.status("Looking for models…");
         thread::spawn(move || {
             let models = client.list_models();
             let _ = tx.send(Box::new(move |ui| {
-                if client.provider() != ui.model.settings.ai_provider {
+                if refresh != ui.model_refresh {
                     return Ok(());
                 }
-                ui.models = models?.into_iter().filter(|m| !m.is_lora_adapter).collect();
-                if ui.model.settings.active_model_key().is_none() {
-                    if let Some(info) = ui.models.iter().find(|m| m.loaded).or(ui.models.first()) {
-                        ui.model
-                            .settings
-                            .set_active_model_key(Some(info.id.clone()));
-                        ui.model.save_settings()?;
+                ui.models = match models {
+                    Ok(models) => agent::selectable_models(models),
+                    Err(error) => {
+                        ui.models.clear();
+                        ui.update_model()?;
+                        return Err(error.into());
                     }
+                };
+                let saved = ui.model.settings.active_model_key();
+                let selected = agent::preferred_model(&ui.models, saved).map(|i| &ui.models[i]);
+                let id = selected.map(|m| m.id.as_str());
+                if id != saved {
+                    ui.model
+                        .settings
+                        .set_active_model_key(id.map(str::to_owned));
+                    ui.model.save_settings()?;
                 }
                 ui.update_model()?;
-                ui.status(format!(
-                    "{} models available. Select the model name to switch.",
-                    ui.models.len()
-                ));
+                let loaded = ui.models.partition_point(|m| m.loaded);
+                ui.status(agent::format_model_status(&ui.models));
+                if open_menu && !ui.models.is_empty() {
+                    ui.show_model_menu(loaded)?;
+                }
                 Ok(())
             }));
         });
@@ -137,25 +325,28 @@ impl Ui {
                 client.unload_model(&info)
             };
             let _ = tx.send(Box::new(move |ui| {
-                ui.status(result?);
+                let message = result?;
+                ui.refresh_models()?;
+                ui.status(message);
                 Ok(())
             }));
         });
         Ok(())
     }
     fn append(&mut self, text: &str) {
-        self.log.push_str(text);
-        self.log_changed = true;
+        self.log.append(text);
     }
     fn event(&mut self, event: AgentEvent) -> Result {
         match event {
-            AgentEvent::Delta(text) => self.append(&text),
+            AgentEvent::Reasoning(text) => self.log.reasoning(&text),
+            AgentEvent::Delta(text) => self.log.delta(&text),
+            AgentEvent::QueuedMessageDelivered { count } => self.log.delivered(count),
             AgentEvent::Progress(msg) => self.status(msg),
-            AgentEvent::ToolStarted { name, args } => self.append(&format!("\n› {name}  {args}\n")),
+            AgentEvent::ToolStarted { name, args } => self.log.tool_started(&name, &args),
             AgentEvent::ToolFinished {
                 name, ok, summary, ..
-            } => self.append(&format!(
-                "{} {name}  {}\n",
+            } => self.log.tool_finished(&format!(
+                "{} {name}  {}",
                 if ok { "✓" } else { "!" },
                 summary.unwrap_or_default()
             )),
@@ -183,6 +374,10 @@ impl Ui {
         }
         Ok(())
     }
+    fn agent_context(&self) -> EditorAgentContext {
+        self.model.build_agent_context(self.selection(), None)
+    }
+
     pub(super) fn send(&mut self) -> Result {
         let prompt = self.prompt.get_buffer().text();
         if prompt.trim().is_empty() {
@@ -196,28 +391,30 @@ impl Ui {
         if !vision && !self.images.is_empty() {
             return Err("Select a vision model before sending images.".into());
         }
+        if self.cancel.is_some() && self.queue.is_none() {
+            return Err("Wait for the selection action to finish or cancel it first.".into());
+        }
         let images = std::mem::take(&mut self.images);
         self.update_model()?;
         self.prompt.get_buffer().set_text("")?;
-        self.append(&format!("\nYou\n{prompt}\n\nUmbra\n"));
-        if self.cancel.is_some() {
-            self.queue
+        self.log.user(&prompt, images.len(), self.cancel.is_some());
+        if let Some(queue) = &self.queue {
+            queue
                 .lock()
                 .unwrap()
                 .push_back(agent::QueuedUserMessage { prompt, images });
             self.status("Follow-up queued");
             return Ok(());
         }
+        let context = self.agent_context();
+        let settings = &context.settings;
+        let cwd = context.working_directory.clone();
         let m = &mut self.model;
         m.refresh_graph_buffers();
         let mut client = m.make_agent_client()?;
         client.qwen4_alias = info.filter(|m| m.qwen4).map(|m| m.id);
-        let mut settings = m.settings.clone();
-        settings.system_prompt = settings.effective_system_prompt().to_owned();
         let mode = settings.tool_execution_mode;
         let model = settings.active_model_key().unwrap().to_owned();
-        let active = m.active_document();
-        let cwd = m.tool_working_directory();
         let mut dirs = tools::ToolDirectories::new(
             cwd.as_deref(),
             &m.project_folders(),
@@ -226,31 +423,11 @@ impl Ui {
         dirs.save_mode = settings.ai_save_mode;
         let graph = m.graph_snapshot();
         let mut history = m.conversation.clone();
-        let context = EditorAgentContext {
-            working_directory: cwd.clone(),
-            project_roots: m.project_folders(),
-            approved_directories: m.saved_tool_directories(),
-            open_files: m
-                .documents()
-                .iter()
-                .filter_map(|d| d.path.clone())
-                .collect(),
-            active_module: m.active_module_name(),
-            active_file_path: active
-                .and_then(|d| d.path.as_ref())
-                .map(|p| p.display().to_string()),
-            active_file_text: active.map(|d| d.text.clone()),
-            active_language: active.map(|d| d.language.clone()),
-            project_key: Some(settings.active_project_key()),
-            report_dir: cwd.as_deref().map(crate::reports::reports_dir),
-            selected_text: self.selection(),
-            settings,
-        };
         self.grants.clear();
         let cancel = agent::shared_cancel_flag();
         self.cancel = Some(cancel.clone());
         let queue = agent::shared_message_queue();
-        self.queue = queue.clone();
+        self.queue = Some(queue.clone());
         let tx = self.tx.clone();
         thread::spawn(move || {
             let result = client.ask_streaming(
@@ -265,9 +442,7 @@ impl Ui {
                 &cancel,
                 &queue,
                 |event| {
-                    if !matches!(event, AgentEvent::Reasoning(_)) {
-                        let _ = tx.send(Box::new(move |ui| ui.event(event)));
-                    }
+                    let _ = tx.send(Box::new(move |ui| ui.event(event)));
                 },
                 |name, args, emit| {
                     let mut approve = |name: &str, args: &Value| {
@@ -308,13 +483,19 @@ impl Ui {
             );
             let _ = tx.send(Box::new(move |ui| {
                 ui.model.conversation = history;
+                ui.queue = None;
                 ui.cancel = None;
+                ui.log.finish();
                 ui.grants.clear();
                 match result {
                     Ok(_) => ui.status("Ready"),
                     Err(e) => {
                         ui.append(&format!("\n{e}\n"));
-                        ui.status(e.to_string());
+                        if matches!(e, agent::AgentError::ModelNotLoaded { .. }) {
+                            ui.refresh_models()?;
+                        } else {
+                            ui.status(e.to_string());
+                        }
                     }
                 }
                 Ok(())
@@ -323,19 +504,10 @@ impl Ui {
         Ok(())
     }
     fn target(&self, m: &str) -> Result<PathBuf> {
-        let path = tools::resolve_tool_path(m, self.model.tool_working_directory().as_deref());
-        if path.exists() || self.model.open_index(&path).is_some() {
-            return Ok(path);
-        }
-        self.model
-            .graph_module_path(m)
-            .ok_or_else(|| format!("Unknown module or path: {m}").into())
+        self.model.resolve_edit_target(m).map_err(Into::into)
     }
     fn current(&self, path: &Path) -> Result<String> {
-        if let Some(i) = self.model.open_index(path) {
-            return Ok(self.model.documents()[i].text.clone());
-        }
-        Ok(crate::document::EditorDocument::open(0, path)?.text)
+        self.model.current_file_text(path).map_err(Into::into)
     }
     fn preview(&self, name: &str, args: &Value) -> Option<String> {
         let (path, old, new) = match name {
@@ -427,13 +599,7 @@ impl Ui {
         Ok(())
     }
     fn build_target(&self, target: Option<&str>) -> Result<PathBuf> {
-        match crate::devtools::normalize_build_target(target) {
-            Some(t) => self.target(t),
-            None => self
-                .model
-                .tool_working_directory()
-                .ok_or_else(|| "No project folder".into()),
-        }
+        Ok(self.model.resolve_build_scope(target)?.1)
     }
     fn stage(&mut self, path: &Path, text: String, save: bool) -> Result<Value> {
         let old = self.current(path).unwrap_or_default();
@@ -488,41 +654,22 @@ impl Ui {
                 let text = splice_lines(&self.current(&path)?, start_line, end_line, &code)?;
                 let mut answer = self.stage(&path, text, save)?;
                 answer["file"] = json!(path);
-                answer["now"] = json!(
-                    self.current(&path)?
-                        .lines()
-                        .enumerate()
-                        .skip(start_line.saturating_sub(2))
-                        .take((code.lines().count() + 3).min(80))
-                        .map(|(i, l)| format!("{}: {}", i + 1, l))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                );
+                answer["now"] = json!(AppModel::format_edit_preview(
+                    &self.current(&path)?,
+                    start_line,
+                    code.lines().count(),
+                ));
                 answer
             }
             Request::PrepareBuild { target, save } => {
-                let target = self.build_target(target.as_deref())?;
-                let root = self.model.tool_working_directory();
-                let mut saved = vec![];
-                if save {
-                    let scope = if target.is_dir() {
-                        target.as_path()
-                    } else {
-                        target.parent().ok_or("Missing folder")?
-                    };
-                    for i in 0..self.model.documents().len() {
-                        let doc = &self.model.documents()[i];
-                        if doc.dirty
-                            && doc
-                                .path
-                                .as_ref()
-                                .is_some_and(|p| crate::directory_access::contains(scope, p))
-                        {
-                            saved.push(self.model.save_document_at(i)?);
-                        }
-                    }
+                let (target, scope, root) = self.model.resolve_build_scope(target.as_deref())?;
+                let saved = if save {
+                    let (saved, _) = self.model.save_dirty_in_scope(&scope)?;
                     self.refresh_tabs()?;
-                }
+                    saved
+                } else {
+                    vec![]
+                };
                 json!({"target":target,"project_root":root,"saved":saved})
             }
             Request::GetState => {
@@ -600,34 +747,240 @@ impl Ui {
                     .set_default_size(width.clamp(840, 3840), height.clamp(480, 2160))?;
                 json!({"ok":true})
             }
-            Request::ScreenshotWindow { ref save_path }
-            | Request::ScreenshotScreen { ref save_path } => {
-                let mut command = std::process::Command::new("ffmpeg");
-                command.args(["-loglevel", "error", "-y", "-f", "x11grab"]);
-                if matches!(req, Request::ScreenshotWindow { .. }) {
-                    let id = self
+            Request::ScreenshotWindow { ref save_path } => {
+                let captured = if let Ok(surface) = self.window.capture_surface() {
+                    crate::screenshot::save_surface_png(&surface, save_path)
+                } else {
+                    Err("window surface unavailable".to_owned())
+                }
+                .or_else(|_| {
+                    let x11_window_id = self
                         .window
                         .widget()
                         .get_window()
-                        .ok_or("No window")?
-                        .native_window()
-                        .id();
-                    command.args(["-window_id", &id.to_string()]);
-                }
-                let status = command
-                    .args(["-i", &std::env::var("DISPLAY")?, "-frames:v", "1"])
-                    .arg(&save_path)
-                    .status()?;
-                if !status.success() {
-                    return Err("Screenshot capture failed".into());
-                }
+                        .map(|w| w.native_window().id());
+                    crate::screenshot::capture(&crate::screenshot::CaptureRequest {
+                        save_path: save_path.clone(),
+                        target: crate::screenshot::CaptureTarget::Window {
+                            x11_window_id,
+                            bounds: None,
+                            screen_size: None,
+                        },
+                    })
+                })
+                .map_err(|e| format!("Screenshot capture failed: {e}"))?;
                 return Ok(ToolOutput {
-                    content: json!({"ok":true,"path":save_path}).to_string(),
-                    attached_image: Some(ImageAttachment::from_file(&save_path)?),
+                    content: json!({
+                        "ok": true,
+                        "path": captured.path,
+                        "method": captured.method,
+                        "width": captured.width,
+                        "height": captured.height,
+                    })
+                    .to_string(),
+                    attached_image: Some(captured.attachment),
+                });
+            }
+            Request::ScreenshotScreen { ref save_path } => {
+                let captured = crate::screenshot::capture(&crate::screenshot::CaptureRequest {
+                    save_path: save_path.clone(),
+                    target: crate::screenshot::CaptureTarget::Screen,
+                })
+                .map_err(|e| format!("Screenshot capture failed: {e}"))?;
+                return Ok(ToolOutput {
+                    content: json!({
+                        "ok": true,
+                        "path": captured.path,
+                        "method": captured.method,
+                        "width": captured.width,
+                        "height": captured.height,
+                    })
+                    .to_string(),
+                    attached_image: Some(captured.attachment),
                 });
             }
             Request::ConfirmDelete { .. } => return Err("Deletion needs confirmation".into()),
         };
         Ok(output(result))
+    }
+}
+
+impl Ui {
+    pub(super) fn focused(&mut self, action: toolbar::Action) -> Result {
+        use toolbar::Action::*;
+        if self.cancel.is_some() {
+            return Ok(());
+        }
+        let Some(model) = self.model.settings.active_model_key().map(str::to_owned) else {
+            return self.settings();
+        };
+        self.sync()?;
+        let doc = self.model.active_document().unwrap();
+        let id = doc.id;
+        let buf = self.editor.get_buffer();
+        let range = buf.get_selection_bounds();
+        if matches!(action, Edit(_))
+            && range.end.offset() - range.start.offset() > agent::MAX_SELECTION_CHARS
+        {
+            return Err(format!(
+                "Select up to {} characters for a focused edit.",
+                agent::MAX_SELECTION_CHARS
+            )
+            .into());
+        }
+        let start = buf.get_text(buf.start_iter(), range.start, true)?.len();
+        let context = self.agent_context();
+        let selected = context.selected_text.as_deref().unwrap_or_default();
+        if selected.is_empty() && !matches!(action, Autocomplete) {
+            return Ok(());
+        }
+        let end = start + selected.len();
+        if doc.text.get(start..end) != Some(selected) {
+            return Err("Selection changed. Please select the code again.".into());
+        }
+        self.model.refresh_graph_buffers();
+        let graph = self.model.graph_snapshot();
+        let mut client = self.model.make_agent_client()?;
+        client.qwen4_alias = self
+            .selected_model()
+            .filter(|m| m.qwen4)
+            .map(|m| m.id.clone());
+        let title = match action {
+            Edit(a) => a.label(),
+            Validate => "Validate",
+            Autocomplete => "Autocomplete",
+        };
+        let cancel = agent::shared_cancel_flag();
+        self.cancel = Some(cancel.clone());
+        let tx = self.tx.clone();
+        self.log.user(title, 0, false);
+        self.status(format!("{title}…"));
+        thread::spawn(move || {
+            let lang = context.active_language.as_deref().unwrap_or("Plain text");
+            let original = context.active_file_text.as_deref().unwrap_or_default();
+            let selection = context.selected_text.as_deref().unwrap_or_default();
+            let emit = |event| {
+                if !matches!(event, AgentEvent::Delta(_)) {
+                    let _ = tx.send(Box::new(move |ui| ui.event(event)));
+                }
+            };
+            let result = match action {
+                Edit(a) => client
+                    .propose_edit(
+                        Some(&model),
+                        &graph,
+                        &context,
+                        &mut Default::default(),
+                        a,
+                        None,
+                        &cancel,
+                        emit,
+                    )
+                    .map(|p| (p.explanation, p.replacement)),
+                Autocomplete => client
+                    .autocomplete_at_caret(
+                        Some(&model),
+                        lang,
+                        Some(&graph),
+                        context.active_module.as_deref(),
+                        &original[..start],
+                        &original[end..],
+                        &cancel,
+                    )
+                    .map(|code| (String::new(), code)),
+                Validate => client
+                    .validate_code(
+                        Some(&model),
+                        context.active_file_path.as_deref().unwrap_or("Untitled"),
+                        lang,
+                        selection,
+                        &crate::validation::default_validation_criteria(),
+                        &Default::default(),
+                        &cancel,
+                        emit,
+                    )
+                    .map(|items| {
+                        let mut text = format!("{} validation findings", items.len());
+                        for f in &items {
+                            text.push_str(&format!(
+                                "\n- Line {} · {} · {}",
+                                f.line,
+                                f.severity.label(),
+                                f.message
+                            ));
+                        }
+                        emit(AgentEvent::ValidationFindings(items));
+                        (text, selection.to_string())
+                    }),
+            };
+            let _ = tx.send(Box::new(move |ui| {
+                ui.cancel = None;
+                ui.status("Ready");
+                let (answer, replacement) = match result {
+                    Ok(pair) if !cancel.load(Ordering::Relaxed) => pair,
+                    Err(e) => {
+                        ui.log.delta(&e.to_string());
+                        ui.log.finish();
+                        return Ok(());
+                    }
+                    _ => {
+                        ui.log.finish();
+                        return Ok(());
+                    }
+                };
+                let original = context.active_file_text.unwrap_or_default();
+                let before = &original[start..end];
+                let changed = before != replacement;
+                ui.log.delta(if !answer.is_empty() {
+                    &answer
+                } else if changed {
+                    "Review the proposed change."
+                } else {
+                    "No changes."
+                });
+                ui.log.finish();
+                if !changed {
+                    return Ok(());
+                }
+                let diff = ui.diff_view(&unified_diff(before, &replacement))?;
+                ui.confirm_with(title, diff, "Cancel", "Apply", 480, move |ui| {
+                    ui.sync()?;
+                    let doc = ui.model.active_document().unwrap();
+                    if doc.id != id || doc.text != original {
+                        return Err("Document changed. Select the code again.".into());
+                    }
+                    let mut next = original;
+                    next.replace_range(start..end, &replacement);
+                    ui.history
+                        .entry(id)
+                        .or_default()
+                        .push(doc.text.clone(), doc.model_changes.clone());
+                    ui.model
+                        .update_text_at(ui.model.active_index(), next, true)?;
+                    ui.load_tab()?;
+                    let buf = ui.editor.get_buffer();
+                    let at = buf.iter_at_byte(start + replacement.len())?;
+                    buf.place_cursor(at)?;
+                    ui.editor.scroll_to_iter(at, 0.05, false, 0., 0.)?;
+                    use crate::settings::SaveMode;
+                    match ui.model.settings.ai_save_mode {
+                        SaveMode::Manual => Ok(()),
+                        SaveMode::Automatic => ui.save(),
+                        SaveMode::Ask => {
+                            let name = ui
+                                .model
+                                .active_document()
+                                .unwrap()
+                                .path
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|| "Untitled".into());
+                            ui.ask_save(&name, |ui| ui.save())
+                        }
+                    }
+                })
+            }));
+        });
+        Ok(())
     }
 }

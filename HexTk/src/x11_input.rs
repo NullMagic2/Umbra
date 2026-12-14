@@ -21,8 +21,6 @@ use crate::scroll_event::{
     ScrollDirection, ScrollEvent, ScrollEventController, ScrollEventError, ScrollInput,
     WeakScrollEventController,
 };
-use crate::spin_button::SpinButton;
-use crate::switch::Switch;
 use crate::widget::{Button, Label, ToggleButton};
 use crate::widget_layout::WidgetLayoutDirection;
 use crate::widget_tree::{WidgetNodeId, WidgetTree};
@@ -826,15 +824,6 @@ impl X11InputAdapter {
         self.register(id, bounds, |router| router.register_entry(entry, bounds))
     }
 
-    pub fn register_switch(
-        &self,
-        id: X11InputWindowId,
-        switch: &Switch,
-        bounds: PixelRect,
-    ) -> Result<InputTargetId, X11InputError> {
-        self.register(id, bounds, |router| router.register_switch(switch, bounds))
-    }
-
     pub fn register_check(
         &self,
         id: X11InputWindowId,
@@ -852,16 +841,6 @@ impl X11InputAdapter {
         bounds: PixelRect,
     ) -> Result<InputTargetId, X11InputError> {
         self.register(id, bounds, |router| router.register_radio(radio, bounds))
-    }
-
-    /// Register a numeric entry; pointer release and Space do not activate it.
-    pub fn register_spin(
-        &self,
-        id: X11InputWindowId,
-        spin: &SpinButton,
-        bounds: PixelRect,
-    ) -> Result<InputTargetId, X11InputError> {
-        self.register(id, bounds, |router| router.register_spin(spin, bounds))
     }
 
     fn target_router(

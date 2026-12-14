@@ -688,7 +688,11 @@ impl WidgetState {
             first = first.or(request);
         }
         if let (true, Some(window)) = (mapped, window) {
-            window.show().await?;
+            if window.is_child_kind() {
+                window.show_unraised().await?;
+            } else {
+                window.show().await?;
+            }
         }
         Ok(first)
     }
@@ -717,7 +721,11 @@ impl WidgetState {
             }
         }
         if let Some(window) = window {
-            window.show().await?;
+            if window.is_child_kind() {
+                window.show_unraised().await?;
+            } else {
+                window.show().await?;
+            }
         }
         Ok(None)
     }
@@ -1031,9 +1039,9 @@ impl WidgetState {
     /// notifications; a failed widget stays dirty for the next refresh.
     pub fn refresh_scale_subtree(&self) -> Result<(), WidgetNativeError> {
         self.ensure_ancestry_live()?;
-        // Realization commits the flag before the window: defer until the window is adopted.
+        // Realization commits the flag before the window: the refresh that ends realization
+        // compares the scale once the window is adopted.
         if self.get_realized() && self.get_window().is_none() {
-            self.inner.scale_observation.dirty.set(true);
             return Ok(());
         }
         for node in self.subtree()? {
@@ -1504,6 +1512,9 @@ impl WidgetState {
             }
         });
         window.set_user_data(Some(owner.clone()));
+        if window.get_background_pattern().is_none() {
+            self.sync_window_background_from_css(&window);
+        }
         self.inner
             .native
             .borrow_mut()
@@ -1514,6 +1525,33 @@ impl WidgetState {
                 draw,
             });
         Ok(())
+    }
+
+    pub(crate) fn sync_window_background_from_css(&self, window: &GdkWindow) {
+        if window.is_destroyed() {
+            return;
+        }
+        // Transparent child windows (e.g. Paned/Viewport panes) inherit the nearest
+        // opaque ancestor's CSS background so X11 clears match the window theme instead
+        // of defaulting to solid black.
+        let mut current = Some(self.clone());
+        while let Some(widget) = current {
+            if let Ok(style) = widget.get_style_context()
+                && let Ok(capture) = style.capture()
+            {
+                let bg = capture
+                    .computed()
+                    .background
+                    .convert(crate::color::RgbProfile::Srgb)
+                    .color
+                    .to_pixel();
+                if bg.alpha == u8::MAX {
+                    let _ = window.set_background_pixel(Some(bg));
+                    return;
+                }
+            }
+            current = widget.container_parent();
+        }
     }
 
     pub fn unregister_window(&self, window: &GdkWindow) -> Result<(), WidgetNativeError> {
@@ -2152,7 +2190,10 @@ impl WidgetState {
         }
         let _body = self.capture_owned_body()?;
         let (emission, event) = self.native_emission(WidgetNativeLifecycleKind::Realize);
-        match self.inner.class.realize(self) {
+        let children = self.style_traversal();
+        let realized = self.inner.class.realize(self);
+        drop(children);
+        match realized {
             Err(error) if self.raster_fallback(&error) => self.set_realized(true)?,
             result => result?,
         }
@@ -2166,7 +2207,6 @@ impl WidgetState {
                 }
             }
         }
-        self.refresh_css_opacity()?;
         self.refresh_scale_subtree()?;
         self.connect_realized_frame_clock()?;
         self.queue_native_opacity();
@@ -2731,15 +2771,6 @@ impl WidgetState {
         Err(error)
     }
 
-    /// gtk_widget_set_child_visible's synchronous (bounded) map or unmap: the child ends mapped
-    /// exactly when its parent is mapped and it is shown and child-visible.
-    pub(crate) fn finish_child_visibility(&self) -> Result<(), WidgetParentError> {
-        let Some(parent) = self.checked_container_parent()? else {
-            return Ok(());
-        };
-        let target = parent.get_mapped() && self.is_visible() && self.is_child_visible();
-        Ok(self.finish_mapping(target)?)
-    }
 
     /// Maps or unmaps before returning, driven like finish_parent_native. A class error is
     /// returned as is; on timeout the subtree is forced unrealized (so unmapped) first.

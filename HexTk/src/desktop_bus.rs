@@ -1253,10 +1253,21 @@ impl DesktopBusConnection {
         }
         #[cfg(unix)]
         {
-            let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").map_err(|_| {
-                DesktopBusError::Address("DBUS_SESSION_BUS_ADDRESS absent/non-UTF-8")
-            })?;
-            Self::connect_address_list(&address)
+            if let Ok(address) = std::env::var("DBUS_SESSION_BUS_ADDRESS") {
+                if !address.trim().is_empty() {
+                    return Self::connect_address_list(&address);
+                }
+            }
+            if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+                let bus_path = std::path::Path::new(&runtime_dir).join("bus");
+                if bus_path.exists() {
+                    let address = format!("unix:path={}", bus_path.to_string_lossy());
+                    return Self::connect_address_list(&address);
+                }
+            }
+            Err(DesktopBusError::Address(
+                "DBUS_SESSION_BUS_ADDRESS absent and $XDG_RUNTIME_DIR/bus not found",
+            ))
         }
     }
 

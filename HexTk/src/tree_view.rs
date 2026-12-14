@@ -102,6 +102,7 @@ const TREE_NATIVE_HEADER: usize = 2;
 const TREE_NATIVE_WINDOW_COUNT: usize = 3;
 const TREE_NATIVE_BIN_EVENTS: crate::gdk_event::GdkEventMask =
     crate::gdk_event::GdkEventMask::SCROLL
+        .union(crate::gdk_event::GdkEventMask::SMOOTH_SCROLL)
         .union(crate::gdk_event::GdkEventMask::POINTER_MOTION)
         .union(crate::gdk_event::GdkEventMask::ENTER_NOTIFY)
         .union(crate::gdk_event::GdkEventMask::LEAVE_NOTIFY)
@@ -109,6 +110,7 @@ const TREE_NATIVE_BIN_EVENTS: crate::gdk_event::GdkEventMask =
         .union(crate::gdk_event::GdkEventMask::BUTTON_RELEASE);
 const TREE_NATIVE_HEADER_EVENTS: crate::gdk_event::GdkEventMask =
     crate::gdk_event::GdkEventMask::SCROLL
+        .union(crate::gdk_event::GdkEventMask::SMOOTH_SCROLL)
         .union(crate::gdk_event::GdkEventMask::ENTER_NOTIFY)
         .union(crate::gdk_event::GdkEventMask::LEAVE_NOTIFY)
         .union(crate::gdk_event::GdkEventMask::BUTTON_PRESS)
@@ -1119,29 +1121,24 @@ impl TreeView {
         let entry = Entry::new("").map_err(service)?;
         entry.set_width_chars(TREE_SEARCH_ENTRY_WIDTH_CHARS);
         entry.widget().show().map_err(service)?;
-        // GTK nests the entry in a box with a three-pixel border inside an etched frame.
-        let padding = crate::alignment::Alignment::new(0.0, 0.0, 1.0, 1.0).map_err(service)?;
-        padding
-            .set_border_width(TREE_SEARCH_POPUP_BORDER)
+        let container = crate::widget_box::WidgetBox::new(crate::box_layout::BoxOrientation::Horizontal, 0);
+        let border = TREE_SEARCH_POPUP_BORDER as i16;
+        container
+            .widget()
+            .set_margins(crate::widget_layout::WidgetMargins {
+                left: border,
+                right: border,
+                top: border,
+                bottom: border,
+            })
             .map_err(service)?;
-        padding
-            .set_child(Some(OwnedWidget::new(entry.clone())))
+        container
+            .pack_start(OwnedWidget::new(entry.clone()), true, true, 0)
             .map_err(service)?;
-        padding.widget().show().map_err(service)?;
-        let frame = crate::frame::Frame::new(None).map_err(service)?;
-        frame
-            .set_shadow_type(crate::frame::FrameShadowType::EtchedIn)
-            .map_err(service)?;
-        frame
-            .set_child(
-                crate::frame::FrameSlot::Content,
-                Some(OwnedWidget::new(padding)),
-            )
-            .map_err(service)?;
-        frame.widget().show().map_err(service)?;
+        container.widget().show().map_err(service)?;
         window.set_modal(true).map_err(service)?;
         window
-            .set_child(Some(&OwnedWidget::new(frame)))
+            .set_child(Some(&OwnedWidget::new(container)))
             .map_err(service)?;
         if let Some(parent) = parent {
             window.set_transient_for(Some(&parent)).map_err(service)?;
@@ -4508,7 +4505,7 @@ impl TreeView {
         &self,
         paint: &mut CellPaint,
         allocation: &TreeViewAllocation,
-        context: &CellRenderContext,
+        _context: &CellRenderContext,
         clip: crate::vector_render::VectorClipRect,
     ) -> Result<(), TreeViewError> {
         let Some((press, current, node)) =
@@ -4531,21 +4528,17 @@ impl TreeView {
                 .map_err(|_| TreeViewError::InvalidValue)?,
         )
         .map_err(service)?;
-        let mut request = crate::legacy_style::StyleRenderRequest::new(context.clone(), rectangle);
-        request.clip = Some(
-            crate::vector_render::VectorClipRect::from_rect(rectangle)
-                .map_err(service)?
-                .intersection(clip),
+        let clip = crate::vector_render::VectorClipRect::from_rect(rectangle)
+            .map_err(service)?
+            .intersection(clip);
+        let style = node.capture().map_err(service)?.computed().clone();
+        let gadget = crate::css_paint::CssGadget::new(style).map_err(service)?;
+        let mut painter = crate::css_paint::CssBoxPainter::with_clip_rect(
+            clip,
+            crate::vector_path::FlattenOptions::default(),
         );
-        for primitive in [
-            crate::legacy_style::StylePrimitive::Background,
-            crate::legacy_style::StylePrimitive::Frame,
-        ] {
-            let fills = request
-                .paint_default(primitive, Some(&node))
-                .map_err(service)?;
-            paint.clipped_fills.extend(fills.clipped_fills);
-        }
+        painter.gadget(&gadget, rectangle).map_err(service)?;
+        paint.clipped_fills.extend(painter.into_fills());
         Ok(())
     }
 
@@ -7526,6 +7519,12 @@ impl TreeView {
             let mut flags = CellRendererFlags::default();
             if self.get_selection().iter_is_selected(&cell.iter) {
                 flags = flags.union(CellRendererFlags::SELECTED);
+                let palette = if context.widget.is_effectively_sensitive() {
+                    context.style.active
+                } else {
+                    context.style.active_disabled
+                };
+                append_tree_rectangle(&mut paint, background, palette.background, context, clip)?;
             }
             let cursor = self.0.state.borrow().cursor == Some(cell.iter);
             if cursor {
@@ -7814,16 +7813,10 @@ fn append_tree_rectangle(
     if rectangle.is_empty() {
         return Ok(());
     }
-    let mut request = crate::legacy_style::StyleRenderRequest::new(context.clone(), rectangle);
-    request.clip = Some(clip);
-    request.context.style.normal.background = color;
-    request.context.style.active.background = color;
-    request.context.style.disabled.background = color;
-    request.context.style.active_disabled.background = color;
-    let fills = request
-        .paint_default(crate::legacy_style::StylePrimitive::Background, None)
-        .map_err(service)?;
-    paint.clipped_fills.extend(fills.clipped_fills);
+    let fill = crate::widget_paint::rectangle_fill(rectangle, color, context.flatten)
+        .map_err(service)?
+        .with_clip(clip);
+    paint.clipped_fills.push(fill.into());
     Ok(())
 }
 
@@ -8404,9 +8397,11 @@ impl TreeViewWidgetClass {
                 let content = view.render(&context).map_err(drawing_error)?;
                 paint.clipped_fills.extend(content.clipped_fills);
             }
-            draw.context
-                .paint_vector_paints(&paint.clipped_fills)
-                .map_err(drawing_error)?;
+            // A single viewport can contain more icon and glyph fills than
+            // one vector scene accepts. Keep the original drawing order.
+            for batch in paint.clipped_fills.chunks(crate::vector_render::MAX_VECTOR_FILL_JOBS) {
+                draw.context.paint_vector_paints(batch).map_err(drawing_error)?;
+            }
             self.draw_bin_children(&view, draw, &frame)?;
         } else if is_target(TREE_NATIVE_MAIN) {
             let clip = crate::vector_render::VectorClipRect::from_rect(frame.bounds)
@@ -8488,6 +8483,9 @@ const UNMEASURED: crate::widget_layout::WidgetAxisSize = crate::widget_layout::W
 };
 
 impl WidgetClass for TreeViewWidgetClass {
+    fn can_draw_directly(&self) -> bool {
+        true
+    }
     fn draw_checked(&self, draw: &crate::widget::WidgetDraw) -> Result<bool, WidgetClassError> {
         self.draw_frame(draw)
     }

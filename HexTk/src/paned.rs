@@ -58,7 +58,6 @@ const PANED_TOUCH_EXTRA_AREA: i32 = 50;
 const PANED_HANDLE_EXTRA_SIZE: i64 = 6;
 const PANED_HORIZONTAL_CURSOR: &str = "col-resize";
 const PANED_VERTICAL_CURSOR: &str = "row-resize";
-const PANED_OPPOSITE_EDGES: u32 = 2;
 const NATIVE_HANDLE_EVENTS: GdkEventMask = GdkEventMask::BUTTON_PRESS
     .union(GdkEventMask::BUTTON_RELEASE)
     .union(GdkEventMask::ENTER_NOTIFY)
@@ -353,6 +352,9 @@ struct PanedPointer {
 }
 
 impl WidgetClass for PanedWidgetClass {
+    fn can_draw_directly(&self) -> bool {
+        true
+    }
     fn realize(&self, _widget: &WidgetState) -> Result<(), WidgetNativeError> {
         let owner = self.owner()?;
         owner.realize_native()?;
@@ -2218,7 +2220,7 @@ impl Paned {
     fn own_insets(&self) -> Result<crate::css::CssInsets, PanedError> {
         let context = self.widget().get_style_context().map_err(paint_error)?;
         let style = context.capture().map_err(paint_error)?.computed();
-        crate::legacy_style::css_gadget_insets(style).map_err(paint_error)
+        crate::css_paint::css_gadget_insets(style).map_err(paint_error)
     }
 
     fn measure_context(&self) -> Result<PanedMeasureContext, PanedError> {
@@ -2245,7 +2247,7 @@ impl Paned {
     /// Handle gadget request on one axis: CSS minimum size plus margin, border and padding.
     fn handle_request(&self, axis: WidgetLayoutAxis) -> Result<u32, PanedError> {
         let style = self.handle_style().map_err(paint_error)?;
-        let insets = crate::legacy_style::css_gadget_insets(style.clone()).map_err(paint_error)?;
+        let insets = crate::css_paint::css_gadget_insets(style.clone()).map_err(paint_error)?;
         let size = match axis {
             WidgetLayoutAxis::Horizontal => i64::from(style.minimum_width) + insets.horizontal(),
             WidgetLayoutAxis::Vertical => i64::from(style.minimum_height) + insets.vertical(),
@@ -2454,38 +2456,13 @@ impl Paned {
             let style = self.handle_style().map_err(paint_error)?;
             paint_css_box(context, handle, style)?;
         }
+        // Each realized pane has a registered child window. Use its target
+        // and native origin when propagating the draw to windowless children.
         for slot in [PanedSlot::First, PanedSlot::Second] {
-            let Some(child) = self.child(slot) else {
-                continue;
-            };
-            if !child.widget.is_drawable() || child.widget.get_parent_window()?.is_some() {
-                continue;
+            if let Some(child) = self.child(slot) {
+                crate::container::propagate_bin_draw(&self.widget(), &child.object, context)
+                    .map_err(paint_error)?;
             }
-            let child_allocation = child.widget.allocation();
-            let area = PixelRect::new(
-                i64::from(child_allocation.x),
-                i64::from(child_allocation.y),
-                u32::try_from(child_allocation.width).unwrap_or(0),
-                u32::try_from(child_allocation.height).unwrap_or(0),
-            )
-            .map_err(paint_error)?;
-            let pane = PixelRect::new(
-                i64::from(allocation.x),
-                i64::from(allocation.y),
-                u32::try_from(allocation.width).unwrap_or(0),
-                u32::try_from(allocation.height).unwrap_or(0),
-            )
-            .map_err(paint_error)?;
-            let Some(clip) = context
-                .clip
-                .intersection(area)
-                .and_then(|clip| clip.intersection(pane))
-            else {
-                continue;
-            };
-            let mut child_context = context.clone();
-            child_context.clip = clip;
-            child.widget.draw(&child_context)?;
         }
         Ok(())
     }
@@ -2746,7 +2723,6 @@ fn paint_css_box(
     bounds: PixelRect,
     style: CssComputedStyle,
 ) -> Result<(), PanedError> {
-    use crate::vector_render::{VectorPaint, VectorPaintFill};
     let margin = style.margin;
     let width = u32::try_from((i64::from(bounds.width()) - margin.horizontal()).max(0))
         .map_err(paint_error)?;
@@ -2762,41 +2738,7 @@ fn paint_css_box(
         height,
     )
     .map_err(paint_error)?;
-    if area.intersection(context.clip).is_none() {
-        return Ok(());
-    }
-    let clip =
-        crate::vector_render::VectorClipRect::from_rect(context.clip).map_err(paint_error)?;
-    let flatten = crate::vector_path::FlattenOptions::default();
-    let mut paints = style
-        .background_fills(area, Some(clip))
-        .map_err(paint_error)?;
-    let mut add = |rectangle: PixelRect, paint: VectorPaint| -> Result<(), PanedError> {
-        let fill = crate::widget_paint::rectangle_fill(rectangle, style.background, flatten)
-            .map_err(paint_error)?;
-        let mut fill = VectorPaintFill::from(fill);
-        fill.paint = paint;
-        paints.push(fill.with_clip(clip));
-        Ok(())
-    };
-    let border = style
-        .border_width
-        .min(width / PANED_OPPOSITE_EDGES)
-        .min(height / PANED_OPPOSITE_EDGES);
-    if border != 0 {
-        let edge = i64::from(border);
-        let side = height - border * PANED_OPPOSITE_EDGES;
-        for (x, y, w, h) in [
-            (area.x(), area.y(), width, border),
-            (area.x(), area.bottom() - edge, width, border),
-            (area.x(), area.y() + edge, border, side),
-            (area.right() - edge, area.y() + edge, border, side),
-        ] {
-            let rectangle = PixelRect::new(x, y, w, h).map_err(paint_error)?;
-            add(rectangle, VectorPaint::Solid(style.border))?;
-        }
-    }
-    context.paint_vector_paints(&paints).map_err(paint_error)
+    crate::css_paint::paint_css_box(&style, context, area).map_err(paint_error)
 }
 
 fn paint_error(error: impl fmt::Display) -> PanedError {

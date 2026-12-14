@@ -833,6 +833,13 @@ impl crate::widget::WidgetClass for TextViewWidgetClass {
         view.record(result);
         drawn
     }
+
+    fn scroll_event(&self, event: &crate::widget::WidgetEvent) -> bool {
+        let Some(view) = self.0.borrow().upgrade() else {
+            return false;
+        };
+        view.handle_standalone_scroll(&event.event)
+    }
 }
 
 struct TextViewSelectionClipboard {
@@ -947,7 +954,13 @@ struct Inner {
     /// The text window's last allocated size: GTK starts it at 200x200 and keeps it while the
     /// widget is unallocated (never allocated, or unparented).
     viewport_only: Cell<bool>,
+    // Advances when buffer text, tags or embedded content change. Mark and
+    // selection moves are compared directly, so the caret can move without relayout.
+    layout_epoch: Cell<u64>,
+    paragraph_cache: RefCell<ParagraphCache>,
     last_frame: RefCell<Option<TextFrame>>,
+    // One pending frame tick that damages the rows an edit or caret move changed.
+    rows_tick: Cell<bool>,
     text_window_size: Cell<(i32, i32)>,
     /// GTK's first validation sized the adjustments (from the text window, 200x200 before any
     /// allocation); an allocation does it too.
@@ -1204,7 +1217,10 @@ impl TextView {
             clipboard_completed: Signal::new(),
             lifecycle_handler: Cell::new(None),
             viewport_only: Cell::new(false),
+            layout_epoch: Cell::new(0),
+            paragraph_cache: RefCell::default(),
             last_frame: RefCell::new(None),
+            rows_tick: Cell::new(false),
             text_window_size: Cell::new((TEXT_WINDOW_INITIAL_SIZE, TEXT_WINDOW_INITIAL_SIZE)),
             first_validated: Cell::new(false),
             blink: RefCell::new(None),
@@ -1698,14 +1714,28 @@ impl TextView {
         });
         let content = self.0.content_size.get()[axis_slot(axis)];
         let adjustment = self.adjustment(axis);
+        let old = adjustment.snapshot();
+        let new = crate::adjustment::AdjustmentSnapshot {
+            lower: 0.0,
+            upper: screen.max(content),
+            step_increment: screen * crate::viewport::VIEWPORT_STEP_FRACTION,
+            page_increment: screen * crate::viewport::VIEWPORT_PAGE_FRACTION,
+            page_size: screen,
+            ..old
+        };
+        // Like GTK, signal only a range that changed. Configure always
+        // signals, and each signal lays the scrollbars out again.
+        if new == old && old.value == old.clamped_value(old.value) {
+            return Ok(());
+        }
         adjustment
             .configure(
-                adjustment.get_value(),
-                0.0,
-                screen.max(content),
-                screen * crate::viewport::VIEWPORT_STEP_FRACTION,
-                screen * crate::viewport::VIEWPORT_PAGE_FRACTION,
-                screen,
+                new.value,
+                new.lower,
+                new.upper,
+                new.step_increment,
+                new.page_increment,
+                new.page_size,
             )
             .map_err(source)
     }
@@ -1753,6 +1783,8 @@ impl TextView {
     }
 
     fn invalidate_layout(&self) {
+        self.0.layout_epoch.set(self.0.layout_epoch.get() + 1);
+        *self.0.paragraph_cache.borrow_mut() = ParagraphCache::default();
         self.0.last_frame.take();
         drop(self.0.styled_layout.take());
     }
@@ -1784,9 +1816,9 @@ impl TextView {
         self.cancel_pending_scroll();
         let binding = buffer.map(|buffer| {
             let weak = self.downgrade();
-            let handler = buffer.connect_committed(move |_| {
+            let handler = buffer.connect_committed(move |change| {
                 if let Some(view) = weak.upgrade() {
-                    view.record(view.synchronize());
+                    view.record(view.buffer_committed(change));
                 }
             });
             BufferBinding { buffer, handler }
@@ -1813,6 +1845,44 @@ impl TextView {
         if let Some(pending) = pending {
             pending.release();
         }
+    }
+
+    // A viewport-sized view never changes its size request with its buffer, so
+    // an edit needs a new layout and a repaint, not a relayout of the window.
+    // Marks that are not drawn (such as the private scroll mark) change nothing.
+    fn buffer_committed(
+        &self,
+        change: &crate::text_buffer::TextBufferChange,
+    ) -> Result<(), TextViewError> {
+        use crate::text_buffer::TextBufferChangeKind as Kind;
+        if !self.0.viewport_only.get() || !self.0.children.borrow().is_empty() {
+            return self.synchronize();
+        }
+        let drawn = |mark: &crate::text_buffer::TextMarkSnapshot| {
+            mark.visible
+                || mark.handle == change.after.insert_mark()
+                || mark.handle == change.after.selection_bound_mark()
+        };
+        match &change.kind {
+            Kind::ModifiedChanged => return Ok(()),
+            Kind::MarkCreated(mark) | Kind::MarkDeleted(mark) if !drawn(mark) => return Ok(()),
+            Kind::MarkMoved { before, after } if !drawn(before) && !drawn(after) => {
+                return Ok(());
+            }
+            Kind::MarkCreated(_)
+            | Kind::MarkDeleted(_)
+            | Kind::MarkMoved { .. }
+            | Kind::MarkVisibilityChanged(_)
+            | Kind::SelectionChanged => {}
+            _ => self.0.layout_epoch.set(self.0.layout_epoch.get() + 1),
+        }
+        self.queue_rows_draw()?;
+        self.refresh_cursor_blink()?;
+        self.0
+            .cursor
+            .widget()
+            .set_visible(self.cursor_phase_visible())?;
+        Ok(())
     }
 
     fn synchronize(&self) -> Result<(), TextViewError> {
@@ -2556,6 +2626,52 @@ impl TextView {
         self.0.actions[&action].stop()
     }
 
+    /// Intercepts paste actions (`Ctrl+V`, `Shift+Insert`, context-menu Paste, or
+    /// programmatic `PasteClipboard`) before the default text paste runs. Returning
+    /// `true` consumes the action; returning `false` falls through to default text paste.
+    pub fn connect_before_paste_clipboard(
+        &self,
+        callback: impl Fn(&TextView) -> bool + 'static,
+    ) -> HandlerId {
+        self.connect_action(TextViewAction::PasteClipboard, move |request| {
+            if callback(&request.view) {
+                request
+                    .view
+                    .stop_action_emission(TextViewAction::PasteClipboard);
+            }
+        })
+    }
+
+    /// Intercepts copy actions (`Ctrl+C`, `Ctrl+Insert`, context-menu Copy) before
+    /// the default text copy runs. Returning `true` consumes the action.
+    pub fn connect_before_copy_clipboard(
+        &self,
+        callback: impl Fn(&TextView) -> bool + 'static,
+    ) -> HandlerId {
+        self.connect_action(TextViewAction::CopyClipboard, move |request| {
+            if callback(&request.view) {
+                request
+                    .view
+                    .stop_action_emission(TextViewAction::CopyClipboard);
+            }
+        })
+    }
+
+    /// Intercepts cut actions (`Ctrl+X`, `Shift+Delete`, context-menu Cut) before
+    /// the default text cut runs. Returning `true` consumes the action.
+    pub fn connect_before_cut_clipboard(
+        &self,
+        callback: impl Fn(&TextView) -> bool + 'static,
+    ) -> HandlerId {
+        self.connect_action(TextViewAction::CutClipboard, move |request| {
+            if callback(&request.view) {
+                request
+                    .view
+                    .stop_action_emission(TextViewAction::CutClipboard);
+            }
+        })
+    }
+
     pub fn connect_preedit_changed(&self, callback: impl Fn(&String) + 'static) -> HandlerId {
         self.0.preedit_changed.connect(callback)
     }
@@ -2621,6 +2737,8 @@ pub struct TextViewRenderServices {
     pub coverage: crate::vector_render::VectorCoverage,
     /// Glyph hinting and antialiasing from the screen's font options; unhinted without a screen.
     pub raster: crate::text_run::GlyphRasterOptions,
+    // The font these services were derived from, when the view derived them.
+    derived_font: Option<(TextFontDescription, usize)>,
 }
 
 impl TextViewRenderServices {
@@ -2653,6 +2771,7 @@ impl TextViewRenderServices {
             flatten,
             coverage,
             raster: crate::text_run::GlyphRasterOptions::default(),
+            derived_font: None,
         };
         services.validate()?;
         Ok(services)
@@ -2765,11 +2884,13 @@ impl TextViewRenderServices {
 
 // Source positions are original scalar offsets; visual_order is the original
 // shaped-part order within one display line, independent of its ink/pen extents.
+#[derive(Clone)]
 pub struct TextViewLayoutSpan {
     pub source: crate::editable::TextSelection,
     pub visual_order: usize,
-    pub values: TextAttributesValues,
-    pub layout: ShapedTextLayout,
+    // Shared with the paragraph cache: an unchanged line is shaped only once.
+    pub values: Rc<TextAttributesValues>,
+    pub layout: Rc<ShapedTextLayout>,
 }
 
 // Logical advance may run backwards; x/width retain the nonnegative pen-span
@@ -2802,6 +2923,7 @@ pub struct TextViewClusterBox {
     pub right_to_left: bool,
 }
 
+#[derive(Clone)]
 struct TextViewObjectSpan {
     source: crate::editable::TextSelection,
     visual_order: usize,
@@ -2817,7 +2939,16 @@ pub struct TextViewStyledLayout {
     viewport: (f64, f64, f64),
     paragraphs: Rc<Vec<StyledParagraphRange>>,
     buffer: TextBuffer,
-    buffer_revision: u64,
+    text_generation: u64,
+    epoch: u64,
+    selection: crate::editable::TextSelection,
+    cursor_paragraph: usize,
+    // Paragraphs shaped in full; fixed-height rows outside it are placeholders.
+    shaped: std::ops::Range<usize>,
+    // No right-to-left content or input: a neutral line reads the same with or without the caret.
+    caret_neutral: bool,
+    // The cached rows each shaped paragraph was built from, in paragraph order.
+    row_tokens: Vec<(usize, Rc<ParagraphRows>)>,
     tag_table: Rc<crate::text_tag::TextTagTableSnapshot>,
     widget_direction: crate::widget_layout::WidgetLayoutDirection,
     pub width: f64,
@@ -2861,10 +2992,31 @@ fn nearest(value: f64, start: f64, extent: f64) -> f64 {
 
 impl TextViewStyledLayout {
     fn is_current(&self, view: &TextView) -> bool {
-        self.buffer.same_buffer(&view.get_buffer())
-            && self.buffer.revision() == self.buffer_revision
-            && Rc::ptr_eq(&self.tag_table, &self.buffer.tag_table().snapshot())
-            && view.widget().direction() == self.widget_direction
+        if !self.buffer.same_buffer(&view.get_buffer())
+            || self.epoch != view.0.layout_epoch.get()
+            || view.widget().direction() != self.widget_direction
+            || !Rc::ptr_eq(&self.tag_table, &self.buffer.tag_table().snapshot())
+        {
+            return false;
+        }
+        let image = self.buffer.snapshot();
+        // An empty selection cuts no run wherever it is.
+        let selection = image.selection_bounds();
+        if image.text_generation() != self.text_generation
+            || (selection != self.selection && !(selection.is_empty() && self.selection.is_empty()))
+        {
+            return false;
+        }
+        // The caret line is always shaped in full and, when it has no strong
+        // direction, follows the keyboard. Moving the caret keeps the frame
+        // when neither can change a row.
+        image
+            .iter_at_mark(image.insert_mark())
+            .and_then(|iter| iter.get_line(&image))
+            .is_ok_and(|line| {
+                line == self.cursor_paragraph
+                    || (self.caret_neutral && self.shaped.contains(&line))
+            })
     }
 
     fn offset_iter(&self, offset: usize) -> Result<TextIter, TextViewError> {
@@ -3159,8 +3311,8 @@ impl TextViewStyledLayout {
 
     fn display_line_index(&self, offset: usize) -> Result<usize, TextViewError> {
         self.lines
-            .iter()
-            .rposition(|line| line.source.start <= offset)
+            .partition_point(|line| line.source.start <= offset)
+            .checked_sub(1)
             .ok_or(TextViewError::InvalidValue)
     }
 }
@@ -3545,7 +3697,10 @@ impl TextView {
         let widget = self.widget();
         let window = crate::container::realize_own_window(
             &widget,
-            GdkEventMask::VISIBILITY_NOTIFY.union(GdkEventMask::EXPOSURE),
+            GdkEventMask::VISIBILITY_NOTIFY
+                .union(GdkEventMask::EXPOSURE)
+                .union(GdkEventMask::SCROLL)
+                .union(GdkEventMask::SMOOTH_SCROLL),
         )?;
         let created = TEXT_VIEW_NATIVE_KINDS
             .into_iter()
@@ -3588,6 +3743,7 @@ impl TextView {
         let local = GdkRectangle { x: 0, y: 0, ..area };
         let events = GdkEventMask::EXPOSURE
             .union(GdkEventMask::SCROLL)
+            .union(GdkEventMask::SMOOTH_SCROLL)
             .union(GdkEventMask::KEY_PRESS)
             .union(GdkEventMask::BUTTON_PRESS)
             .union(GdkEventMask::BUTTON_RELEASE)
@@ -3652,6 +3808,62 @@ impl TextView {
             }
         }
         Ok(())
+    }
+
+    fn has_scrolled_window_ancestor(&self) -> bool {
+        self.widget().has_ancestor_type("GtkScrolledWindow")
+    }
+
+    // Fallback mouse wheel / smooth scrolling for TextViews not wrapped in a ScrolledWindow.
+    fn handle_standalone_scroll(&self, event: &crate::gdk_event::GdkEvent) -> bool {
+        use crate::gdk_event::GdkScrollDirection as Direction;
+        if self.has_scrolled_window_ancestor() {
+            return false;
+        }
+        let shifted = event.get_state().unwrap_or(0) & 1 != 0;
+        let (dx, dy) = if let Some(delta) = event.get_scroll_deltas() {
+            if shifted {
+                (delta.y, delta.x)
+            } else {
+                (delta.x, delta.y)
+            }
+        } else if let Some(direction) = event.get_scroll_direction() {
+            let (raw_x, raw_y) = match direction {
+                Direction::Up => (0.0, -1.0),
+                Direction::Down => (0.0, 1.0),
+                Direction::Left => (-1.0, 0.0),
+                Direction::Right => (1.0, 0.0),
+                Direction::Smooth => (0.0, 0.0),
+            };
+            if shifted {
+                (raw_y, raw_x)
+            } else {
+                (raw_x, raw_y)
+            }
+        } else {
+            return false;
+        };
+        let mut handled = false;
+        for (delta, adjustment) in [(dx, self.get_hadjustment()), (dy, self.get_vadjustment())] {
+            if delta == 0.0 || !delta.is_finite() {
+                continue;
+            }
+            let snap = adjustment.snapshot();
+            let high = (snap.upper - snap.page_size).max(snap.lower);
+            if high <= snap.lower + 0.5 {
+                continue;
+            }
+            let step = if snap.step_increment > 0.0 {
+                snap.step_increment * 3.0
+            } else {
+                (snap.page_size.powf(2.0 / 3.0)).clamp(24.0, 120.0)
+            };
+            let target = (snap.value + delta * step).clamp(snap.lower, high);
+            if (target - snap.value).abs() > f64::EPSILON && adjustment.set_value(target).is_ok() {
+                handled = true;
+            }
+        }
+        handled
     }
 
     // GTK map: visible children first, then the widget window; text windows show at realize.
@@ -3895,18 +4107,18 @@ fn styled_paragraph_ranges(
     let mut paragraphs = Vec::with_capacity(image.line_count());
     let mut previous = None;
     let bytes = image.byte_offsets();
-    for line in 0..image.line_count() {
-        let start = image.iter_at_line(line).offset();
-        let end = image.iter_at_line_offset(line, usize::MAX).offset();
+    if image.text().contains('\0') {
+        return Err(TextViewError::Source(
+            "NUL-containing GTK paragraph direction segments are unfinished".to_owned(),
+        ));
+    }
+    for (start, end) in image.paragraph_bounds() {
         let paragraph = &image.text()[bytes[start]..bytes[end]];
-        if paragraph.contains('\0') {
-            return Err(TextViewError::Source(
-                "NUL-containing GTK paragraph direction segments are unfinished".to_owned(),
-            ));
-        }
         let strong =
             paragraph
                 .chars()
+                // ASCII letters are left-to-right; no other ASCII character is strong.
+                .filter(|character| !character.is_ascii() || character.is_ascii_alphabetic())
                 .find_map(|character| match crate::text_bidi::bidi_class(character) {
                     BidiClass::L | BidiClass::Lre | BidiClass::Lro => {
                         Some(TextBidiDirection::LeftToRight)
@@ -3936,6 +4148,103 @@ fn styled_paragraph_ranges(
         }
     }
     Ok(paragraphs)
+}
+
+// Everything that decides how one paragraph is shaped and where its rows land.
+#[derive(PartialEq)]
+struct ParagraphKey {
+    text: Box<str>,
+    runs: Vec<crate::text_buffer::TextAttributeRun>,
+    values: TextAttributesValues,
+    // Selection boundaries split a run so its two halves can be painted apart.
+    cuts: [Option<usize>; 2],
+    right_to_left: bool,
+    y: u64,
+    width: u64,
+}
+
+// Finished rows of one paragraph with source offsets relative to its start.
+struct ParagraphRows {
+    key: ParagraphKey,
+    lines: Vec<TextViewDisplayLine>,
+    spans: Vec<TextViewLayoutSpan>,
+    clusters: Vec<TextViewClusterBox>,
+    tab_spans: Vec<TextViewObjectSpan>,
+    next_y: f64,
+    extent: f64,
+}
+
+// The view-wide inputs of shaping. A different font, size or default
+// attribute starts the cache over.
+#[derive(PartialEq)]
+struct ParagraphCacheScope {
+    font: Option<(TextFontDescription, usize)>,
+    services: usize,
+    options: ShapedTextLayoutOptions,
+    script: [u8; 4],
+    dpi: u64,
+    keyboard: crate::text_run::TextShapeDirection,
+    raster: crate::text_run::GlyphRasterOptions,
+    base: TextAttributesValues,
+    widget_direction: crate::widget_layout::WidgetLayoutDirection,
+}
+
+#[derive(Default)]
+struct ParagraphCache {
+    scope: Option<ParagraphCacheScope>,
+    rows: std::collections::HashMap<u64, Rc<ParagraphRows>>,
+    // Rows by paragraph number while text, tags and width stay as they are:
+    // scrolling and caret moves then skip collecting each paragraph's styles.
+    settled_for: Option<(u64, u64, u64)>,
+    settled: std::collections::HashMap<usize, SettledRows>,
+}
+
+struct SettledRows {
+    rows: Rc<ParagraphRows>,
+    cursor: bool,
+}
+
+impl ParagraphRows {
+    // Rows of a paragraph that starts at buffer offset start.
+    fn append(&self, out: &mut StyledOutput, start: usize, paragraph: usize) {
+        let rebase = |source: crate::editable::TextSelection| crate::editable::TextSelection {
+            start: source.start + start,
+            end: source.end + start,
+        };
+        let first = out.lines.len();
+        out.lines.extend(self.lines.iter().map(|line| TextViewDisplayLine {
+            source: rebase(line.source),
+            paragraph,
+            ..line.clone()
+        }));
+        out.spans.extend(self.spans.iter().map(|span| TextViewLayoutSpan {
+            source: rebase(span.source),
+            ..span.clone()
+        }));
+        out.clusters.extend(self.clusters.iter().map(|cluster| TextViewClusterBox {
+            source: rebase(cluster.source),
+            line: cluster.line + first,
+            ..cluster.clone()
+        }));
+        out.tab_spans.extend(self.tab_spans.iter().map(|span| TextViewObjectSpan {
+            source: rebase(span.source),
+            ..span.clone()
+        }));
+    }
+}
+
+// A few screens of rows. Past that the oldest frames are not worth keeping.
+const PARAGRAPH_CACHE_LIMIT: usize = 4096;
+
+impl ParagraphKey {
+    fn slot(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.text.hash(&mut hasher);
+        self.y.hash(&mut hasher);
+        self.width.hash(&mut hasher);
+        hasher.finish()
+    }
 }
 
 struct StyledPart {
@@ -4115,12 +4424,13 @@ impl TextView {
         let map = widget
             .effective_font_map()?
             .ok_or_else(|| missing("font map"))?;
-        widget.ensure_computed_style().map_err(source)?;
+        widget.prepare_style_for_request().map_err(source)?;
         let context = widget.get_style_context().map_err(source)?;
-        let base = context
-            .get_font_for_render(context.get_state())
-            .map_err(source)?
-            .ok_or_else(|| missing("font description"))?;
+        // Resolving the font captures the view's style on the way; use that capture.
+        let (base, capture) = context
+            .font_and_capture(context.get_state(), true)
+            .map_err(source)?;
+        let base = base.ok_or_else(|| missing("font description"))?;
         let dpi = crate::gdk_desktop::DEFAULT_SCREEN_FONT_DPI;
         let font_size = f64::from(base.size) / f64::from(crate::text_attributes::TEXT_FONT_SCALE)
             * if base.absolute_size {
@@ -4130,10 +4440,7 @@ impl TextView {
             };
         let flags = crate::widget_path::WidgetPathState::from_bits(widget.get_state_flags().bits())
             .map_err(|_| TextViewError::InvalidValue)?;
-        let text = context
-            .capture()
-            .and_then(|capture| capture.child("text", &[], flags))
-            .map_err(source)?;
+        let text = capture.child("text", &[], flags).map_err(source)?;
         let foreground = text.computed().color;
         let selection = text
             .child("selection", &[], flags)
@@ -4154,7 +4461,8 @@ impl TextView {
         options.missing_glyphs = shared.missing_glyphs;
         let decorations = crate::text_attributes::TextDecorationMetrics::pango_fallback(font_size)
             .map_err(source)?;
-        TextViewRenderServices::new(
+        let derived_font = Some((base.clone(), map.identity()));
+        let mut services = TextViewRenderServices::new(
             Rc::new(crate::font_chooser::FontMapTextProvider { map, base }),
             Rc::new(crate::renderer::Renderer::software()),
             options,
@@ -4166,7 +4474,9 @@ impl TextView {
             decorations,
             shared.flatten,
             crate::vector_render::VectorCoverage::FourSamples,
-        )
+        )?;
+        services.derived_font = derived_font;
+        Ok(services)
     }
 
     /// Lay out the buffer at this width for hit testing and painting.
@@ -4200,13 +4510,20 @@ impl TextView {
         // Line boundaries and bidi direction belong to the buffer revision.
         // A new strip of the same document only needs fresh glyph positions.
         let previous = self.layout_snapshot().ok();
-        if let Some(layout) = previous.as_ref().filter(|_| self.0.viewport_only.get()) {
+        if let Some(layout) = previous.as_ref() {
             let (old_width, old_top, old_bottom) = layout.viewport;
             if old_width == width && (!fixed_rows || (old_top <= top && bottom <= old_bottom)) {
                 return Ok(layout.clone());
             }
         }
         let services = services.map_or_else(|| self.render_services(), Ok)?;
+        // Services the caller set explicitly are identified by their allocation,
+        // which the view keeps alive for as long as they are in use.
+        let services_identity = if services.derived_font.is_some() {
+            0
+        } else {
+            Rc::as_ptr(&services) as usize
+        };
         let services = services.as_ref();
         let widget_direction = self.widget().direction();
         let buffer = self.get_buffer();
@@ -4223,7 +4540,19 @@ impl TextView {
                 .map(|(values, _)| values)
                 .map_err(source)
         };
-        let paragraphs = match previous.filter(|layout| layout.is_current(self)) {
+        // Paragraph boundaries follow the text alone, whatever else went stale.
+        let known = self.0.styled_layout.borrow().clone().filter(|layout| {
+            layout.buffer.same_buffer(&buffer) && layout.text_generation == image.text_generation()
+        });
+        drop(previous);
+        // Rows scrolled out of view still count toward the width, as in GTK.
+        // Otherwise the horizontal scrollbar comes and goes with the rows on
+        // screen, and each change lays the whole window out again.
+        let seen_width = known
+            .as_ref()
+            .filter(|layout| fixed_rows && layout.epoch == self.0.layout_epoch.get())
+            .map_or(0.0, |layout| layout.width);
+        let paragraphs = match known {
             Some(layout) => layout.paragraphs.clone(),
             None => Rc::new(styled_paragraph_ranges(&image)?),
         };
@@ -4237,14 +4566,49 @@ impl TextView {
             .get_line(&image)
             .map_err(source)?;
         let mut y = 0.0;
-        let mut maximum_width = 0.0_f64;
+        let mut maximum_width = seen_width;
+        let mut shaped = if fixed_rows { 0..0 } else { 0..paragraphs.len() };
+        {
+            let scope = ParagraphCacheScope {
+                font: services.derived_font.clone(),
+                services: services_identity,
+                options: services.options,
+                script: services.script,
+                dpi: services.dpi.to_bits(),
+                keyboard: services.keyboard_direction,
+                raster: services.raster,
+                base: base.clone(),
+                widget_direction,
+            };
+            let mut cache = self.0.paragraph_cache.borrow_mut();
+            if cache.scope.as_ref() != Some(&scope) || cache.rows.len() > PARAGRAPH_CACHE_LIMIT {
+                cache.rows.clear();
+                cache.settled.clear();
+                cache.scope = Some(scope);
+            }
+            let settled_for = (
+                image.text_generation(),
+                self.0.layout_epoch.get(),
+                width.to_bits(),
+            );
+            if cache.settled_for != Some(settled_for) {
+                cache.settled.clear();
+                cache.settled_for = Some(settled_for);
+            }
+        }
+        let mut row_tokens = Vec::new();
         for (paragraph, range) in paragraphs.iter().enumerate() {
             let (start, end) = (range.start, range.end);
-            if fixed_rows
+            let placeholder = fixed_rows
                 && paragraph > 0
-                && paragraph != cursor_paragraph
-                && (y + out.lines[0].height * 2.0 < top || y > bottom + out.lines[0].height)
-            {
+                && (y + out.lines[0].height * 2.0 < top || y > bottom + out.lines[0].height);
+            if fixed_rows && paragraph > 0 && !placeholder {
+                if shaped.is_empty() {
+                    shaped.start = paragraph;
+                }
+                shaped.end = paragraph + 1;
+            }
+            if placeholder && paragraph != cursor_paragraph {
                 let mut row = out.lines[0].clone();
                 row.source = crate::editable::TextSelection { start, end };
                 row.paragraph = paragraph;
@@ -4255,6 +4619,29 @@ impl TextView {
                 row.background = None;
                 y += row.height;
                 out.lines.push(row);
+                continue;
+            }
+            // An empty selection paints nothing, so it splits no run.
+            let cuts = [selection.start, selection.end].map(|cut| {
+                (!selection.is_empty() && start < cut && cut < end).then(|| cut - start)
+            });
+            let settled = self
+                .0
+                .paragraph_cache
+                .borrow()
+                .settled
+                .get(&paragraph)
+                .filter(|known| {
+                    known.cursor == (paragraph == cursor_paragraph)
+                        && known.rows.key.y == y.to_bits()
+                        && known.rows.key.cuts == cuts
+                })
+                .map(|known| known.rows.clone());
+            if let Some(rows) = settled {
+                rows.append(&mut out, start, paragraph);
+                y = rows.next_y;
+                maximum_width = maximum_width.max(rows.extent);
+                row_tokens.push((paragraph, rows));
                 continue;
             }
             let attributes = image
@@ -4290,6 +4677,53 @@ impl TextView {
                 |direction| direction == crate::text_bidi::TextBidiDirection::RightToLeft,
             );
             let paragraph_text = &text[bytes[start]..bytes[end]];
+            // An unchanged paragraph at an unchanged place keeps its rows. Only
+            // absolute positions in the buffer and the row list differ.
+            let first_object = objects.partition_point(|slot| slot.offset < start);
+            let cacheable = objects.get(first_object).is_none_or(|slot| slot.offset >= end);
+            let key = cacheable.then(|| ParagraphKey {
+                text: paragraph_text.into(),
+                runs: attributes
+                    .iter()
+                    .map(|run| crate::text_buffer::TextAttributeRun {
+                        range: crate::editable::TextSelection {
+                            start: run.range.start.saturating_sub(start),
+                            end: run.range.end.saturating_sub(start),
+                        },
+                        values: run.values.clone(),
+                    })
+                    .collect(),
+                values: paragraph_values.clone(),
+                cuts,
+                right_to_left: paragraph_rtl,
+                y: (y - f64::from(paragraph_values.pixels_above_lines)).to_bits(),
+                width: width.to_bits(),
+            });
+            let slot = key.as_ref().map(ParagraphKey::slot);
+            let rows_before = [
+                out.lines.len(),
+                out.spans.len(),
+                out.clusters.len(),
+                out.tab_spans.len(),
+                out.embedded.len(),
+            ];
+            if let (Some(key), Some(slot)) = (&key, slot) {
+                let known = self.0.paragraph_cache.borrow().rows.get(&slot).cloned();
+                if let Some(rows) = known.filter(|rows| rows.key == *key) {
+                    rows.append(&mut out, start, paragraph);
+                    y = rows.next_y;
+                    maximum_width = maximum_width.max(rows.extent);
+                    self.0.paragraph_cache.borrow_mut().settled.insert(
+                        paragraph,
+                        SettledRows {
+                            rows: rows.clone(),
+                            cursor: paragraph == cursor_paragraph,
+                        },
+                    );
+                    row_tokens.push((paragraph, rows));
+                    continue;
+                }
+            }
             let bidi = crate::text_bidi::TextBidiParagraph::resolve(
                 paragraph_text,
                 Some(if paragraph_rtl {
@@ -4698,18 +5132,86 @@ impl TextView {
             )?;
             let last = out.lines.last().expect("paragraph line");
             y = line.y + last.height + f64::from(paragraph_values.pixels_below_lines);
-            maximum_width =
-                maximum_width.max(last.x + last.width + f64::from(paragraph_values.right_margin));
+            let extent = last.x + last.width + f64::from(paragraph_values.right_margin);
+            maximum_width = maximum_width.max(extent);
+            if let (Some(key), Some(slot)) = (key, slot)
+                && out.embedded.len() == rows_before[4]
+            {
+                let local = |source: crate::editable::TextSelection| {
+                    crate::editable::TextSelection {
+                        start: source.start - start,
+                        end: source.end - start,
+                    }
+                };
+                let rows = ParagraphRows {
+                    key,
+                    lines: out.lines[rows_before[0]..]
+                        .iter()
+                        .map(|line| TextViewDisplayLine {
+                            source: local(line.source),
+                            paragraph: 0,
+                            ..line.clone()
+                        })
+                        .collect(),
+                    spans: out.spans[rows_before[1]..]
+                        .iter()
+                        .map(|span| TextViewLayoutSpan {
+                            source: local(span.source),
+                            ..span.clone()
+                        })
+                        .collect(),
+                    clusters: out.clusters[rows_before[2]..]
+                        .iter()
+                        .map(|cluster| TextViewClusterBox {
+                            source: local(cluster.source),
+                            line: cluster.line - rows_before[0],
+                            ..cluster.clone()
+                        })
+                        .collect(),
+                    tab_spans: out.tab_spans[rows_before[3]..]
+                        .iter()
+                        .map(|span| TextViewObjectSpan {
+                            source: local(span.source),
+                            ..span.clone()
+                        })
+                        .collect(),
+                    next_y: y,
+                    extent,
+                };
+                let rows = Rc::new(rows);
+                let mut cache = self.0.paragraph_cache.borrow_mut();
+                cache.rows.insert(slot, rows.clone());
+                cache.settled.insert(
+                    paragraph,
+                    SettledRows {
+                        rows: rows.clone(),
+                        cursor: paragraph == cursor_paragraph,
+                    },
+                );
+                row_tokens.push((paragraph, rows));
+            }
         }
         maximum_width = out
             .lines
             .iter()
             .map(|line| line.x + line.width + line.margin_right)
             .fold(maximum_width, f64::max);
+        let caret_neutral = services.keyboard_direction
+            != crate::text_run::TextShapeDirection::RightToLeft
+            && widget_direction != crate::widget_layout::WidgetLayoutDirection::RightToLeft
+            && !paragraphs.iter().any(|range| {
+                range.propagated == Some(crate::text_bidi::TextBidiDirection::RightToLeft)
+            });
         let layout = Rc::new(TextViewStyledLayout {
             viewport: (width, top, bottom),
             paragraphs,
-            buffer_revision: image.revision(),
+            text_generation: image.text_generation(),
+            epoch: self.0.layout_epoch.get(),
+            selection,
+            cursor_paragraph,
+            shaped,
+            caret_neutral,
+            row_tokens,
             buffer,
             tag_table,
             widget_direction,
@@ -4722,6 +5224,22 @@ impl TextView {
             tab_spans: out.tab_spans,
         });
         self.0.styled_layout.replace(Some(layout.clone()));
+        // Edits no longer pass through a window allocation, so a frame covering
+        // the whole text window keeps the scroll range current itself.
+        if self.0.viewport_only.get()
+            && self.0.first_validated.get()
+            && first == 0
+            && i64::from(height) >= i64::from(self.0.text_window_size.get().1)
+        {
+            let margins = self.0.state.borrow().margins;
+            let content = [
+                layout.width + TEXT_VIEW_SPACE_FOR_CURSOR,
+                layout.height + f64::from(margins[0]) + f64::from(margins[1]),
+            ];
+            if self.0.content_size.get() != content {
+                self.update_adjustments(&layout)?;
+            }
+        }
         self.update_im_cursor_location(&layout)?;
         Ok(layout)
     }
@@ -5179,8 +5697,8 @@ impl TextView {
             out.spans.push(TextViewLayoutSpan {
                 source: part.source,
                 visual_order,
-                values: part.values,
-                layout,
+                values: Rc::new(part.values),
+                layout: Rc::new(layout),
             });
             pen += part.width;
         }
@@ -5473,7 +5991,7 @@ impl TextViewStyledLayout {
                     );
                 }
                 TextViewPaintContent::Glyphs(span) => {
-                    let mut values = span.values.clone();
+                    let mut values = TextAttributesValues::clone(&span.values);
                     values.underline = crate::text_attributes::TextUnderline::None;
                     values.paragraph_background = None;
                     if selection_covers(selection, span.source) {
@@ -5578,69 +6096,410 @@ impl TextViewStyledLayout {
 }
 
 // One viewport, shared with the image used for painting. Scrolling only
-// needs new glyphs where text enters the window.
+// needs new glyphs where text enters the window, and an edit or a caret
+// move only the rows that no longer show what they did.
 struct TextFrame {
     origin: (i32, i32),
-    revision: u64,
-    measurement: Option<u64>,
-    cursor: bool,
+    stamp: TextFrameStamp,
+    rows: Vec<TextFrameRow>,
     pixels: std::sync::Arc<crate::image::ImagePixels>,
 }
 
+// Everything outside the rows themselves that decides a pixel of the frame.
+#[derive(PartialEq)]
+struct TextFrameStamp {
+    x: i32,
+    scale: crate::scaling::ScaleFactor,
+    measurement: Option<u64>,
+    state: crate::widget::WidgetStateFlags,
+    focus: bool,
+    colors: [crate::color::ProfiledColor; 3],
+    font: Option<(TextFontDescription, usize)>,
+    services: usize,
+    options: ShapedTextLayoutOptions,
+    raster: crate::text_run::GlyphRasterOptions,
+}
+
+// What one paragraph showed: its shaped rows, the selected part and the carets on it.
+struct TextFrameRow {
+    y: f64,
+    end: f64,
+    rows: Rc<ParagraphRows>,
+    selection: Option<(usize, usize)>,
+    marks: u64,
+}
+
+impl TextFrameRow {
+    fn same(&self, other: &Self) -> bool {
+        self.y.to_bits() == other.y.to_bits()
+            && self.end.to_bits() == other.end.to_bits()
+            && Rc::ptr_eq(&self.rows, &other.rows)
+            && self.selection == other.selection
+            && self.marks == other.marks
+    }
+
+    // Pixel rows of a window of the given height whose top shows document row top.
+    fn band(&self, top: i32, height: u32) -> Option<(u32, u32)> {
+        let limit = f64::from(height);
+        let first = (self.y - f64::from(top)).floor().clamp(0.0, limit);
+        let last = (self.end - f64::from(top)).ceil().clamp(0.0, limit);
+        (first < last).then_some((first as u32, last as u32))
+    }
+}
+
+struct TextFrameUpdate {
+    pixels: std::sync::Arc<crate::image::ImagePixels>,
+    // Pixel rows that differ from the frame before; None when any row may.
+    changed: Option<Vec<(u32, u32)>>,
+    retained: bool,
+}
+
+// Sorted, merged pixel-row ranges as (first, count).
+fn merge_bands(mut bands: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    bands.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(bands.len());
+    for (first, last) in bands {
+        match merged.last_mut() {
+            Some(previous) if first <= previous.1 => previous.1 = previous.1.max(last),
+            _ => merged.push((first, last)),
+        }
+    }
+    for band in &mut merged {
+        band.1 -= band.0;
+    }
+    merged
+}
+
 impl TextView {
-    fn display_pixels(
+    // Brings the retained frame up to date and reports the pixel rows that
+    // changed since it was last current; None when every row may have.
+    fn refresh_frame(
         &self,
         width: u32,
         height: u32,
-    ) -> Result<crate::image::ImageSnapshot, TextViewError> {
-        use crate::image::{ImagePixels, ImageSnapshot};
+    ) -> Result<TextFrameUpdate, TextViewError> {
+        self.refresh_frame_scaled(
+            width,
+            height,
+            crate::scaling::ScaleFactor::default(),
+            width,
+            height,
+        )
+    }
+
+    fn refresh_frame_scaled(
+        &self,
+        width: u32,
+        height: u32,
+        scale: crate::scaling::ScaleFactor,
+        phys_width: u32,
+        phys_height: u32,
+    ) -> Result<TextFrameUpdate, TextViewError> {
+        use crate::image::ImagePixels;
         use std::sync::Arc;
-        let dimensions = crate::geometry::PixelDimensions::new(width, height).map_err(source)?;
+        let profile = crate::color::RgbProfile::Srgb;
+        let dimensions =
+            crate::geometry::PixelDimensions::new(phys_width, phys_height).map_err(source)?;
         let origin = self.scroll_origin();
-        let cursor = self.0.viewport_only.get() && self.cursor_phase_visible();
-        let revision = self.get_buffer().revision();
-        let measurement = self.widget().measurement_revision();
         let retain = self.0.viewport_only.get()
             && self.0.class.scrolls_with_text()
             && self.0.children.borrow().is_empty();
-        let previous = self.0.last_frame.take().filter(|frame| {
-            retain
-                && frame.pixels.dimensions() == dimensions
-                && frame.origin.0 == origin.0
-                && frame.origin.1 != origin.1
-                && frame.origin.1.abs_diff(origin.1) < height
-                && frame.revision == revision
-                && frame.measurement == measurement
-                && self.layout_snapshot().is_ok()
-                // Only the shared rows can contain stale caret pixels. The
-                // exposed strip already paints the current blink phase.
-                && (frame.cursor == cursor || self.cursor_outside(
-                    origin.1.max(frame.origin.1),
-                    height - frame.origin.1.abs_diff(origin.1),
-                ))
-        });
-        let surface = if let Some(frame) = previous {
-            let rows = frame.origin.1.abs_diff(origin.1);
-            let down = origin.1 > frame.origin.1;
-            let first = if down { height - rows } else { 0 };
-            let strip = self.render_rows(width, rows, first)?.into_surface();
-            let mut surface = frame.pixels.into_surface();
-            surface.scroll_rows(&strip, down);
-            surface
-        } else {
-            self.render_styled_viewport(width, height)?.into_surface()
+        let services = self.render_services()?;
+        self.refresh_cursor_blink()?;
+        if !retain {
+            self.0.last_frame.take();
+            let surface = self
+                .render_rows_scaled(width, height, 0, scale, phys_width, phys_height, services)?
+                .into_surface();
+            return Ok(TextFrameUpdate {
+                pixels: Arc::new(ImagePixels::new(surface, profile)),
+                changed: None,
+                retained: false,
+            });
+        }
+        let layout = self.layout_rows(f64::from(width), 0, height, Some(services.clone()))?;
+        let stamp = TextFrameStamp {
+            x: origin.0,
+            scale,
+            measurement: self.widget().measurement_revision(),
+            state: self.widget().get_state_flags(),
+            focus: self.widget().has_focus(),
+            colors: [
+                services.foreground,
+                services.selection_background,
+                services.selection_foreground,
+            ],
+            font: services.derived_font.clone(),
+            services: if services.derived_font.is_some() {
+                0
+            } else {
+                Rc::as_ptr(&services) as usize
+            },
+            options: services.options,
+            raster: services.raster,
         };
-        let pixels = Arc::new(ImagePixels::new(surface, crate::color::RgbProfile::Srgb));
-        if retain {
+        let rows = self.frame_rows(&layout, origin.1, height);
+        let previous = self.0.last_frame.take().filter(|frame| {
+            frame.pixels.dimensions() == dimensions
+                && frame.stamp == stamp
+                && frame.origin.1.abs_diff(origin.1) < height
+        });
+        let int_scale = (scale.denominator() == 1 && phys_height == height.saturating_mul(scale.numerator()))
+            .then_some(scale.numerator());
+        let mut reused = None;
+        if let (Some(frame), Some(rows)) = (previous, &rows) {
+            let moved = frame.origin.1.abs_diff(origin.1);
+            let mut bands = Vec::new();
+            // Rows the old picture never held.
+            if origin.1 > frame.origin.1 {
+                bands.push((height - moved, height));
+            } else if moved > 0 {
+                bands.push((0, moved));
+            }
+            let mut old = frame.rows.iter().peekable();
+            for row in rows {
+                while let Some(stale) = old.next_if(|old| old.y < row.y) {
+                    bands.extend(stale.band(origin.1, height).map(|(a, b)| (a, b)));
+                }
+                match old.next_if(|old| old.y.to_bits() == row.y.to_bits()) {
+                    Some(known) if known.same(row) => {}
+                    Some(known) => {
+                        bands.extend(known.band(origin.1, height));
+                        bands.extend(row.band(origin.1, height));
+                    }
+                    None => bands.extend(row.band(origin.1, height)),
+                }
+            }
+            for stale in old {
+                bands.extend(stale.band(origin.1, height));
+            }
+            let bands = merge_bands(bands);
+            let changed: u32 = bands.iter().map(|band| band.1).sum();
+            if changed == 0 {
+                reused = Some((frame.pixels, Some(bands)));
+            } else if let Some(factor) = int_scale {
+                if u64::from(changed) * 4 < u64::from(height) * 3 {
+                    let mut surface = frame.pixels.into_surface();
+                    let phys_moved = moved.saturating_mul(factor);
+                    if phys_moved > 0 {
+                        surface.shift_rows(phys_moved, origin.1 > frame.origin.1);
+                    }
+                    for &(first, count) in &bands {
+                        let p_first = first.saturating_mul(factor);
+                        let p_count = count.saturating_mul(factor);
+                        let strip = self
+                            .render_rows_scaled(
+                                width,
+                                count,
+                                first,
+                                scale,
+                                phys_width,
+                                p_count,
+                                services.clone(),
+                            )?
+                            .into_surface();
+                        surface.replace_rows(&strip, p_first);
+                    }
+                    reused = Some((
+                        Arc::new(ImagePixels::new(surface, profile)),
+                        (moved == 0).then_some(bands),
+                    ));
+                }
+            }
+        }
+        let (pixels, damage) = match reused {
+            Some(frame) => frame,
+            None => {
+                let surface = self
+                    .render_rows_scaled(
+                        width,
+                        height,
+                        0,
+                        scale,
+                        phys_width,
+                        phys_height,
+                        services,
+                    )?
+                    .into_surface();
+                (Arc::new(ImagePixels::new(surface, profile)), None)
+            }
+        };
+        let retained = rows.is_some();
+        if let Some(rows) = rows {
             self.0.last_frame.replace(Some(TextFrame {
                 origin,
-                revision,
-                measurement,
-                cursor,
+                stamp,
+                rows,
                 pixels: pixels.clone(),
             }));
         }
-        Ok(ImageSnapshot::from_pixels(pixels))
+        Ok(TextFrameUpdate {
+            pixels,
+            changed: damage,
+            retained,
+        })
+    }
+
+    // One entry per paragraph in the window, or None when a row of the window
+    // is not backed by cached rows and so cannot be told apart later.
+    fn frame_rows(
+        &self,
+        layout: &TextViewStyledLayout,
+        top: i32,
+        height: u32,
+    ) -> Option<Vec<TextFrameRow>> {
+        let (top, bottom) = (f64::from(top), f64::from(top) + f64::from(height));
+        let image = layout.buffer.snapshot();
+        let selection = image.selection_bounds();
+        let tokens = &layout.row_tokens;
+        let first = tokens.partition_point(|(_, rows)| rows.next_y <= top);
+        let mut rows = Vec::new();
+        let mut expected = None;
+        for (paragraph, token) in &tokens[first..] {
+            let y = f64::from_bits(token.key.y);
+            if y >= bottom {
+                break;
+            }
+            if expected.is_some_and(|expected| expected != *paragraph) {
+                return None;
+            }
+            expected = Some(*paragraph + 1);
+            let range = layout.paragraphs.get(*paragraph)?;
+            let start = selection.start.max(range.start);
+            let end = selection.end.min(range.end + 1);
+            rows.push(TextFrameRow {
+                y,
+                end: token.next_y,
+                rows: token.clone(),
+                selection: (start < end).then(|| (start - range.start, end - range.start)),
+                marks: 0,
+            });
+        }
+        // The window must be covered from its first row to its last, or to the
+        // ends of the document.
+        let leading = tokens.get(first).map(|(paragraph, _)| *paragraph);
+        match (rows.first(), leading) {
+            (Some(row), Some(paragraph)) if row.y <= top || paragraph == 0 => {}
+            (None, _) if layout.paragraphs.is_empty() => {}
+            _ => return None,
+        }
+        if rows.last().is_some_and(|row| row.end < bottom)
+            && expected.is_some_and(|next| next != layout.paragraphs.len())
+        {
+            return None;
+        }
+        let caret = self.cursor_phase_visible() && selection.is_empty() && self.widget().has_focus();
+        let first_paragraph = leading.unwrap_or(0);
+        for mark in image.marks().iter().filter(|mark| mark.visible) {
+            let insertion = mark.handle == image.insert_mark();
+            if insertion && !caret {
+                continue;
+            }
+            let paragraph = layout
+                .paragraphs
+                .partition_point(|range| range.start <= mark.offset)
+                .checked_sub(1)?;
+            let Some(row) = paragraph
+                .checked_sub(first_paragraph)
+                .and_then(|index| rows.get_mut(index))
+            else {
+                continue;
+            };
+            let position = (mark.offset - layout.paragraphs[paragraph].start) as u64;
+            row.marks = (row.marks ^ ((position << 1) | u64::from(insertion)).wrapping_add(1))
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+        Some(rows)
+    }
+
+    // Damages the rows that changed since the last frame, once per frame
+    // however many buffer changes one keystroke makes.
+    fn queue_rows_draw(&self) -> Result<(), TextViewError> {
+        if self.0.last_frame.borrow().is_none()
+            || !self.0.viewport_only.get()
+            || !self.0.children.borrow().is_empty()
+        {
+            return self.queue_text_draw();
+        }
+        if self.0.rows_tick.replace(true) {
+            return Ok(());
+        }
+        let weak = self.downgrade();
+        let added = self.widget().add_tick_callback(move |_| {
+            if let Some(view) = weak.upgrade().filter(|view| !view.widget().is_destroyed()) {
+                view.0.rows_tick.set(false);
+                let result = view.damage_changed_rows();
+                view.record(result);
+            }
+            false
+        });
+        if added.is_err() {
+            self.0.rows_tick.set(false);
+            return self.queue_text_draw();
+        }
+        Ok(())
+    }
+
+    fn damage_changed_rows(&self) -> Result<(), TextViewError> {
+        let size = self.0.display.allocation();
+        let bin = self
+            .get_window(TextViewWindowType::Text)
+            .filter(|bin| bin.get_scale_factor().denominator() == 1);
+        let (Some(bin), Ok(width), Ok(height)) = (
+            bin,
+            u32::try_from(size.width),
+            u32::try_from(size.height),
+        ) else {
+            return self.queue_text_draw();
+        };
+        if width == 0 || height == 0 {
+            return self.queue_text_draw();
+        }
+        let scale = bin.get_scale_factor();
+        let factor = scale.numerator();
+        let changed = self
+            .refresh_frame_scaled(
+                width,
+                height,
+                scale,
+                width.saturating_mul(factor),
+                height.saturating_mul(factor),
+            )?
+            .changed;
+        // A caret move no longer builds a layout, which used to do this.
+        if let Ok(layout) = self.layout_snapshot() {
+            self.update_im_cursor_location(&layout)?;
+        }
+        match changed {
+            Some(bands) => self.damage_rows(&bin, &bands),
+            None => self.queue_text_draw(),
+        }
+    }
+
+    fn damage_rows(
+        &self,
+        bin: &crate::gdk_window::GdkWindow,
+        bands: &[(u32, u32)],
+    ) -> Result<(), TextViewError> {
+        if bands.is_empty() {
+            return Ok(());
+        }
+        let scale = bin.get_scale_factor();
+        if scale.denominator() != 1 {
+            return self.queue_text_draw();
+        }
+        let factor = scale.numerator();
+        for &(first, count) in bands {
+            if !bin
+                .invalidate_backing_rows(first.saturating_mul(factor), count.saturating_mul(factor))
+                .map_err(source)?
+            {
+                return self.queue_text_draw();
+            }
+        }
+        Ok(self
+            .widget()
+            .request_widget_phase(crate::frame_pacing::GdkFramePhase::Paint)?)
     }
 
     /// The cached frame when it is still current for the buffer, tags and direction.
@@ -5671,6 +6530,38 @@ impl TextView {
     ) -> Result<crate::renderer::VectorRenderedFrame, TextViewError> {
         let services = self.render_services()?;
         self.refresh_cursor_blink()?;
+        self.render_rows_with(width, height, first, services)
+    }
+
+    fn render_rows_with(
+        &self,
+        width: u32,
+        height: u32,
+        first: u32,
+        services: Rc<TextViewRenderServices>,
+    ) -> Result<crate::renderer::VectorRenderedFrame, TextViewError> {
+        self.render_rows_scaled(
+            width,
+            height,
+            first,
+            crate::scaling::ScaleFactor::default(),
+            width,
+            height,
+            services,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_rows_scaled(
+        &self,
+        width: u32,
+        height: u32,
+        first: u32,
+        scale: crate::scaling::ScaleFactor,
+        phys_width: u32,
+        phys_height: u32,
+        services: Rc<TextViewRenderServices>,
+    ) -> Result<crate::renderer::VectorRenderedFrame, TextViewError> {
         let layout = self.layout_rows(f64::from(width), first, height, Some(services.clone()))?;
         let (xoffset, yoffset) = self.scroll_origin();
         let yoffset = f64::from(yoffset) + f64::from(first);
@@ -5678,8 +6569,10 @@ impl TextView {
             crate::vector_transform::VectorTransform::translation(-f64::from(xoffset), -yoffset)
                 .map_err(source)?;
         let class = self.0.class.clone();
-        let mut fills = Vec::new();
-        class.draw_layer(self, TextViewLayer::Below, &layout, &mut fills)?;
+        // Below and Above are in window coordinates, the text between them and
+        // AboveText in the buffer's.
+        let mut below = Vec::new();
+        class.draw_layer(self, TextViewLayer::Below, &layout, &mut below)?;
         // Avoid constructing outlines for offscreen paragraphs of wrapped text.
         let visible = self.0.viewport_only.get().then(|| {
             let y = yoffset;
@@ -5687,16 +6580,15 @@ impl TextView {
             let margin = layout.lines.first().map_or(0.0, |line| line.height);
             (y - margin, y + f64::from(height) + margin)
         });
-        for fill in layout.paint_fills(self, &services, visible)? {
-            fills.push(fill.transformed(transform).map_err(source)?);
-        }
-        class.draw_layer(self, TextViewLayer::Above, &layout, &mut fills)?;
+        let mut text = layout.paint_fills(self, &services, visible)?;
+        let mut above = Vec::new();
+        class.draw_layer(self, TextViewLayer::Above, &layout, &mut above)?;
         let mut above_text = Vec::new();
         class.draw_layer(self, TextViewLayer::AboveText, &layout, &mut above_text)?;
-        for fill in above_text {
-            fills.push(fill.transformed(transform).map_err(source)?);
-        }
-        let dimensions = crate::geometry::PixelDimensions::new(width, height).map_err(source)?;
+        let logical_dimensions =
+            crate::geometry::PixelDimensions::new(width, height).map_err(source)?;
+        let dimensions =
+            crate::geometry::PixelDimensions::new(phys_width, phys_height).map_err(source)?;
         let viewport = self.0.viewport_only.get();
         let background = if viewport {
             self.widget()
@@ -5712,6 +6604,65 @@ impl TextView {
         };
         use crate::vector_render::{MAX_VECTOR_FILL_JOBS, MAX_VECTOR_GPU_EDGES, VectorScene};
         let embedded = layout.embedded.iter().any(|p| p.measure.pixels.is_some());
+        let gray_frame = |surface| crate::renderer::VectorRenderedFrame {
+            surface,
+            output_profile: crate::color::RgbProfile::Srgb,
+            coverage: services.coverage,
+            report: crate::renderer::VectorRenderReport {
+                backend: crate::renderer::RenderBackend::Cpu,
+                compositing: crate::vector_render::VectorCompositing::QuantizedLayers,
+            },
+        };
+        // Use the same antialiased glyph path as Label for editor text.
+        // Rasterizing narrow glyph masks avoids re-scanning the entire viewport
+        // for each batch when the caret moves or the document scrolls.
+        let gray = viewport && !embedded;
+        let scrolled_only = below.is_empty() && above.is_empty();
+        if gray && scrolled_only {
+            // Buffer coordinates reach the window through the context, so no
+            // outline is copied just to scroll it.
+            let (left, top) = (f64::from(xoffset), yoffset);
+            text.append(&mut above_text);
+            text.retain(|fill| {
+                fill.path.bounds().is_some_and(|b| {
+                    b.maximum().y() >= top
+                        && b.minimum().y() < top + f64::from(height)
+                        && b.maximum().x() >= left
+                        && b.minimum().x() < left + f64::from(width)
+                })
+            });
+            let pixels = crate::surface::CpuSurface::new(dimensions, background).map_err(source)?;
+            if text.is_empty() {
+                return Ok(gray_frame(pixels));
+            }
+            let target = Rc::new(RefCell::new(pixels));
+            let context =
+                crate::widget::WidgetDrawContext::new(target.clone(), logical_dimensions.bounds())
+                    .with_scale(scale)
+                    .map_err(source)?
+                    .translated(-i64::from(xoffset), -(yoffset as i64))
+                    .map_err(source)?;
+            let items: Vec<_> = text
+                .into_iter()
+                .map(crate::vector_render::VectorFill::unclipped)
+                .collect();
+            if context.paint_gray_text(&[], &items).map_err(source)? {
+                drop(context);
+                let surface = Rc::try_unwrap(target)
+                    .map_err(|_| TextViewError::InvalidValue)?
+                    .into_inner();
+                return Ok(gray_frame(surface));
+            }
+            text = items.into_iter().map(|item| item.fill).collect();
+        }
+        let mut fills = below;
+        for fill in text {
+            fills.push(fill.transformed(transform).map_err(source)?);
+        }
+        fills.append(&mut above);
+        for fill in above_text {
+            fills.push(fill.transformed(transform).map_err(source)?);
+        }
         // A page of source can exceed the renderer's single-scene budget.
         // Drop offscreen glyphs, then composite bounded batches in paint order.
         if viewport {
@@ -5724,36 +6675,36 @@ impl TextView {
                 })
             });
         }
-        // Use the same antialiased glyph path as Label for editor text.
-        // Rasterizing narrow glyph masks avoids re-scanning the entire viewport
-        // for each batch when the caret moves or the document scrolls.
-        if viewport && !embedded {
+        if gray && !scrolled_only {
             let pixels = crate::surface::CpuSurface::new(dimensions, background).map_err(source)?;
             let target = Rc::new(RefCell::new(pixels));
             let context =
-                crate::widget::WidgetDrawContext::new(target.clone(), dimensions.bounds());
-            let text: Vec<_> = fills
+                crate::widget::WidgetDrawContext::new(target.clone(), logical_dimensions.bounds())
+                    .with_scale(scale)
+                    .map_err(source)?;
+            let items: Vec<_> = fills
                 .into_iter()
                 .map(crate::vector_render::VectorFill::unclipped)
                 .collect();
-            if context.paint_gray_text(&[], &text).map_err(source)? {
+            if context.paint_gray_text(&[], &items).map_err(source)? {
                 drop(context);
                 let surface = Rc::try_unwrap(target)
                     .map_err(|_| TextViewError::InvalidValue)?
                     .into_inner();
-                return Ok(crate::renderer::VectorRenderedFrame {
-                    surface,
-                    output_profile: crate::color::RgbProfile::Srgb,
-                    coverage: services.coverage,
-                    report: crate::renderer::VectorRenderReport {
-                        backend: crate::renderer::RenderBackend::Cpu,
-                        device_name: None,
-                        fallback: None,
-                        compositing: crate::vector_render::VectorCompositing::QuantizedLayers,
-                    },
-                });
+                return Ok(gray_frame(surface));
             }
-            fills = text.into_iter().map(|item| item.fill).collect();
+            fills = items.into_iter().map(|item| item.fill).collect();
+        }
+        if scale != crate::scaling::ScaleFactor::default() {
+            let sx = f64::from(phys_width) / f64::from(width.max(1));
+            let sy = f64::from(phys_height) / f64::from(height.max(1));
+            let scaling =
+                crate::vector_transform::VectorTransform::scaling(sx, sy).map_err(source)?;
+            let mut scaled_fills = Vec::with_capacity(fills.len());
+            for fill in fills {
+                scaled_fills.push(fill.transformed(scaling).map_err(source)?);
+            }
+            fills = scaled_fills;
         }
         let mut remaining = fills.as_slice();
         let mut result: Option<crate::renderer::VectorRenderedFrame> = None;
@@ -5958,7 +6909,6 @@ impl crate::widget::WidgetClass for TextViewDisplayClass {
         }
         view.record((|| {
             let (width, height) = (rectangle.width as u32, rectangle.height as u32);
-            let image = view.display_pixels(width, height)?;
             let bounds = crate::geometry::PixelRect::new(
                 i64::from(rectangle.x),
                 i64::from(rectangle.y),
@@ -5966,10 +6916,53 @@ impl crate::widget::WidgetClass for TextViewDisplayClass {
                 height,
             )
             .map_err(source)?;
-            draw.context
-                .paint_image(&image, bounds)
-                .map(drop)
-                .map_err(source)
+            let frame = if let Some((scale, phys)) = draw
+                .context
+                .direct_physical_target(bounds)
+                .map_err(source)?
+                .filter(|(s, _)| *s != crate::scaling::ScaleFactor::default())
+            {
+                let frame =
+                    view.refresh_frame_scaled(width, height, scale, phys.width(), phys.height())?;
+                let image = crate::image::ImageSnapshot::from_pixels(frame.pixels.clone());
+                draw.context
+                    .paint_physical_image(&image, bounds)
+                    .map_err(source)?;
+                frame
+            } else {
+                let frame = view.refresh_frame(width, height)?;
+                let image = crate::image::ImageSnapshot::from_pixels(frame.pixels.clone());
+                draw.context
+                    .paint_image(&image, bounds)
+                    .map(drop)
+                    .map_err(source)?;
+                frame
+            };
+            // A change first seen while painting part of the window still owes
+            // the rows outside this clip a repaint.
+            let clip = draw.context.clip;
+            let wide = clip.x() <= bounds.x() && clip.right() >= bounds.right();
+            let shown = |first: u32, count: u32| {
+                let top = bounds.y() + i64::from(first);
+                wide && clip.y() <= top && clip.bottom() >= top + i64::from(count)
+            };
+            if !frame.retained {
+                return Ok(());
+            }
+            match frame.changed {
+                None if !shown(0, height) => view.queue_text_draw(),
+                Some(bands) => {
+                    let owed: Vec<_> = bands
+                        .into_iter()
+                        .filter(|&(first, count)| !shown(first, count))
+                        .collect();
+                    match view.get_window(TextViewWindowType::Text) {
+                        Some(bin) if !owed.is_empty() => view.damage_rows(&bin, &owed),
+                        _ => Ok(()),
+                    }
+                }
+                None => Ok(()),
+            }
         })());
         false
     }
@@ -6180,13 +7173,15 @@ impl TextView {
                 0
             };
             if increment != 0 {
+                // The view follows the caret at once: animating every step of a held arrow
+                // key redraws the text for each frame of each step.
                 adjustment
-                    .animate_to_value(adjustment.get_value().trunc() + f64::from(increment))
+                    .set_value(adjustment.get_value().trunc() + f64::from(increment))
                     .map_err(source)?;
                 scrolled = true;
             }
         }
-        self.0.display.queue_draw()?;
+        self.queue_rows_draw()?;
         Ok(scrolled)
     }
 
@@ -6311,10 +7306,7 @@ impl TextView {
     // GTK cursor-follow: scrolls the insertion mark into view once the text body can lay out
     // text, at once when allocated and otherwise after the next allocation.
     fn reveal_cursor(&self) -> Result<(), TextViewError> {
-        if self.render_services().is_ok() {
-            self.scroll_mark_onscreen(self.get_buffer().insert_mark())?;
-        }
-        Ok(())
+        self.scroll_mark_onscreen(self.get_buffer().insert_mark())
     }
 }
 
@@ -7857,7 +8849,7 @@ impl TextView {
                 ) {
                     return Ok(());
                 }
-                view.queue_text_draw()
+                view.queue_rows_draw()
             })());
         }
     }

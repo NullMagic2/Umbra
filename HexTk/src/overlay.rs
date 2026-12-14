@@ -184,6 +184,8 @@ struct Inner {
     /// Last get-child-position origin of each overlay window, the raster stand-in for
     /// gdk_window_get_position of the child windows a native overlay moves.
     placements: RefCell<Vec<(OverlayChildId, crate::widget::WidgetWindowOrigin)>>,
+    /// Cached `(width, height, quantized_radii)` for each overlay child's X11 bounding shape.
+    shaped_bounds: RefCell<Vec<(OverlayChildId, u32, u32, [u32; 4])>>,
 }
 
 impl Drop for Inner {
@@ -292,6 +294,7 @@ impl Overlay {
                 base_handler: Cell::new(None),
                 class_error: RefCell::new(None),
                 placements: RefCell::new(Vec::new()),
+                shaped_bounds: RefCell::new(Vec::new()),
             }),
         };
         let body = overlay.downgrade();
@@ -926,11 +929,14 @@ impl Overlay {
         }
         let reference = self.main_reference(&snapshot)?;
         let mapped = self.widget().get_mapped();
+        let overlay_count = snapshot.overlays().len();
         for child in snapshot.overlays() {
             if let (true, Some(window)) = (mapped, &child.window) {
                 if child.widget.is_visible() {
-                    crate::container::wait_window(window, window.show())?;
-                } else if crate::container::wait_window(window, window.is_visible())? {
+                    if overlay_count > 1 || !window.is_logically_mapped() {
+                        crate::container::wait_window(window, window.show())?;
+                    }
+                } else if window.is_logically_mapped() {
                     crate::container::wait_window(window, window.hide())?;
                 }
             }
@@ -968,6 +974,7 @@ impl Overlay {
                         f64::from(placed.height),
                     ),
                 )?;
+                self.sync_overlay_corner_shape(child, window, placed);
             }
             child.widget.size_allocate(GdkRectangle {
                 x: 0,
@@ -977,6 +984,57 @@ impl Overlay {
             })?;
         }
         Ok(())
+    }
+
+    /// Clip an overlay child's native X11 subwindow to its CSS `border-radius` so corners
+    /// outside rounded floating overlays reveal underlying widgets cleanly instead of opaque
+    /// rectangular patches.
+    fn sync_overlay_corner_shape(
+        &self,
+        child: &OverlayChildSnapshot,
+        window: &GdkWindow,
+        placed: GdkRectangle,
+    ) {
+        let width = placed.width.max(0) as u32;
+        let height = placed.height.max(0) as u32;
+        let radii = child
+            .widget
+            .get_style_context()
+            .ok()
+            .and_then(|ctx| ctx.capture().ok())
+            .map(|snap| {
+                let css = snap.computed();
+                let (w, h) = (f64::from(width), f64::from(height));
+                let resolve = |corner: crate::css::CssCornerRadius| {
+                    corner.x.resolve(w).min(corner.y.resolve(h)).max(0.0)
+                };
+                [
+                    resolve(css.border_radii.top_left),
+                    resolve(css.border_radii.top_right),
+                    resolve(css.border_radii.bottom_right),
+                    resolve(css.border_radii.bottom_left),
+                ]
+            })
+            .unwrap_or([0.0; 4]);
+        let key = radii.map(|r| (r.clamp(0.0, 4096.0) * 16.0).round() as u32);
+        let has_radius = key.iter().any(|&v| v > 0);
+        let mut cache = self.inner.shaped_bounds.borrow_mut();
+        let previous = cache.iter().find(|(id, _, _, _)| *id == child.id).copied();
+        if previous == Some((child.id, width, height, key)) {
+            return;
+        }
+        if !has_radius && previous.is_none() {
+            return;
+        }
+        if window
+            .queue_rounded_bounding_shape(width, height, radii)
+            .is_ok()
+        {
+            cache.retain(|(id, _, _, _)| *id != child.id);
+            if has_radius {
+                cache.push((child.id, width, height, key));
+            }
+        }
     }
 
     // GTK main allocation: a ScrolledWindow main child exposes its content child's area,

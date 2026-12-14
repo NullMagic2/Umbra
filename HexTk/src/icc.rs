@@ -180,20 +180,6 @@ pub struct IccInverseWorkAdmission {
     pub total: u64,
 }
 
-// Immutable crate-local shader handoff. The native boundary copies validated
-// scalar data; these borrowed views cannot mutate or outlive the parsed profile.
-pub(crate) enum IccCurveView<'profile> {
-    Linear,
-    Gamma(f64),
-    Sampled(&'profile [f64]),
-    Parametric { kind: usize, parameters: [f64; 7] },
-}
-
-pub(crate) struct IccMatrixTrcView<'profile> {
-    pub from_xyz: [[f64; CHANNELS]; CHANNELS],
-    pub curves: [IccCurveView<'profile>; CHANNELS],
-}
-
 /// Encoded destination channels and whether device-linear gamut clipping occurred.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct IccConversion {
@@ -364,21 +350,6 @@ impl IccProfile {
 
     pub const fn version_major(&self) -> u8 {
         self.version_major
-    }
-
-    pub(crate) fn matrix_trc_view(&self) -> IccMatrixTrcView<'_> {
-        IccMatrixTrcView {
-            from_xyz: self.from_xyz,
-            curves: std::array::from_fn(|index| match &self.curves[index] {
-                Curve::Linear => IccCurveView::Linear,
-                Curve::Gamma(gamma) => IccCurveView::Gamma(*gamma),
-                Curve::Sampled(samples) => IccCurveView::Sampled(samples),
-                Curve::Parametric { kind, parameters } => IccCurveView::Parametric {
-                    kind: *kind,
-                    parameters: *parameters,
-                },
-            }),
-        }
     }
 
     /// Decode normalized device RGB to unclipped relative D50 XYZ PCS.

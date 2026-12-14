@@ -37,7 +37,6 @@ mod state;
 mod style;
 mod tooltip;
 
-pub(crate) use button::content_geometry;
 pub use button::*;
 pub use dnd::*;
 pub use focus::*;
@@ -233,7 +232,6 @@ pub struct WidgetEvent {
 pub enum WidgetClassError {
     Widget(WidgetError),
     Layout(WidgetLayoutError),
-    SizeGroup(Box<crate::size_group::SizeGroupError>),
     Native(Box<WidgetNativeError>),
     ContainerDraw(Box<crate::container::ContainerDrawFailure>),
     ContainerResize(Box<crate::container::ContainerError>),
@@ -251,7 +249,6 @@ impl std::fmt::Debug for WidgetClassError {
         match self {
             Self::Widget(error) => error.fmt(f),
             Self::Layout(error) => error.fmt(f),
-            Self::SizeGroup(error) => error.fmt(f),
             Self::Native(error) => error.fmt(f),
             Self::ContainerDraw(error) => error.fmt(f),
             Self::ContainerResize(error) => error.fmt(f),
@@ -277,7 +274,6 @@ impl std::error::Error for WidgetClassError {
         match self {
             Self::Widget(error) => Some(error),
             Self::Layout(error) => Some(error),
-            Self::SizeGroup(error) => Some(error.as_ref()),
             Self::Native(error) => Some(error.as_ref()),
             Self::ContainerDraw(error) => Some(error.as_ref()),
             Self::ContainerResize(error) => Some(error.as_ref()),
@@ -364,13 +360,6 @@ pub trait WidgetClass {
         Box::pin(widget.unrealize_default())
     }
 
-    fn get_accessible(
-        &self,
-        widget: &WidgetState,
-    ) -> Result<crate::accessibility::Accessible, WidgetAccessibleError> {
-        widget.get_accessible_default()
-    }
-
     fn drag_begin(&self, _event: &WidgetDragSourceEvent) {}
 
     fn drag_end(&self, _event: &WidgetDragSourceEvent) {}
@@ -400,13 +389,6 @@ pub trait WidgetClass {
     fn selection_received(&self, _event: &WidgetSelectionReceived) {}
 
     fn style_updated(&self, _widget: &WidgetState) {}
-
-    fn style_set(
-        &self,
-        _widget: &WidgetState,
-        _previous: Option<&crate::legacy_style::LegacyStyle>,
-    ) {
-    }
 
     fn compute_expand(
         &self,
@@ -773,7 +755,6 @@ struct ContainerParent {
 }
 
 struct WidgetInner {
-    size_group_owner: RefCell<Option<crate::size_group::SizeGroupWidgetOwner>>,
     input_policy: WidgetInputPolicy,
     event_coordinates: RefCell<Option<crate::event_controller::WeakEventCoordinates>>,
     drag: WidgetDragState,
@@ -784,12 +765,6 @@ struct WidgetInner {
     styling: WidgetStyling,
     composite: WidgetCompositeState,
     class: Rc<dyn WidgetClass>,
-    size_group: RefCell<
-        Option<(
-            crate::size_group::WeakSizeGroupRegistry,
-            crate::size_group::SizeGroupWidgetId,
-        )>,
-    >,
     generic_event: Signal<WidgetEvent, bool>,
     specific_events: RefCell<BTreeMap<WidgetEventKind, Signal<WidgetEvent, bool>>>,
     after_event: Signal<WidgetEvent>,
@@ -855,9 +830,7 @@ struct WidgetInner {
     activation: RefCell<Option<Rc<WidgetActivationCallback>>>,
     activation_is_class: Cell<bool>,
     label_body: RefCell<Option<WeakLabel>>,
-    tool_item: RefCell<Option<crate::tool_item::WeakToolItem>>,
     menu_item: RefCell<Option<crate::menu::MenuItemWidgetTag>>,
-    model_button: RefCell<Option<crate::model_button::WeakModelButton>>,
     check_button: RefCell<Option<crate::check_button::WeakCheckButton>>,
     attached_menus: WidgetAttachedMenus,
     mnemonic_targets: RefCell<BTreeMap<u32, Vec<WidgetMnemonicMember>>>,
@@ -1014,23 +987,6 @@ impl WidgetState {
         self.inner.parent_lifecycle.anchored.set(true);
     }
 
-    // _gtk_window_set_is_toplevel (FALSE): a plug joined to a same-process socket is a child,
-    // anchored again only when its new parent's hierarchy propagation reaches it.
-    pub(crate) fn untag_window(&self) {
-        self.inner.window.borrow_mut().take();
-        self.inner.parent_lifecycle.anchored.set(false);
-    }
-
-    // A concrete tool control identifies its actual owner without retaining it
-    // or depending on an icon environment's inventory of unrelated controls.
-    pub(crate) fn tag_tool_item(&self, item: crate::tool_item::WeakToolItem) {
-        *self.inner.tool_item.borrow_mut() = Some(item);
-    }
-
-    pub(crate) fn tool_item_owner(&self) -> Option<crate::tool_item::ToolItem> {
-        let owner = self.inner.tool_item.borrow().clone();
-        owner.and_then(|owner| owner.upgrade())
-    }
 
     pub(crate) fn tag_menu_item(&self, item: crate::menu::MenuItemWidgetTag) {
         item.parent_changed(
@@ -1043,15 +999,6 @@ impl WidgetState {
     pub(crate) fn menu_item_owner(&self) -> Option<crate::menu::MenuItem> {
         let owner = self.inner.menu_item.borrow().clone();
         owner.and_then(|owner| owner.owner())
-    }
-
-    pub(crate) fn tag_model_button(&self, button: crate::model_button::WeakModelButton) {
-        *self.inner.model_button.borrow_mut() = Some(button);
-    }
-
-    pub(crate) fn model_button_owner(&self) -> Option<crate::model_button::ModelButton> {
-        let owner = self.inner.model_button.borrow().clone();
-        owner.and_then(|owner| owner.upgrade())
     }
 
     pub(crate) fn tag_check_button(&self, button: crate::check_button::WeakCheckButton) {
@@ -1383,7 +1330,6 @@ impl WidgetState {
     pub fn with_class(class: Rc<dyn WidgetClass>) -> Self {
         let widget = Self {
             inner: Rc::new(WidgetInner {
-                size_group_owner: RefCell::new(None),
                 input_policy: WidgetInputPolicy::default(),
                 event_coordinates: RefCell::new(None),
                 navigation: WidgetNavigation::default(),
@@ -1397,7 +1343,6 @@ impl WidgetState {
                     ..WidgetCompositeState::default()
                 },
                 class,
-                size_group: RefCell::new(None),
                 generic_event: Signal::new(),
                 specific_events: RefCell::new(BTreeMap::new()),
                 after_event: Signal::new(),
@@ -1477,9 +1422,7 @@ impl WidgetState {
                 activation: RefCell::new(None),
                 activation_is_class: Cell::new(false),
                 label_body: RefCell::new(None),
-                tool_item: RefCell::new(None),
                 menu_item: RefCell::new(None),
-                model_button: RefCell::new(None),
                 check_button: RefCell::new(None),
                 attached_menus: WidgetAttachedMenus::default(),
                 mnemonic_targets: RefCell::new(BTreeMap::new()),
@@ -1545,7 +1488,6 @@ impl WidgetState {
         self.real_destroy();
         self.inner.destroyed.set(true);
         self.inner.changed.emit(&WidgetChange::Destroyed);
-        self.retire_templates();
         self.retire_attached_menus();
         // Parent disposal retires user input/notify handlers after destruction
         // callbacks. Retained focus updates may still invoke their class hooks.
@@ -1566,7 +1508,6 @@ impl WidgetState {
         self.inner.frame.flags_changed.disconnect_all();
         self.inner.frame.flags_changed_after.disconnect_all();
         self.inner.styling.changed.disconnect_all();
-        self.inner.styling.set.disconnect_all();
         self.inner.query_tooltip.disconnect_all();
         let activation = self.inner.activation.replace(None);
         self.inner.activation_is_class.set(false);
@@ -2198,6 +2139,17 @@ impl WidgetState {
         self.legacy_path(true)
     }
 
+    pub(crate) fn has_ancestor_type(&self, type_name: &str) -> bool {
+        let mut current = self.checked_container_parent().ok().flatten();
+        while let Some(widget) = current {
+            if widget.style_class().0.type_.name() == type_name {
+                return true;
+            }
+            current = widget.checked_container_parent().ok().flatten();
+        }
+        false
+    }
+
     fn legacy_path(&self, class_names: bool) -> Result<WidgetLegacyPath, WidgetError> {
         let mut names: Vec<Rc<str>> = Vec::new();
         let mut current = Some(self.clone());
@@ -2216,59 +2168,6 @@ impl WidgetState {
     }
 }
 
-pub type WidgetTemplateCallback = Rc<dyn Fn(&WidgetState, &crate::builder::BuilderSignalEvent)>;
-pub type WidgetTemplateChildSetter = Rc<
-    dyn Fn(
-        &WidgetState,
-        Option<&crate::builder::BuilderObject>,
-    ) -> Result<(), crate::builder::BuilderError>,
->;
-pub type WidgetTemplateConnect = Rc<
-    dyn for<'a> Fn(
-        &WidgetState,
-        &crate::builder::BuilderSignalDescription<'a>,
-    ) -> Result<crate::builder::BuilderCallback, crate::builder::BuilderError>,
->;
-
-#[derive(Clone)]
-struct WidgetTemplateChildBinding {
-    name: String,
-    internal: bool,
-    setter: Option<WidgetTemplateChildSetter>,
-}
-
-#[derive(Clone)]
-struct WidgetTemplateDefinition {
-    xml: Rc<str>,
-    callbacks: Vec<(String, WidgetTemplateCallback)>,
-    children: Vec<WidgetTemplateChildBinding>,
-    connect: Option<WidgetTemplateConnect>,
-}
-
-struct WidgetTemplateInstance {
-    class: WidgetStyleClass,
-    children: BTreeMap<String, crate::builder::BuilderObject>,
-    assignments: Vec<WidgetTemplateChildBinding>,
-    connections: WidgetTemplateConnections,
-    initialized: bool,
-}
-
-struct WidgetTemplateConnections(Vec<crate::builder::BuilderConnection>);
-
-impl WidgetTemplateConnections {
-    fn clear(&mut self) {
-        for connection in std::mem::take(&mut self.0) {
-            connection.disconnect();
-        }
-    }
-}
-
-impl Drop for WidgetTemplateConnections {
-    fn drop(&mut self) {
-        self.clear();
-    }
-}
-
 impl WidgetStyleClass {
     pub fn is_a(&self, parent: &Self) -> bool {
         self.0.type_.is_a(&parent.0.type_)
@@ -2276,284 +2175,6 @@ impl WidgetStyleClass {
 
     pub(crate) fn parent_type_name(&self) -> Option<String> {
         self.0.type_.parent().map(|parent| parent.name().to_owned())
-    }
-
-    pub fn set_template(&self, xml: &str) -> Result<(), crate::builder::BuilderError> {
-        if self.0.frozen.get() {
-            return Err(template_error("template class is frozen"));
-        }
-        let mut template = self.0.template.borrow_mut();
-        if template.is_some() {
-            return Err(template_error("class already has a template"));
-        }
-        *template = Some(WidgetTemplateDefinition {
-            xml: Rc::from(xml),
-            callbacks: Vec::new(),
-            children: Vec::new(),
-            connect: None,
-        });
-        Ok(())
-    }
-
-    pub fn set_template_from_resource(
-        &self,
-        resource: &str,
-        resources: &crate::builder::BuilderResources,
-    ) -> Result<(), crate::builder::BuilderError> {
-        let xml = resources
-            .get(resource)
-            .ok_or_else(|| template_error("missing template resource"))?;
-        self.set_template(&xml)
-    }
-
-    pub fn bind_template_callback_full(
-        &self,
-        name: &str,
-        callback: WidgetTemplateCallback,
-    ) -> Result<(), crate::builder::BuilderError> {
-        crate::builder::valid_name(name)?;
-        self.with_open_template(|template| template.callbacks.push((name.to_owned(), callback)))
-    }
-
-    pub fn bind_template_child_full(
-        &self,
-        name: &str,
-        internal_child: bool,
-        setter: Option<WidgetTemplateChildSetter>,
-    ) -> Result<(), crate::builder::BuilderError> {
-        crate::builder::valid_name(name)?;
-        self.with_open_template(|template| {
-            template.children.push(WidgetTemplateChildBinding {
-                name: name.to_owned(),
-                internal: internal_child,
-                setter,
-            })
-        })
-    }
-
-    pub fn set_connect_func(
-        &self,
-        connect: Option<WidgetTemplateConnect>,
-    ) -> Result<(), crate::builder::BuilderError> {
-        let mut retired = None;
-        self.with_open_template(|template| {
-            retired = std::mem::replace(&mut template.connect, connect);
-        })?;
-        drop(retired);
-        Ok(())
-    }
-
-    fn with_open_template(
-        &self,
-        update: impl FnOnce(&mut WidgetTemplateDefinition),
-    ) -> Result<(), crate::builder::BuilderError> {
-        if self.0.frozen.get() {
-            return Err(template_error("template class is frozen"));
-        }
-        let mut template = self.0.template.borrow_mut();
-        update(
-            template
-                .as_mut()
-                .ok_or_else(|| template_error("class has no template"))?,
-        );
-        Ok(())
-    }
-}
-
-fn template_error(message: &str) -> crate::builder::BuilderError {
-    crate::builder::BuilderError::Construction(message.to_owned())
-}
-
-impl WidgetState {
-    pub fn init_template(&self) -> Result<(), crate::builder::BuilderError> {
-        let body = self
-            .capture_owned_body()
-            .map_err(|error| template_error(&error.to_string()))?
-            .ok_or_else(|| template_error("template needs an actual owned widget body"))?;
-        let buildable = crate::builder::Buildable::new(body);
-        self.init_template_with_buildable(&self.style_class(), &buildable)
-    }
-
-    pub fn init_template_with_buildable(
-        &self,
-        class: &WidgetStyleClass,
-        object: &crate::builder::Buildable,
-    ) -> Result<(), crate::builder::BuilderError> {
-        self.ensure_live()
-            .map_err(|error| template_error(&error.to_string()))?;
-        if !object.object().widget_state().shares_state_with(self)
-            || !self.style_class().is_a(class)
-        {
-            return Err(template_error("template object or class mismatch"));
-        }
-        if self.inner.styling.creating_template.replace(true) {
-            return Err(template_error("recursive template initialization"));
-        }
-        let _creating = WidgetStyleCreation(&self.inner.styling.creating_template);
-        let definition = class
-            .0
-            .template
-            .borrow()
-            .clone()
-            .ok_or_else(|| template_error("class has no template"))?;
-        {
-            let mut instances = self.inner.styling.templates.borrow_mut();
-            if instances
-                .iter()
-                .any(|instance| Rc::ptr_eq(&instance.class.0, &class.0))
-            {
-                return Err(template_error(
-                    "template class already initialized or partially committed",
-                ));
-            }
-            instances.push(WidgetTemplateInstance {
-                class: class.clone(),
-                children: BTreeMap::new(),
-                assignments: Vec::new(),
-                connections: WidgetTemplateConnections(Vec::new()),
-                initialized: false,
-            });
-        }
-        let builder = crate::builder::Builder::new();
-        for (name, callback) in definition.callbacks.iter().rev() {
-            let weak = self.downgrade();
-            let callback = callback.clone();
-            builder.add_callback_symbol(
-                name,
-                Rc::new(move |event| {
-                    if let Some(widget) = weak.upgrade().filter(|widget| !widget.is_destroyed()) {
-                        callback(&widget, event);
-                    }
-                }),
-            )?;
-        }
-        builder.extend_with_template(object, class, &definition.xml)?;
-        self.ensure_live()
-            .map_err(|error| template_error(&error.to_string()))?;
-        for binding in definition.children.iter().rev() {
-            let child = builder.get_object(&binding.name).ok_or_else(|| {
-                template_error(&format!(
-                    "missing automatic template child {}",
-                    binding.name
-                ))
-            })?;
-            if child
-                .widget()
-                .is_some_and(|widget| widget.widget_state().shares_state_with(self))
-            {
-                return Err(template_error(
-                    "automatic child cannot retain its own template instance",
-                ));
-            }
-            let retired = self.with_template_instance(class, |instance| {
-                instance.assignments.push(binding.clone());
-                instance
-                    .children
-                    .insert(binding.name.clone(), child.clone())
-            })?;
-            drop(retired);
-            if let Some(setter) = &binding.setter {
-                setter(self, Some(&child))?;
-            }
-        }
-        let connected = match &definition.connect {
-            Some(connect) => {
-                builder.connect_signals_full(|description| connect(self, description))?
-            }
-            None => builder.connect_signals()?,
-        };
-        let connections = WidgetTemplateConnections(connected);
-        let retired = self.with_template_instance(class, |instance| {
-            instance.initialized = true;
-            std::mem::replace(&mut instance.connections, connections)
-        })?;
-        drop(retired);
-        Ok(())
-    }
-
-    // Destruction during a template callback retires the instance being built.
-    fn with_template_instance<T>(
-        &self,
-        class: &WidgetStyleClass,
-        update: impl FnOnce(&mut WidgetTemplateInstance) -> T,
-    ) -> Result<T, crate::builder::BuilderError> {
-        let mut instances = self.inner.styling.templates.borrow_mut();
-        instances
-            .iter_mut()
-            .find(|instance| Rc::ptr_eq(&instance.class.0, &class.0))
-            .map(update)
-            .ok_or_else(|| template_error("template source retired"))
-    }
-
-    pub fn template_initialized(&self, class: &WidgetStyleClass) -> bool {
-        self.inner
-            .styling
-            .templates
-            .borrow()
-            .iter()
-            .any(|instance| Rc::ptr_eq(&instance.class.0, &class.0) && instance.initialized)
-    }
-
-    pub fn get_template_child(
-        &self,
-        class: &WidgetStyleClass,
-        name: &str,
-    ) -> Result<Option<crate::builder::BuilderObject>, crate::builder::BuilderError> {
-        crate::builder::valid_name(name)?;
-        Ok(self
-            .inner
-            .styling
-            .templates
-            .borrow()
-            .iter()
-            .find(|instance| Rc::ptr_eq(&instance.class.0, &class.0))
-            .and_then(|instance| instance.children.get(name))
-            .cloned())
-    }
-
-    pub(crate) fn template_internal_child(
-        &self,
-        name: &str,
-    ) -> Result<Option<OwnedWidget>, crate::builder::BuilderError> {
-        crate::builder::valid_name(name)?;
-        let mut class = Some(self.style_class());
-        while let Some(current) = class {
-            let internal = current
-                .0
-                .template
-                .borrow()
-                .as_ref()
-                .is_some_and(|template| {
-                    template
-                        .children
-                        .iter()
-                        .any(|child| child.name == name && child.internal)
-                });
-            if internal {
-                let child = self.get_template_child(&current, name)?;
-                return Ok(child.and_then(|child| child.widget().cloned()));
-            }
-            class = current.0.parent.clone();
-        }
-        Ok(None)
-    }
-
-    pub fn take_template_error(&self) -> Option<crate::builder::BuilderError> {
-        self.inner.styling.template_error.borrow_mut().take()
-    }
-
-    fn retire_templates(&self) {
-        let instances = self.inner.styling.templates.replace(Vec::new());
-        for mut instance in instances {
-            instance.connections.clear();
-            for binding in &instance.assignments {
-                if let Some(setter) = &binding.setter {
-                    if let Err(error) = setter(self, None) {
-                        self.inner.styling.template_error.replace(Some(error));
-                    }
-                }
-            }
-        }
     }
 }
 

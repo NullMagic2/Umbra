@@ -152,7 +152,7 @@ impl Ui {
     pub(super) fn project_access(
         &self,
         page: &WidgetBox,
-        dialog: &Prompt,
+        dialog: &Window,
     ) -> Result<Rc<RefCell<Vec<PathBuf>>>> {
         let project = self.model.has_open_project();
         label(page, "Grants access to given directories.", false)?;
@@ -174,24 +174,18 @@ impl Ui {
         refresh()?;
         let toolbar = line(page)?;
         toolbar.set_spacing(8)?;
-        let (dest, ask, reload, selected) = (
-            paths.clone(),
-            dialog.clone(),
-            refresh.clone(),
-            index.clone(),
-        );
+        let picker = Picker::new(self, dialog);
+        let (dest, reload, selected) = (paths.clone(), refresh.clone(), index.clone());
         let insert = action_button(&toolbar, "Add directory…", 128, move || {
             let (dest, reload, selected) = (dest.clone(), reload.clone(), selected.clone());
-            ask.ask(
-                "Directory to allow for this project",
-                Some(""),
-                "Add",
-                move |text| {
-                    let p = Path::new(text);
-                    if !p.is_absolute() || !p.is_dir() {
-                        return Err("Enter an existing absolute directory path".into());
+            picker.prompt(
+                "Add directory",
+                FileChooserAction::SelectFolder,
+                move |path| {
+                    let path = crate::directory_access::normalize(&path)?;
+                    if !path.is_dir() {
+                        return Err("Choose an existing directory".into());
                     }
-                    let path = crate::directory_access::normalize(p)?;
                     if !dest.borrow().contains(&path) {
                         selected.set(Some(dest.borrow().len()));
                         dest.borrow_mut().push(path);

@@ -93,22 +93,6 @@ pub fn line_col(text: &str, byte_offset: usize) -> (usize, usize) {
     (line, column)
 }
 
-pub fn offset_for_line(text: &str, target_line: usize) -> usize {
-    if target_line <= 1 {
-        return 0;
-    }
-    let mut line = 1;
-    for (i, c) in text.char_indices() {
-        if c == '\n' {
-            line += 1;
-            if line == target_line {
-                return i + 1;
-            }
-        }
-    }
-    text.len()
-}
-
 pub fn unified_diff(original: &str, replacement: &str) -> String {
     similar::TextDiff::from_lines(original, replacement)
         .unified_diff()

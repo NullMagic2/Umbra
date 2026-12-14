@@ -1,3 +1,4 @@
+use crate::interface::reference::{CodeTarget, project_dir_for, resolve_code_reference};
 use crate::editor_logic::splice_lines;
 use super::{
     agent_panel::AgentPanel,
@@ -71,28 +72,7 @@ const ID_AGENT_IN_CUT: Id = 1513;
 const ID_AGENT_IN_COPY: Id = 1514;
 const ID_AGENT_IN_PASTE: Id = 1515;
 const ID_AGENT_IN_SELECT_ALL: Id = 1516;
-
-/// The project folder that owns `file`: the deepest enabled project folder containing it, else
-/// the project root, else the file's own folder. Without a file: the project root or first
-/// project folder.
-fn project_dir_for(settings: &crate::settings::Settings, file: Option<&std::path::Path>) -> Option<PathBuf> {
-    let folders: Vec<PathBuf> = settings
-        .project
-        .enabled_entries()
-        .filter(|e| e.kind == crate::project::ProjectEntryKind::Folder && e.path.is_dir())
-        .map(|e| e.path.clone())
-        .collect();
-    match file {
-        Some(file) => folders
-            .iter()
-            .filter(|dir| file.starts_with(dir))
-            .max_by_key(|dir| dir.components().count())
-            .cloned()
-            .or_else(|| settings.project_root.clone().filter(|root| file.starts_with(root)))
-            .or_else(|| file.parent().map(PathBuf::from)),
-        None => settings.project_root.clone().or_else(|| folders.first().cloned()),
-    }
-}
+const ID_AGENT_OUT_PASTE_PROMPT: Id = 1517;
 
 /// Opens a report's rendered HTML in the default browser.
 fn open_report_in_browser(json: &std::path::Path) -> bool {
@@ -1246,7 +1226,7 @@ impl UiController {
                         let _ = m.save_settings();
                     }
                 }
-                self.models = models;
+                self.models = agent::selectable_models(models);
                 for info in &self.models {
                     self.agent.model_choice.append(&info.id);
                 }
@@ -1255,25 +1235,23 @@ impl UiController {
                     .lock()
                     .ok()
                     .and_then(|m| m.settings.active_model_key().map(str::to_owned));
-                let matched = configured
-                    .as_ref()
-                    .and_then(|n| self.models.iter().position(|v| v.id == *n));
-                let selected = matched.or_else(|| self.models.iter().position(|model|model.loaded)).or_else(|| (!self.models.is_empty()).then_some(0));
-                if let Some(i) = selected {
+                if let Some(i) = agent::preferred_model(&self.models, configured.as_deref()) {
                     self.agent.model_choice.set_selection(i as u32);
-                    let supports_vision = self.models[i].supports_vision;
-                    self.agent.set_vision_enabled(supports_vision);
-                    if matched.is_none() {
+                    if configured.as_deref() == Some(self.models[i].id.as_str()) {
+                        self.agent.set_vision_enabled(self.models[i].supports_vision);
+                    } else {
                         self.select_model(i);
                     }
                 } else {
                     self.agent.set_vision_enabled(false);
+                    if configured.is_some() {
+                        if let Ok(mut m) = self.model.lock() {
+                            m.settings.set_active_model_key(None);
+                            let _ = m.save_settings();
+                        }
+                    }
                 }
-                self.set_status(&format!(
-                    "{} detected at {base_url}: {} model(s) available",
-                    provider.label(),
-                    self.models.len()
-                ));
+                self.set_status(&crate::agent::format_model_status(&self.models));
             }
             AsyncModels::NeedsKey {
                 provider,
@@ -1386,37 +1364,11 @@ impl UiController {
     /// Resolves a `compile`/`debug` target (folder, module or file; the project when `None`)
     /// and, when `save`, saves open tabs with unsaved changes inside the build's folder.
     fn prepare_build(&mut self, target: Option<&str>, save: bool) -> Result<serde_json::Value, String> {
-        let target = crate::devtools::normalize_build_target(target);
-        let (root, active) = {
-            let m = self.model.lock().map_err(|_| "editor state lock poisoned".to_owned())?;
-            let root = m.tool_working_directory();
-            (root, m.active_document().and_then(|d| d.path.clone()))
-        };
-        let path = match target {
-            None => root
-                .clone()
-                .or(active)
-                .ok_or_else(|| "No project folder or saved file is open; pass `target` or `code`.".to_owned())?,
-            Some(t) => {
-                let p = PathBuf::from(t);
-                let as_dir = if p.is_absolute() { Some(p.clone()) } else { root.as_ref().map(|r| r.join(&p)) };
-                match as_dir.filter(|d| d.is_dir()) {
-                    Some(d) => d,
-                    None => self.resolve_edit_target(t)?,
-                }
-            }
-        };
-        let path = std::fs::canonicalize(&path).unwrap_or(path);
-        let detected = crate::devtools::detect_project(&path, root.as_deref());
-        // A project build compiles more than the one file: save everything in the project.
-        let scope = match (&root, &detected) {
-            (Some(r), _) if path.starts_with(std::fs::canonicalize(r).unwrap_or(r.clone())) => r.clone(),
-            (_, Some(proj)) => proj.root.clone(),
-            _ if path.is_dir() => path.clone(),
-            _ => path.parent().map(PathBuf::from).unwrap_or_else(|| path.clone()),
-        };
-        let scope = std::fs::canonicalize(&scope).unwrap_or(scope);
-        let effective_root = root.or_else(|| detected.map(|p| p.root));
+        let (path, scope, effective_root) = self
+            .model
+            .lock()
+            .map_err(|_| "editor state lock poisoned".to_owned())?
+            .resolve_build_scope(target)?;
         if self.authorize_tool_path(scope.clone(), true, "Build, debug or profile this target directory.")?["allowed"] != true {
             return Err("Directory access was denied. The build was not started.".into());
         }
@@ -1426,21 +1378,11 @@ impl UiController {
             let texts: Vec<String> = self.editors.iter().map(|e| e.get_text()).collect();
             let mut m = self.model.lock().map_err(|_| "editor state lock poisoned".to_owned())?;
             for (i, text) in texts.into_iter().enumerate() {
-                let inside = m.documents().get(i).and_then(|d| d.path.clone()).is_some_and(|p| {
-                    std::fs::canonicalize(&p).unwrap_or(p).starts_with(&scope)
-                });
-                if !inside {
-                    continue;
-                }
                 let _ = m.sync_text_at(i, text);
-                if m.documents()[i].dirty {
-                    let p = m.save_document_at(i).map_err(|e| e.to_string())?;
-                    saved.push(p.display().to_string());
-                    if let Some(doc) = m.documents().get(i) {
-                        updated_tabs.push((i, doc.display_name()));
-                    }
-                }
             }
+            let (paths, tabs) = m.save_dirty_in_scope(&scope)?;
+            saved = paths.into_iter().map(|p| p.display().to_string()).collect();
+            updated_tabs = tabs;
         }
         if !updated_tabs.is_empty() {
             // Update tab labels in place instead of rebuilding all editors so AI undo history,
@@ -1459,48 +1401,19 @@ impl UiController {
     }
 
     fn resolve_edit_target(&self, module: &str) -> Result<PathBuf, String> {
-        let m = self.model.lock().map_err(|_| "editor state lock poisoned".to_owned())?;
-        let as_path = PathBuf::from(module);
-        let root = m.settings.project_root.clone();
-        let found = if as_path.is_absolute() && as_path.is_file() {
-            as_path
-        } else if let Some(p) = root.as_ref().map(|r| r.join(&as_path)).filter(|p| p.is_file()) {
-            p
-        } else {
-            let snap = m.graph_snapshot();
-            let key = snap.resolve_module_name(module).map_err(|e| e.to_string())?;
-            let p = snap
-                .module_path(&key)
-                .map(PathBuf::from)
-                .ok_or_else(|| format!("module `{module}` has no file"))?;
-            if p.is_absolute() {
-                p
-            } else if let Some(r) = root.as_ref().filter(|r| r.join(&p).is_file()) {
-                r.join(&p)
-            } else {
-                std::env::current_dir().map(|d| d.join(&p)).unwrap_or(p)
-            }
-        };
-        // Reuse the open tab's path when it is the same file, so no second tab opens.
-        let canon = std::fs::canonicalize(&found).unwrap_or_else(|_| found.clone());
-        let open = m.documents().iter().filter_map(|d| d.path.clone()).find(|p| {
-            std::fs::canonicalize(p).map(|c| c == canon).unwrap_or(false)
-        });
-        Ok(open.unwrap_or(canon))
+        self.model
+            .lock()
+            .map_err(|_| "editor state lock poisoned".to_owned())?
+            .resolve_edit_target(module)
     }
 
     /// Current text of `path`: the open editor buffer if it is open, else the file on disk.
     fn current_text_of(&mut self, path: &std::path::Path) -> Result<String, String> {
         let _ = self.sync_active_editor();
-        let m = self.model.lock().map_err(|_| "editor state lock poisoned".to_owned())?;
-        if let Some(doc) = m
-            .documents()
-            .iter()
-            .find(|d| d.path.as_deref().is_some_and(|p| crate::document::same_path(p, path)))
-        {
-            return Ok(doc.text.clone());
-        }
-        std::fs::read_to_string(path).map_err(|e| format!("could not read {}: {e}", path.display()))
+        self.model
+            .lock()
+            .map_err(|_| "editor state lock poisoned".to_owned())?
+            .current_file_text(path)
     }
 
     /// Diff preview of an `edit_module` call, for the approval dialog.
@@ -1721,16 +1634,8 @@ impl UiController {
                         .ok()
                         .and_then(|m| m.documents().get(index).map(|d| d.text.clone()))
                         .unwrap_or_default();
-                    let lines: Vec<&str> = t.lines().collect();
-                    let from = start_line.saturating_sub(3);
-                    let to = (start_line + new_lines + 2).min(lines.len());
-                    self.last_edit_preview = lines[from.min(to)..to]
-                        .iter()
-                        .enumerate()
-                        .map(|(i, l)| format!("{:>5} | {l}", from + i + 1))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    lines.len()
+                    self.last_edit_preview = AppModel::format_edit_preview(&t, start_line, new_lines);
+                    t.lines().count()
                 };
                 Ok(ToolOutput::text(
                     json!({
@@ -2009,39 +1914,17 @@ impl UiController {
                 let mut client = m.make_agent_client().map_err(|e| e.to_string())?;
                 client.qwen4_alias = self.selected_model_info().filter(|info| info.qwen4).map(|info|info.id);
                 client.set_context_window(context_window);
-                let active_doc = m.active_document();
-                let active_file_path = active_doc
-                    .and_then(|d| d.path.as_ref().map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()).display().to_string()));
-                let active_file_text = active_doc.map(|d| d.text.clone());
-                let active_language = active_doc.map(|d| d.language.clone());
-                let project_key = m.settings.active_project_key();
                 let report_dir = project_dir_for(
                     &m.settings,
-                    active_doc.and_then(|d| d.path.as_deref()),
+                    m.active_document().and_then(|d| d.path.as_deref()),
                 )
                 .map(|dir| crate::reports::reports_dir(&dir));
-                let mut settings = m.settings.clone();
-                settings.system_prompt = settings.effective_system_prompt().to_owned();
+                let context = m.build_agent_context(selected_text, report_dir);
                 Ok((
                     client,
                     m.settings.active_model_key().map(str::to_owned),
                     m.graph_snapshot(),
-                    EditorAgentContext {
-                        working_directory: m.tool_working_directory(),
-                        approved_directories: m.saved_tool_directories(),
-                        project_roots: m.project_folders().into_iter()
-                            .map(|p| std::path::absolute(&p).unwrap_or(p)).collect(),
-                        open_files: m.documents().iter().filter_map(|d| d.path.as_ref())
-                            .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone())).collect(),
-                        active_module: m.active_module_name(),
-                        active_file_path,
-                        active_file_text,
-                        active_language,
-                        selected_text,
-                        project_key: Some(project_key),
-                        report_dir,
-                        settings,
-                    },
+                    context,
                     m.conversation.clone(),
                 ))
             })
@@ -2903,7 +2786,10 @@ fn load_model_flow() {
     };
     match show_model_load_dialog(&frame, client, info) {
         Ok(msg) => {
-            with_ui(|ui| ui.set_status(&msg));
+            with_ui(|ui| {
+                ui.refresh_models_async();
+                ui.set_status(&msg);
+            });
         }
         Err(e) => show_localized_error(&frame, active_ui_lang(), &e),
     }
@@ -2937,7 +2823,10 @@ fn stop_model_flow() {
         let res = client.unload_model(&info).map_err(|e| e.to_string());
         run_on_ui(move || match res {
             Ok(msg) => {
-                with_ui(|ui| ui.set_status(&msg));
+                with_ui(|ui| {
+                    ui.refresh_models_async();
+                    ui.set_status(&msg);
+                });
             }
             Err(e) => {
                 if let Some(f) = ui_frame() {
@@ -3436,11 +3325,18 @@ fn run_agent_prompt(prompt: String, shown: String, images: Vec<ImageAttachment>,
                         &mut app_bridge,
                     )
                 },
-            )
-            .map_err(|e| e.to_string());
+            );
+        // The server no longer has this model, so the list on screen is stale.
+        let model_not_loaded = matches!(result, Err(AgentError::ModelNotLoaded { .. }));
+        let result = result.map_err(|e| e.to_string());
         batcher.flush();
         run_on_ui(move || {
-            with_ui(|ui| ui.finish_agent_ask(result, history));
+            with_ui(|ui| {
+                ui.finish_agent_ask(result, history);
+                if model_not_loaded {
+                    ui.refresh_models_async();
+                }
+            });
         });
     });
 }
@@ -3703,12 +3599,7 @@ struct AiEdit {
     after: u64,
 }
 
-fn text_hash(text: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    text.hash(&mut h);
-    h.finish()
-}
+use crate::embeddings::text_hash;
 
 /// Hides the floating bar shortly after the pointer left the editor or the bar, unless it is
 /// now on the bar or back in the editor by then.
@@ -4286,6 +4177,14 @@ fn dispatch_menu(id: Id) {
         }
         ID_AGENT_OUT_SELECT_ALL => {
             with_ui(|ui| ui.agent.select_all_output());
+        }
+        ID_AGENT_OUT_PASTE_PROMPT => {
+            with_ui(|ui| {
+                ui.agent.input.set_focus();
+                if let Some(msg) = ui.agent.paste_into_input() {
+                    ui.set_status(&msg);
+                }
+            });
         }
         ID_AGENT_IN_CUT => {
             with_ui(|ui| {
@@ -5180,6 +5079,7 @@ pub fn run(model: Arc<Mutex<AppModel>>) -> Result<(), Box<dyn std::error::Error>
             }
             builder = builder
                 .append_item(ID_AGENT_OUT_COPY_ALL, "Copy All", "")
+                .append_item(ID_AGENT_OUT_PASTE_PROMPT, "Paste into prompt", "")
                 .append_separator()
                 .append_item(ID_AGENT_OUT_SELECT_ALL, "Select All", "");
             let mut menu = builder.build();
@@ -5293,127 +5193,4 @@ fn indent_label(mode: &IndentMode) -> String {
         IndentMode::Tabs => "Tabs".into(),
         IndentMode::Spaces(n) => format!("Spaces: {n}"),
     }
-}
-
-/// Where a code reference clicked in the AI panel points.
-enum CodeTarget {
-    Symbol { path: PathBuf, line: usize, byte: usize, name: String },
-    Line { path: PathBuf, line: usize },
-    Report(PathBuf),
-    /// An HTML page that is not a Umbra report: the default browser shows it.
-    Browser(PathBuf),
-}
-
-/// First number after "line"/"lines"/"linha"/"línea"/"γραμμή"/"L" in `text`.
-fn mentioned_line(text: &str) -> Option<usize> {
-    let lower = text.to_lowercase();
-    for key in ["line ", "lines ", "linha ", "linhas ", "línea ", "líneas ", "γραμμή ", "γραμμές ", ":l", "#l"] {
-        if let Some(i) = lower.find(key) {
-            let digits: String = lower[i + key.len()..].chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(n) = digits.parse::<usize>() {
-                if n > 0 {
-                    return Some(n);
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Resolves a word clicked in the AI panel to project code: `file:line` / `file#L12`, a module
-/// file name (with a "line N" nearby), or a function / data type the CodeGraph knows
-/// (`name`, `Type::name`, `Type.name`). `context` is the transcript line around the word and
-/// picks among same-named symbols (the module or line it mentions).
-fn resolve_code_reference(m: &crate::app::AppModel, word: &str, context: &str) -> Option<CodeTarget> {
-    let find_file = |p: &str| -> Option<PathBuf> {
-        if let Some(path) = m.graph_module_path(p) {
-            return Some(path);
-        }
-        let candidate = PathBuf::from(p);
-        if candidate.is_absolute() && candidate.is_file() {
-            return Some(candidate);
-        }
-        // Project folders, their reports folders, and the open file's folder (and its reports).
-        let active = m.active_document().and_then(|d| d.path.clone());
-        let mut dirs = m.project_folders();
-        dirs.extend(project_dir_for(&m.settings, active.as_deref()));
-        dirs.extend(active.as_ref().and_then(|a| a.parent().map(PathBuf::from)));
-        let reports: Vec<PathBuf> = dirs.iter().map(|d| crate::reports::reports_dir(d)).collect();
-        dirs.extend(reports);
-        dirs.into_iter().map(|d| d.join(p)).find(|f| f.is_file())
-    };
-
-    // A workflow report (its .html or .json): open it in the report window.
-    let lower = word.to_ascii_lowercase();
-    if lower.ends_with(".html") || lower.ends_with(".json") {
-        if let Some(path) = find_file(word) {
-            let json = path.with_extension("json");
-            if json.is_file() && crate::reports::load(&json).is_ok() {
-                return Some(CodeTarget::Report(json));
-            }
-            if lower.ends_with(".html") {
-                return Some(CodeTarget::Browser(path));
-            }
-        }
-    }
-
-    // `path:line` or `path#Lline`.
-    let split = word
-        .rsplit_once("#L")
-        .or_else(|| word.rsplit_once(':'))
-        .filter(|(p, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) && p.contains('.'));
-    if let Some((p, n)) = split {
-        let p = p.trim_end_matches(":L").trim_end_matches(':');
-        if let (Some(path), Ok(line)) = (find_file(p), n.parse::<usize>()) {
-            return Some(CodeTarget::Line { path, line: line.max(1) });
-        }
-    }
-
-    // A module file name, e.g. `src/agent.rs` ("… src/agent.rs, line 640").
-    let looks_like_file = word.rsplit_once('.').is_some_and(|(stem, ext)| {
-        !stem.is_empty() && (1..=5).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric())
-    });
-    if looks_like_file && !word.contains("::") {
-        if let Some(path) = find_file(word) {
-            return Some(CodeTarget::Line { path, line: mentioned_line(context).unwrap_or(1) });
-        }
-    }
-
-    // A function or data type.
-    let segments: Vec<&str> = word.split([':', '.', '/', '\\', '#']).filter(|s| !s.is_empty()).collect();
-    let name = *segments.last()?;
-    let qualifier = segments.len().checked_sub(2).map(|i| segments[i]);
-    let hits = m.find_definitions(name);
-    let line_hint = mentioned_line(context);
-    let context_lower = context.to_lowercase();
-    let (hit, _) = hits
-        .into_iter()
-        .map(|(hit, parent)| {
-            let mut score = 0;
-            if qualifier.is_some() && parent.as_deref() == qualifier {
-                score += 4;
-            }
-            if let Some(n) = line_hint {
-                if (hit.start_line..=hit.end_line.max(hit.start_line)).contains(&n) {
-                    score += 3;
-                }
-            }
-            let file_name = std::path::Path::new(&hit.file)
-                .file_name()
-                .map(|f| f.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            if !file_name.is_empty() && context_lower.contains(&file_name) {
-                score += 2;
-            }
-            (hit, score)
-        })
-        .enumerate()
-        .max_by_key(|(i, (_, score))| (*score, std::cmp::Reverse(*i)))
-        .map(|(_, v)| v)?;
-    Some(CodeTarget::Symbol {
-        path: PathBuf::from(&hit.file),
-        line: hit.start_line,
-        byte: hit.start_byte,
-        name: hit.name,
-    })
 }

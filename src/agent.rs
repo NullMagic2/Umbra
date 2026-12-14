@@ -23,7 +23,7 @@ use thiserror::Error;
 
 const MAX_SYSTEM_MODULES: usize = 100;
 const MAX_ACTIVE_OUTLINE_CHARS: usize = 4_000;
-const MAX_SELECTION_CHARS: usize = 8_000;
+pub(crate) const MAX_SELECTION_CHARS: usize = 8_000;
 const TRACE_MAX_SYMBOLS: usize = 12;
 const TRACE_MAX_EDGES: usize = 24;
 
@@ -82,6 +82,7 @@ pub struct AgentClient {
     pub qwen4_alias: Option<String>,
     /// Extra top-level fields merged into every chat request (provider-specific sampling).
     request_overrides: serde_json::Map<String, Value>,
+    compaction: crate::compaction::CompactionConfig,
     client: Client,
     context_window: Arc<std::sync::atomic::AtomicUsize>,
     token_counter_available: Arc<std::sync::atomic::AtomicI8>,
@@ -98,6 +99,30 @@ pub struct ModelInfo {
     pub router_mode: bool,
     pub is_lora_adapter: bool,
     pub context_window: Option<usize>,
+}
+
+pub fn selectable_models(mut models: Vec<ModelInfo>) -> Vec<ModelInfo> {
+    models.retain(|m| !m.is_lora_adapter);
+    models.sort_by_key(|m| !m.loaded);
+    models
+}
+
+/// Retain the user's choice among running models. Leave inactive models for manual loading.
+pub fn preferred_model(models: &[ModelInfo], saved: Option<&str>) -> Option<usize> {
+    models.iter().position(|m| m.loaded && Some(m.id.as_str()) == saved)
+        .or_else(|| models.iter().position(|m| m.loaded))
+}
+
+/// Status-bar summary for a `selectable_models`-sorted list (loaded models first).
+pub fn format_model_status(models: &[ModelInfo]) -> String {
+    match models.partition_point(|m| m.loaded) {
+        0 if models.is_empty() => {
+            "No models available. Load a model on the server and refresh.".to_owned()
+        }
+        0 => "No model loaded. Select a model and click Load.".to_owned(),
+        1 => format!("Loaded model: {}", models[0].id),
+        n => format!("{n} models loaded. Open the model list to switch."),
+    }
 }
 
 /// What a tree workflow report is about.
@@ -295,11 +320,17 @@ impl AgentClient {
             qwen4_effort: Default::default(),
             qwen4_alias: None,
             request_overrides: Default::default(),
+            compaction: crate::compaction::CompactionConfig::default(),
             client,
             context_window: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             token_counter_available: Arc::new(std::sync::atomic::AtomicI8::new(0)),
             prompt_bytes_per_token: Arc::new(std::sync::atomic::AtomicU64::new(3.5_f64.to_bits())),
         })
+    }
+
+    pub fn with_compaction(mut self, config: crate::compaction::CompactionConfig) -> Self {
+        self.compaction = config.normalized();
+        self
     }
 
     pub fn with_request_overrides(mut self, overrides: serde_json::Map<String, Value>) -> Self {
@@ -338,6 +369,117 @@ impl AgentClient {
 
     pub fn set_context_window(&self, tokens: Option<usize>) {
         self.context_window.store(tokens.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    /// Sends a single fast non-streaming, no-thinking summarization call to compact earlier
+    /// conversation turns while reusing the KV prefix cache when tools are present.
+    fn summarize_compaction_request(
+        &self,
+        model: &str,
+        req_messages: &[Value],
+        tools: Option<&Value>,
+        cancel: &AtomicBool,
+    ) -> Result<String, String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled".to_owned());
+        }
+        let mut payload = json!({
+            "model": model,
+            "messages": req_messages,
+            "temperature": 0.2,
+            "stream": false,
+            "chat_template_kwargs": {"enable_thinking": false},
+        });
+        if let Some(defs) = tools {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("tools".to_owned(), defs.clone());
+                obj.insert("tool_choice".to_owned(), Value::String("none".to_owned()));
+            }
+        }
+        let attempt = |body: &Value| -> Result<String, String> {
+            let resp = self
+                .authorized(self.client.post(self.url("/v1/chat/completions")))
+                .json(body)
+                .timeout(Duration::from_secs(90))
+                .send()
+                .map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let txt = resp.text().unwrap_or_default();
+                return Err(format!("HTTP {status}: {txt}"));
+            }
+            let val: Value = resp.json().map_err(|e| e.to_string())?;
+            let content = val
+                .pointer("/choices/0/message/content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let clean = strip_think_blocks(content);
+            if clean.is_empty() {
+                Err("Empty compaction summary".to_owned())
+            } else {
+                Ok(clean)
+            }
+        };
+        match attempt(&payload) {
+            Ok(text) => Ok(text),
+            Err(_) if tools.is_some() => {
+                // Retry cleanly without tools/tool_choice for servers that reject tool_choice="none".
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.remove("tools");
+                    obj.remove("tool_choice");
+                }
+                attempt(&payload)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Manually compacts stored conversation history (e.g. from `Agent -> Compact conversation`),
+    /// using the active model for structured summarization with automatic extractive fallback.
+    pub fn compact_conversation_now(
+        &self,
+        model: Option<&str>,
+        history: &mut ConversationHistory,
+        cancel: &AtomicBool,
+    ) -> Result<crate::compaction::CompactionReport, String> {
+        let mut messages = vec![json!({
+            "role": "system",
+            "content": "Umbra conversation compaction session."
+        })];
+        messages.extend(history.transcript.iter().cloned());
+        let covered = history.transcript_covers.min(history.messages.len());
+        for old in &history.messages[covered..] {
+            messages.push(json!({
+                "role": match old.role {
+                    ChatRole::User => "user",
+                    ChatRole::Assistant => "assistant",
+                },
+                "content": old.content,
+            }));
+        }
+        let split = crate::compaction::find_compaction_split(
+            &messages,
+            self.compaction.keep_recent_turns.min(2),
+        )
+        .or_else(|| crate::compaction::find_compaction_split(&messages, 1))
+        .ok_or_else(|| "Conversation is already short; nothing to compact yet.".to_owned())?;
+        let window = self.context_window.load(Ordering::Relaxed);
+        let bpt = f64::from_bits(self.prompt_bytes_per_token.load(Ordering::Relaxed));
+        let model_id = model.filter(|m| !m.trim().is_empty());
+        let report = crate::compaction::compact_messages_with(
+            &mut messages,
+            split,
+            window,
+            bpt,
+            |req| match model_id {
+                Some(id) => self.summarize_compaction_request(id, req, None, cancel),
+                None => Err("No model selected".to_owned()),
+            },
+        )
+        .ok_or_else(|| "Conversation could not be compacted further.".to_owned())?;
+        history.remember_request(messages.split_off(1));
+        Ok(report)
     }
 
     fn count_request_tokens(&self, payload: &Value) -> Result<usize, String> {
@@ -384,32 +526,43 @@ impl AgentClient {
     }
 
     fn auth_error(&self, body: String) -> AgentError {
-        if self.has_api_key() {
-            AgentError::AuthenticationFailed {
-                provider: self.provider.label(),
-                url: self.base_url.clone(),
-                body,
+        auth_error_for(self.provider, &self.base_url, self.has_api_key(), body)
+    }
+
+    fn post_model_endpoints<F>(
+        &self,
+        endpoints: &[&str],
+        payload: &Value,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+        mut on_attempt: F,
+    ) -> Result<bool, AgentError>
+    where
+        F: FnMut(&str),
+    {
+        for ep in endpoints {
+            if let Some(c) = cancel {
+                check_cancel(c)?;
             }
-        } else {
-            let message = match self.provider {
-                AiProvider::UnslothStudio => format!(
-                    "Unsloth Studio was detected at {}, but the OpenAI-compatible API requires an API key. Copy one from Unsloth Studio > Settings > API and paste it into Umbra Preferences, or set UNSLOTH_API_KEY.",
-                    self.base_url
-                ),
-                AiProvider::Strata => format!(
-                    "Strata was detected at {}, but the OpenAI-compatible API requires an API key. Enter it in Umbra Preferences, or set STRATA_API_KEY.",
-                    self.base_url
-                ),
-                AiProvider::LlamaCpp => format!(
-                    "llama.cpp server was detected at {}, but requires an API key. Enter it in Umbra Preferences, or set LLAMACPP_API_KEY.",
-                    self.base_url
-                ),
-            };
-            AgentError::AuthenticationRequired {
-                url: self.base_url.clone(),
-                message,
+            on_attempt(ep);
+            match self
+                .authorized(self.client.post(self.url(ep)))
+                .timeout(timeout)
+                .json(payload)
+                .send()
+            {
+                Ok(r) if r.status().is_success() => return Ok(true),
+                Ok(r) if r.status().as_u16() == 404 || r.status().as_u16() == 405 => continue,
+                Ok(r) => return Err(http_error(self.provider, r)),
+                Err(source) => {
+                    return Err(AgentError::Request {
+                        provider: self.provider.label(),
+                        source,
+                    })
+                }
             }
         }
+        Ok(false)
     }
 
     pub fn list_models(&self) -> Result<Vec<ModelInfo>, AgentError> {
@@ -450,76 +603,49 @@ impl AgentClient {
         check_cancel(cancel)?;
         on_progress(10, &format!("Requesting load for {}…", model.id));
 
+        let mut payload = json!({ "model": model.id });
+        if let Some(mp) = &model.model_path {
+            payload["model_path"] = Value::String(mp.clone());
+        }
         match self.provider {
             AiProvider::LlamaCpp => {
                 if !model.router_mode && model.loaded {
                     on_progress(100, "Single-model llama.cpp server is already loaded.");
-                    return Ok(format!("{} is already active on single-model llama.cpp server.", model.id));
+                    return Ok(format!(
+                        "{} is already active on single-model llama.cpp server.",
+                        model.id
+                    ));
                 }
-                let resp = self
-                    .authorized(self.client.post(self.url("/models/load")))
-                    .timeout(Duration::from_secs(300))
-                    .json(&json!({ "model": model.id }))
-                    .send();
-                match resp {
-                    Ok(r) if r.status().is_success() => {
-                        on_progress(70, "Waiting for llama.cpp model readiness…");
-                        self.poll_model_loaded(&model.id, cancel, &mut on_progress)?;
-                        on_progress(100, "Model loaded.");
-                        Ok(format!("Loaded {} on llama.cpp.", model.id))
-                    }
-                    Ok(r) if r.status().as_u16() == 404 || r.status().as_u16() == 405 => {
-                        on_progress(100, "Single-model llama.cpp server detected.");
-                        Ok(format!(
-                            "llama.cpp is running in single-model mode; {} is already served.",
-                            model.id
-                        ))
-                    }
-                    Ok(r) => Err(http_error(self.provider, r)),
-                    Err(source) => Err(AgentError::Request {
-                        provider: self.provider.label(),
-                        source,
-                    }),
+                if self.post_model_endpoints(
+                    &["/models/load"],
+                    &json!({ "model": model.id }),
+                    Duration::from_secs(300),
+                    Some(cancel),
+                    |_| {},
+                )? {
+                    on_progress(70, "Waiting for llama.cpp model readiness…");
+                    self.poll_model_loaded(&model.id, cancel, &mut on_progress)?;
+                    on_progress(100, "Model loaded.");
+                    Ok(format!("Loaded {} on llama.cpp.", model.id))
+                } else {
+                    on_progress(100, "Single-model llama.cpp server detected.");
+                    Ok(format!(
+                        "llama.cpp is running in single-model mode; {} is already served.",
+                        model.id
+                    ))
                 }
             }
             AiProvider::UnslothStudio | AiProvider::Strata => {
-                let mut payload = json!({ "model": model.id });
-                if let Some(mp) = &model.model_path {
-                    payload["model_path"] = Value::String(mp.clone());
-                }
                 let endpoints = ["/api/models/load", "/models/load", "/v1/models/load"];
-                let mut last_err = None;
-                for ep in endpoints {
-                    check_cancel(cancel)?;
-                    on_progress(35, &format!("Loading {} via {ep}…", model.id));
-                    match self
-                        .authorized(self.client.post(self.url(ep)))
-                        .timeout(Duration::from_secs(300))
-                        .json(&payload)
-                        .send()
-                    {
-                        Ok(r) if r.status().is_success() => {
-                            on_progress(100, "Model loaded.");
-                            return Ok(format!("Loaded {}.", model.id));
-                        }
-                        Ok(r) if r.status().as_u16() == 404 || r.status().as_u16() == 405 => {
-                            continue;
-                        }
-                        Ok(r) => {
-                            last_err = Some(http_error(self.provider, r));
-                            break;
-                        }
-                        Err(e) => {
-                            last_err = Some(AgentError::Request {
-                                provider: self.provider.label(),
-                                source: e,
-                            });
-                            break;
-                        }
-                    }
-                }
-                if let Some(err) = last_err {
-                    Err(err)
+                if self.post_model_endpoints(
+                    &endpoints,
+                    &payload,
+                    Duration::from_secs(300),
+                    Some(cancel),
+                    |ep| on_progress(35, &format!("Loading {} via {ep}…", model.id)),
+                )? {
+                    on_progress(100, "Model loaded.");
+                    Ok(format!("Loaded {}.", model.id))
                 } else {
                     on_progress(100, "Model ready (on-demand backend).");
                     Ok(format!("{} selected (backend loads on demand).", model.id))
@@ -539,30 +665,14 @@ impl AgentClient {
                 &["/api/models/unload", "/models/unload", "/v1/models/unload"]
             }
         };
-        for ep in endpoints {
-            match self
-                .authorized(self.client.post(self.url(ep)))
-                .timeout(Duration::from_secs(30))
-                .json(&payload)
-                .send()
-            {
-                Ok(r) if r.status().is_success() => {
-                    return Ok(format!("Stopped {}.", model.id));
-                }
-                Ok(r) if r.status().as_u16() == 404 || r.status().as_u16() == 405 => continue,
-                Ok(r) => return Err(http_error(self.provider, r)),
-                Err(source) => {
-                    return Err(AgentError::Request {
-                        provider: self.provider.label(),
-                        source,
-                    })
-                }
-            }
+        if self.post_model_endpoints(endpoints, &payload, Duration::from_secs(30), None, |_| {})? {
+            Ok(format!("Stopped {}.", model.id))
+        } else {
+            Ok(format!(
+                "Stop/unload endpoint is not exposed by this {} server (single-model mode).",
+                self.provider.label()
+            ))
         }
-        Ok(format!(
-            "Stop/unload endpoint is not exposed by this {} server (single-model mode).",
-            self.provider.label()
-        ))
     }
 
     fn poll_model_loaded<F>(
@@ -742,8 +852,9 @@ impl AgentClient {
     {
         let mut final_answer = String::new();
         let qwen4 = crate::settings::is_qwen4(model) || self.qwen4_alias.as_deref() == Some(model);
-        let current_task = messages.len().saturating_sub(1);
+        let mut current_task = messages.len().saturating_sub(1);
         let started = Instant::now();
+        let mut last_failed_compact_fp: Option<u64> = None;
 
         // The request runs until the model answers without calling a tool, or is stopped.
         let mut round = 0usize;
@@ -786,22 +897,73 @@ impl AgentClient {
                 }
             }
 
-            let window=self.context_window.load(Ordering::Relaxed);
-            if window>0 {
-                let (_,changed)=crate::context_window::fit_request(&mut payload,window,current_task,|payload|self.count_request_tokens(payload))
-                    .map_err(AgentError::ModelLifecycle)?;
-                if changed { emit(AgentEvent::Progress(format!("Fitting request to the model's {window}-token context; complete chat history remains saved."))); }
+            let window = self.context_window.load(Ordering::Relaxed);
+            // Automatic Polystrata-inspired conversation compaction every X thousand tokens.
+            if history.is_some() && self.compaction.enabled {
+                let threshold = self.compaction.effective_threshold(window);
+                if let Ok(tokens) = self.count_request_tokens(&payload) {
+                    let bpt = f64::from_bits(self.prompt_bytes_per_token.load(Ordering::Relaxed));
+                    if let Some(split) = crate::compaction::should_auto_compact(
+                        messages,
+                        tokens,
+                        threshold,
+                        self.compaction.keep_recent_turns,
+                        bpt,
+                    ) {
+                        let fp = crate::compaction::slice_fingerprint(&messages[1..split]);
+                        if last_failed_compact_fp != Some(fp) {
+                            emit(AgentEvent::Progress(format!(
+                                "Compacting conversation ({} tokens ≥ {} threshold)…",
+                                crate::compaction::format_tokens(tokens),
+                                crate::compaction::format_tokens(threshold),
+                            )));
+                            if let Some(report) = crate::compaction::compact_messages_with(
+                                messages,
+                                split,
+                                window,
+                                bpt,
+                                |req| self.summarize_compaction_request(model, req, tools, cancel),
+                            ) {
+                                let removed = split.saturating_sub(2);
+                                current_task = current_task.saturating_sub(removed).max(1).min(messages.len().saturating_sub(1));
+                                payload["messages"] = json!(&*messages);
+                                emit(AgentEvent::Progress(report.summary_line()));
+                                if !report.used_llm && report.after_tokens >= report.before_tokens {
+                                    last_failed_compact_fp = Some(fp);
+                                } else {
+                                    last_failed_compact_fp = None;
+                                }
+                            } else {
+                                last_failed_compact_fp = Some(fp);
+                            }
+                        }
+                    }
+                }
             }
-            let (content, tool_calls) = self.send_and_stream_cancellable(
+            if window > 0 {
+                let (_, changed) = crate::context_window::fit_request(
+                    &mut payload,
+                    window,
+                    current_task,
+                    |payload| self.count_request_tokens(payload),
+                )
+                .map_err(AgentError::ModelLifecycle)?;
+                if changed {
+                    emit(AgentEvent::Progress(format!(
+                        "Fitting request to the model's {window}-token context; complete chat history remains saved."
+                    )));
+                }
+            }
+            let stream_result = self.send_and_stream_cancellable(
                 &payload, round, started, cancel, stream_to_user,
                 &mut |event| match event {
                     AgentEvent::Usage { prompt_tokens, completion_tokens } => {
-                        let (bytes,images)=crate::context_window::estimate_size(&payload);
-                        if prompt_tokens>0 && images==0 {
-                            let ratio=(bytes as f64 / prompt_tokens as f64).clamp(0.5,16.0);
-                            self.prompt_bytes_per_token.store(ratio.to_bits(),Ordering::Relaxed);
+                        let (bytes, images) = crate::context_window::estimate_size(&payload);
+                        if prompt_tokens > 0 && images == 0 {
+                            let ratio = (bytes as f64 / prompt_tokens as f64).clamp(0.5, 16.0);
+                            self.prompt_bytes_per_token.store(ratio.to_bits(), Ordering::Relaxed);
                         }
-                        emit(AgentEvent::Usage {prompt_tokens,completion_tokens});
+                        emit(AgentEvent::Usage { prompt_tokens, completion_tokens });
                     }
                     AgentEvent::Reasoning(chunk) if qwen4 && self.enable_thinking => {
                         reasoning.push_str(&chunk);
@@ -809,7 +971,58 @@ impl AgentClient {
                     }
                     other => emit(other),
                 },
-            )?;
+            );
+            let (content, tool_calls) = match stream_result {
+                Ok(pair) => pair,
+                Err(err)
+                    if history.is_some()
+                        && crate::compaction::is_context_overflow_error(&err.to_string()) =>
+                {
+                    // Emergency overflow recovery: compact aggressively and retry once.
+                    let bpt = f64::from_bits(self.prompt_bytes_per_token.load(Ordering::Relaxed));
+                    if let Some(split) = crate::compaction::find_compaction_split(messages, 1) {
+                        emit(AgentEvent::Progress(
+                            "Context overflow detected — compacting earlier conversation and retrying…".to_owned(),
+                        ));
+                        if let Some(report) = crate::compaction::compact_messages_with(
+                            messages,
+                            split,
+                            window,
+                            bpt,
+                            |req| self.summarize_compaction_request(model, req, tools, cancel),
+                        ) {
+                            let removed = split.saturating_sub(2);
+                            current_task = current_task.saturating_sub(removed).max(1).min(messages.len().saturating_sub(1));
+                            payload["messages"] = json!(&*messages);
+                            emit(AgentEvent::Progress(report.summary_line()));
+                            reasoning.clear();
+                            self.send_and_stream_cancellable(
+                                &payload, round, started, cancel, stream_to_user,
+                                &mut |event| match event {
+                                    AgentEvent::Usage { prompt_tokens, completion_tokens } => {
+                                        let (bytes, images) = crate::context_window::estimate_size(&payload);
+                                        if prompt_tokens > 0 && images == 0 {
+                                            let ratio = (bytes as f64 / prompt_tokens as f64).clamp(0.5, 16.0);
+                                            self.prompt_bytes_per_token.store(ratio.to_bits(), Ordering::Relaxed);
+                                        }
+                                        emit(AgentEvent::Usage { prompt_tokens, completion_tokens });
+                                    }
+                                    AgentEvent::Reasoning(chunk) if qwen4 && self.enable_thinking => {
+                                        reasoning.push_str(&chunk);
+                                        emit(AgentEvent::Reasoning(chunk));
+                                    }
+                                    other => emit(other),
+                                },
+                            )?
+                        } else {
+                            return Err(err);
+                        }
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            };
             if tool_calls.is_empty() {
                 append_round_text(&mut final_answer, &content);
                 // If the user queued a follow-up while the model was finishing this reply,
@@ -1186,7 +1399,6 @@ impl AgentClient {
             }),
             json!({ "role": "user", "content": question }),
         ];
-        let mut journal = String::new();
         let res = self.run_tool_loop(
             model,
             false,
@@ -1214,7 +1426,6 @@ impl AgentClient {
                     Ok(v) => code.tool_result(tname, &v),
                     Err(e) => format!("ERROR: invalid JSON for {tname}: {e}"),
                 };
-                journal.push_str(&format!("\n- {tname}({targs}) -> {}\n", truncate(&out, 400)));
                 ToolOutput::text(out)
             },
         );
@@ -1719,23 +1930,10 @@ impl AgentClient {
             let status = response.status().as_u16();
             if status == 401 || status == 403 {
                 let body = response.text().unwrap_or_default();
-                let err = if api_key.as_deref().is_some_and(|v| !v.is_empty()) {
-                    AgentError::AuthenticationFailed {
-                        provider: provider.label(),
-                        url: base_url,
-                        body,
-                    }
-                } else {
-                    AgentError::AuthenticationRequired {
-                        url: base_url.clone(),
-                        message: format!(
-                            "{} at {} requires an API key. Enter it in Umbra Preferences.",
-                            provider.label(),
-                            base_url
-                        ),
-                    }
-                };
-                let _ = tx.send(StreamMsg::Error(err));
+                let has_key = api_key.as_deref().is_some_and(|v| !v.is_empty());
+                let _ = tx.send(StreamMsg::Error(auth_error_for(
+                    provider, &base_url, has_key, body,
+                )));
                 return;
             }
             if !response.status().is_success() {
@@ -2311,89 +2509,84 @@ fn build_user_message(text: &str, images: &[ImageAttachment]) -> Value {
     json!({"role": "user", "content": parts})
 }
 
+fn trace_tool_def() -> Value {
+    crate::util::tool_def(
+        "trace_tool",
+        "Run a bounded CodeGraph dependency trace (up to 12 symbols, 24 edges, depth 1-3).",
+        json!({"module": {"type": "string"}, "symbol_id": {"type": "string"}, "depth": {"type": "integer", "default": 2}}),
+        &["module", "symbol_id"],
+    )
+}
+
+fn semantic_search_tool_def() -> Value {
+    crate::util::tool_def(
+        "project_semantic_search",
+        "Search the indexed project using hybrid (exact + BM25 + semantic) or semantic embeddings.",
+        json!({"query": {"type": "string"}, "max_results": {"type": "integer"}}),
+        &["query"],
+    )
+}
+
 fn build_tool_definitions(
     code: &CodeGraphSnapshot,
     settings: &Settings,
     tool_mode: ToolExecutionMode,
     report_tool: bool,
 ) -> Option<Value> {
+    use crate::util::tool_def;
     let mut defs = vec![crate::milestone_progress::tool_definition()];
     if let Value::Array(cg) = codegraph_tool_definitions() { defs.extend(cg); }
     if !code.is_empty() {
-        defs.push(json!({
-            "type": "function",
-            "function": {
-                "name": "research_tool",
-                "description": "Delegate a focused codebase research question to an isolated worker with its own lookup journal.",
-                "parameters": {"type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]}
-            }
-        }));
-        defs.push(json!({
-            "type": "function",
-            "function": {
-                "name": "trace_tool",
-                "description": "Run a bounded CodeGraph dependency trace (up to 12 symbols, 24 edges, depth 1-3).",
-                "parameters": {"type": "object", "properties": {"module": {"type": "string"}, "symbol_id": {"type": "string"}, "depth": {"type": "integer", "default": 2}}, "required": ["module", "symbol_id"]}
-            }
-        }));
-        defs.push(json!({
-            "type": "function",
-            "function": {
-                "name": "check_memory",
-                "description": "Trace a symbol and run an isolated memory/lifetime safety review.",
-                "parameters": {"type": "object", "properties": {"module": {"type": "string"}, "symbol_id": {"type": "string"}}, "required": ["module", "symbol_id"]}
-            }
-        }));
+        defs.push(tool_def(
+            "research_tool",
+            "Delegate a focused codebase research question to an isolated worker.",
+            json!({"question": {"type": "string"}}),
+            &["question"],
+        ));
+        defs.push(trace_tool_def());
+        defs.push(tool_def(
+            "check_memory",
+            "Trace a symbol and run an isolated memory/lifetime safety review.",
+            json!({"module": {"type": "string"}, "symbol_id": {"type": "string"}}),
+            &["module", "symbol_id"],
+        ));
     }
-    defs.push(json!({
-        "type": "function",
-        "function": {
-            "name": "validate_tool",
-            "description": "Validate code against configured project validation criteria and populate the Validation Findings panel.",
-            "parameters": {"type": "object", "properties": {"file_path": {"type": "string"}, "code": {"type": "string"}}}
-        }
-    }));
+    defs.push(tool_def(
+        "validate_tool",
+        "Validate code against configured project validation criteria and populate the Validation Findings panel.",
+        json!({"file_path": {"type": "string"}, "code": {"type": "string"}}),
+        &[],
+    ));
     if settings.project_embeddings.enabled {
-        defs.push(json!({
-            "type": "function",
-            "function": {
-                "name": "project_semantic_search",
-                "description": "Search the indexed project using hybrid (exact + BM25 + semantic) or semantic embeddings.",
-                "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "max_results": {"type": "integer"}}, "required": ["query"]}
-            }
-        }));
+        defs.push(semantic_search_tool_def());
     }
     if settings.knowledge_base.resources.iter().any(|r| r.enabled) {
         if let Value::Array(kb) = knowledge_tool_definitions() {
             defs.extend(kb);
         }
         if settings.knowledge_base.use_retrieval_subagent {
-            defs.push(json!({
-                "type": "function",
-                "function": {
-                    "name": "knowledge_research",
-                    "description": "Delegate a documentation lookup to an isolated ChromaDB retrieval subagent.",
-                    "parameters": {"type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]}
-                }
-            }));
+            defs.push(tool_def(
+                "knowledge_research",
+                "Delegate a documentation lookup to an isolated ChromaDB retrieval subagent.",
+                json!({"question": {"type": "string"}}),
+                &["question"],
+            ));
         }
     }
     if report_tool {
-        defs.push(json!({
-            "type": "function",
-            "function": {
-                "name": "generate_report",
-                "description": "Create a workflow report (summary, role, variables, flow diagram with function and line, callers and callees, risks) and give the user a link to open it. \
-                     Create a NEW Umbra structured code workflow report only when explicitly requested. This tool does not update ordinary project files, milestone trackers, HTML reports or an existing document. For those tasks independently locate, read and edit the actual project file with the normal file tools. Do not create a new report as a substitute for editing an existing file. \
-                     Leave module and symbol_id out to report on the file open in the editor.",
-                "parameters": {"type": "object", "properties": {
-                    "topic": {"type": "string", "description": "What the user wants explained, in their words, e.g. 'what this file does' or 'how config flows into render'."},
-                    "module": {"type": "string", "description": "CodeGraph module to report on; defaults to the open file."},
-                    "symbol_id": {"type": "string", "description": "A CodeGraph symbol_id to focus on one function or type."},
-                    "name": {"type": "string", "description": "Short file name for the report, e.g. 'config_flow'."}
-                }, "required": ["topic"]}
-            }
-        }));
+        defs.push(tool_def(
+            "generate_report",
+            "Create a workflow report (summary, role, variables, flow diagram with function and line, callers and callees, risks) and give the user a link to open it. \
+             Create a NEW Umbra structured code workflow report only when explicitly requested. This tool does not update ordinary project files, milestone trackers, HTML reports or an existing document. For those tasks independently locate, read and edit the actual project file with the normal file tools. Do not create a new report as a substitute for editing an existing file. \
+             Leave module and symbol_id out to report on the file open in the editor.",
+            json!({
+                "topic": {"type": "string", "description": "What the user wants explained, in their words, e.g. 'what this file does' or 'how config flows into render'."},
+                "module": {"type": "string", "description": "CodeGraph module to report on; defaults to the open file."},
+                "symbol_id": {"type": "string", "description": "A CodeGraph symbol_id to focus on one function or type."},
+                "name": {"type": "string", "description": "Short file name for the report, e.g. 'config_flow'."}
+            }),
+            &["topic"],
+        ));
     }
     if tool_mode != ToolExecutionMode::Off {
         defs.extend(tools::computer_tool_definitions(&settings.tool_permissions));
@@ -2407,33 +2600,35 @@ fn research_worker_tool_definitions(code: &CodeGraphSnapshot, settings: &Setting
         if let Value::Array(cg) = codegraph_tool_definitions() {
             defs.extend(cg.into_iter().filter(|tool| tool["function"]["name"] != "codegraph_open_file"));
         }
-        defs.push(json!({
-            "type": "function",
-            "function": {
-                "name": "trace_tool",
-                "description": "Bounded CodeGraph dependency trace (12 symbols, 24 edges, depth 1-3).",
-                "parameters": {"type": "object", "properties": {"module": {"type": "string"}, "symbol_id": {"type": "string"}, "depth": {"type": "integer", "default": 2}}, "required": ["module", "symbol_id"]}
-            }
-        }));
+        defs.push(trace_tool_def());
     }
     if settings.project_embeddings.enabled {
-        defs.push(json!({
-            "type": "function",
-            "function": {
-                "name": "project_semantic_search",
-                "description": "Hybrid/semantic search across the project embedding cache.",
-                "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}
-            }
-        }));
+        defs.push(semantic_search_tool_def());
     }
     Value::Array(defs)
 }
 
 fn knowledge_tool_definitions() -> Value {
-    json!([
-        {"type":"function","function":{"name":"knowledge_semantic_search","description":"Semantic search across enabled local ChromaDB documentation resources.","parameters":{"type":"object","properties":{"query":{"type":"string"},"max_entries":{"type":"integer"}},"required":["query"]}}},
-        {"type":"function","function":{"name":"knowledge_fetch_function","description":"Fetch documentation snippets describing a function or method from ChromaDB.","parameters":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}},
-        {"type":"function","function":{"name":"knowledge_fetch_structure","description":"Fetch documentation snippets describing a struct, class, enum, or type from ChromaDB.","parameters":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}
+    use crate::util::tool_def;
+    Value::Array(vec![
+        tool_def(
+            "knowledge_semantic_search",
+            "Semantic search across enabled local ChromaDB documentation resources.",
+            json!({"query": {"type": "string"}, "max_entries": {"type": "integer"}}),
+            &["query"],
+        ),
+        tool_def(
+            "knowledge_fetch_function",
+            "Fetch documentation snippets describing a function or method from ChromaDB.",
+            json!({"name": {"type": "string"}}),
+            &["name"],
+        ),
+        tool_def(
+            "knowledge_fetch_structure",
+            "Fetch documentation snippets describing a struct, class, enum, or type from ChromaDB.",
+            json!({"name": {"type": "string"}}),
+            &["name"],
+        ),
     ])
 }
 
@@ -2681,6 +2876,31 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), AgentError> {
     }
 }
 
+fn auth_error_for(provider: AiProvider, base_url: &str, has_key: bool, body: String) -> AgentError {
+    if has_key {
+        return AgentError::AuthenticationFailed {
+            provider: provider.label(),
+            url: base_url.to_owned(),
+            body,
+        };
+    }
+    let message = match provider {
+        AiProvider::UnslothStudio => format!(
+            "Unsloth Studio was detected at {base_url}, but the OpenAI-compatible API requires an API key. Copy one from Unsloth Studio > Settings > API and paste it into Umbra Preferences, or set UNSLOTH_API_KEY."
+        ),
+        AiProvider::Strata => format!(
+            "Strata was detected at {base_url}, but the OpenAI-compatible API requires an API key. Enter it in Umbra Preferences, or set STRATA_API_KEY."
+        ),
+        AiProvider::LlamaCpp => format!(
+            "llama.cpp server was detected at {base_url}, but requires an API key. Enter it in Umbra Preferences, or set LLAMACPP_API_KEY."
+        ),
+    };
+    AgentError::AuthenticationRequired {
+        url: base_url.to_owned(),
+        message,
+    }
+}
+
 fn http_error(provider: AiProvider, response: Response) -> AgentError {
     let status = response.status().as_u16();
     let body = response.text().unwrap_or_default();
@@ -2711,15 +2931,7 @@ fn decode_response(provider: AiProvider, response: Response) -> Result<Value, Ag
 }
 
 fn truncate(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
-    }
-    let end = text
-        .char_indices()
-        .nth(max_chars)
-        .map(|(i, _)| i)
-        .unwrap_or(text.len());
-    format!("{}\n… [truncated]", &text[..end])
+    crate::util::truncate_block(text, max_chars)
 }
 
 fn between(text: &str, start: &str, end: &str) -> Option<String> {
@@ -3019,12 +3231,8 @@ mod tests {
 /// `module: "src/app.rs", start_line: 10`. Long values are shortened.
 pub fn summarize_tool_args(arguments: &str) -> String {
     fn short(s: &str, max: usize) -> String {
-        let one_line: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-        if one_line.chars().count() > max {
-            format!("{}…", one_line.chars().take(max).collect::<String>())
-        } else {
-            one_line
-        }
+        let one_line = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        crate::util::truncate_ellipsis(&one_line, max)
     }
     let Ok(Value::Object(map)) = serde_json::from_str::<Value>(arguments) else {
         return short(arguments.trim(), 80);
@@ -3231,6 +3439,27 @@ mod loop_tests {
         assert!(!crate::settings::is_qwen4("qwen3-4b"));
         let info=extract_model_infos(&json!({"data":[{"id":"local","architecture":"qwen4exp"}]}));
         assert!(info[0].qwen4);
+    }
+
+    #[test]
+    fn refresh_follows_the_loaded_model_and_keeps_valid_choices() {
+        let old = "qwen4-35b-a3b-ud-iq4_xs";
+        let live = "thinkingcap-qwen4-35b-a3b-q4_k_m";
+        let mut models = selectable_models(extract_model_infos(&json!({"data": [
+            {"id": "adapter.gguf", "is_adapter": true, "status": {"value": "loaded"}},
+            {"id": old, "status": {"value": "unloaded"}},
+            {"id": live, "status": {"value": "loaded"}}
+        ]})));
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, live);
+        assert!(models[0].qwen4);
+        assert_eq!(preferred_model(&models, Some(old)), Some(0));
+        assert_eq!(preferred_model(&models[..1], Some(old)), Some(0));
+        models[1].loaded = true;
+        assert_eq!(preferred_model(&models, Some(old)), Some(1));
+        models.iter_mut().for_each(|m| m.loaded = false);
+        assert_eq!(preferred_model(&models, Some(old)), None);
+        assert_eq!(preferred_model(&[], Some(old)), None);
     }
 
     #[test]

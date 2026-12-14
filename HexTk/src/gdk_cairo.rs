@@ -1140,67 +1140,6 @@ pub async fn cairo_set_source_window(
     context.set_source_surface(&surface, x, y)
 }
 
-/// GDK's software path: paint the framebuffer's GL-coordinate source rectangle OVER at the context
-/// origin with device scale buffer_scale, restoring context state; no alpha means opaque.
-pub fn cairo_draw_from_gl(
-    context: &GdkRasterContext,
-    window: &GdkWindow,
-    framebuffer: &crate::gdk_gl::GdkGlFramebuffer,
-    session: &crate::gdk_gl::GdkGlSession,
-    buffer_scale: i32,
-    source: GdkRectangle,
-) -> Result<(), GdkRasterError> {
-    let GdkRectangle {
-        x,
-        y,
-        width,
-        height,
-    } = source;
-    context.ensure_valid()?;
-    if window.is_destroyed() {
-        return Err(GdkRasterError::InvalidContext);
-    }
-    let scale = u32::try_from(buffer_scale)
-        .ok()
-        .filter(|scale| *scale > 0)
-        .and_then(|scale| ScaleFactor::new(scale, 1).ok())
-        .ok_or(GdkRasterError::InvalidScale)?;
-    if width <= 0 || height <= 0 {
-        return Err(GdkRasterError::InvalidSize);
-    }
-    let pixels = framebuffer
-        .read_pixels(session)
-        .map_err(|_| GdkRasterError::Unsupported("GL framebuffer readback failed"))?;
-    let source = pixels.dimensions();
-    let top = i64::from(source.height()) - i64::from(y) - i64::from(height);
-    let read = PixelRect::new(i64::from(x), top, width as u32, height as u32)?;
-    let mut image = CpuSurface::new(
-        PixelDimensions::new(width as u32, height as u32)?,
-        RgbaPixel::TRANSPARENT,
-    )?;
-    if let Some(visible) = read.intersection(source.bounds()) {
-        image.blit(
-            &pixels,
-            visible,
-            visible.x() - read.x(),
-            visible.y() - read.y(),
-        )?;
-    }
-    let content = if framebuffer.options().alpha {
-        GdkRasterContent::ColorAlpha
-    } else {
-        GdkRasterContent::Color
-    };
-    let surface =
-        GdkRasterSurface::new_with_content(image, scale, [0.0; 2], RgbProfile::Srgb, content)?;
-    context.save()?;
-    let painted = context
-        .set_source_surface(&surface, 0.0, 0.0)
-        .and_then(|()| context.paint());
-    context.restore()?;
-    painted.map(drop)
-}
-
 pub fn cairo_get_drawing_context(context: &GdkRasterContext) -> Option<GdkDrawingContext> {
     context.drawing_context()
 }
