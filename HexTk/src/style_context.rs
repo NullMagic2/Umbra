@@ -254,6 +254,8 @@ pub enum StylePropertyValue {
     Engine(Option<String>),
 }
 
+/// GTK_STYLE_PROVIDER_PRIORITY_FALLBACK, the lowest standard style provider priority.
+pub const STYLE_PROVIDER_PRIORITY_FALLBACK: u32 = 1;
 /// GTK_STYLE_PROVIDER_PRIORITY_APPLICATION, the priority of the widget modifier provider.
 pub const STYLE_PROVIDER_PRIORITY_APPLICATION: u32 = 600;
 const CSS_ENGINE_PROPERTY: &str = "engine";
@@ -2817,11 +2819,36 @@ struct ScreenProvider {
     provider: StyleProvider<StyleScreenProviderId>,
 }
 
-// The first sheet has the lowest priority. An application can override each
-// corner, including setting border-radius: 0 for adjoining controls.
+// Built-in fallback theme at priority 0 (below STYLE_PROVIDER_PRIORITY_FALLBACK = 1).
+// System themes (200), settings (400), application styles (600), user CSS (800), and any
+// caller-added fallback providers override these defaults cleanly.
 const CONTROL_DEFAULTS: &str = "
+    window { background-color: #edeef0; color: #202329; font-size: 14px; }
+    window.popup { background-color: transparent; }
+    menu { background-color: #ffffff; color: #202329; border: 1px solid #d5d7dc; border-radius: 12px; padding: 6px; }
+    menuitem { background-color: transparent; color: #202329; border-radius: 6px; padding: 6px 12px; margin: 1px 0; }
+    menuitem:hover, menuitem:selected { background-color: #d8e5f8; color: #202329; }
+    menuitem:disabled { color: #8c93a0; }
+    menu separator { min-height: 1px; background-color: #e4e6ea; margin: 5px 6px; }
+    menubar { background-color: #f6f6f7; color: #202329; border-bottom: 1px solid #dcdee2; padding: 0 6px; }
+    menubar > menuitem { border-radius: 6px; padding: 5px 10px; margin: 0 1px; }
+    menubar > menuitem:hover, menubar > menuitem:selected { background-color: #d8e5f8; color: #202329; }
     button, entry, combobox { border-radius: 8px; }
-    scrollbar button { border-radius: 0; }
+    button, entry { background-color: #ffffff; color: #202329; border: 1px solid #abb2be; padding: 5px 9px; }
+    button:hover { background-color: #d8e5f8; border-color: #3869bb; }
+    button:active { background-color: #bfd6f6; border-color: #2b5499; }
+    button:focus, entry:focus { border-color: #3869bb; }
+    button:disabled, entry:disabled { color: #8c93a0; background-color: #f3f4f6; }
+    textview, text { background-color: #ffffff; color: #202329; }
+    textview selection, text selection, entry selection { background-color: #bfd6fb; color: #10274a; }
+    scrollbar { background-color: #f3f4f5; }
+    scrollbar button { min-width: 12px; min-height: 12px; padding: 1px; border: 0; border-radius: 0; background-color: transparent; }
+    scrollbar button:hover { background-color: #e2e5ea; border: 0; }
+    scrollbar button:active { background-color: #cfd4dc; border: 0; }
+    scrollbar slider { background-color: #8a9099; min-width: 8px; min-height: 8px; border-radius: 4px; }
+    scrollbar.vertical slider { min-height: 20px; }
+    scrollbar.horizontal slider { min-width: 20px; }
+    scrollbar:hover slider { background-color: #687789; }
     check { border-radius: 4px; }
     progressbar trough, progressbar progress { border-radius: 50px; }
 ";
@@ -4094,5 +4121,136 @@ impl StyleContext {
     pub fn set_class(&self, class: Rc<dyn StyleContextClass>) {
         drop(self.inner.class.replace(class));
         self.invalidate();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gdk_desktop::{GdkDisplay, GdkScreen};
+    use crate::surface::RgbaPixel;
+
+    fn context_for(
+        screen: &GdkScreen,
+        environment: &StyleEnvironment,
+        name: &str,
+        classes: &[&str],
+    ) -> (WidgetState, StyleContext) {
+        let widget = WidgetState::new();
+        let context =
+            StyleContext::new(&widget, name, None, classes, CssState::default()).unwrap();
+        context.set_screen(Some(screen), Some(environment));
+        (widget, context)
+    }
+
+    #[test]
+    fn fallback_theme_defaults_apply_and_yield_to_higher_priorities() {
+        let display = GdkDisplay::new(":99").unwrap();
+        let screen = GdkScreen::new(&display, 0, ":99.0").unwrap();
+        let environment = StyleEnvironment::new();
+
+        let (_window_widget, window) = context_for(&screen, &environment, "window", &[]);
+        assert_eq!(
+            window
+                .get_background_color(WidgetPathState::NORMAL)
+                .unwrap()
+                .to_pixel(),
+            RgbaPixel::new(0xed, 0xee, 0xf0, 0xff)
+        );
+        assert_eq!(
+            window.get_color(WidgetPathState::NORMAL).unwrap().to_pixel(),
+            RgbaPixel::new(0x20, 0x23, 0x29, 0xff)
+        );
+
+        let (_popup_widget, popup) = context_for(&screen, &environment, "window", &["popup"]);
+        assert_eq!(
+            popup
+                .get_background_color(WidgetPathState::NORMAL)
+                .unwrap()
+                .to_pixel()
+                .alpha,
+            0
+        );
+
+        let (_button_widget, button) = context_for(&screen, &environment, "button", &[]);
+        assert_eq!(
+            button
+                .get_background_color(WidgetPathState::NORMAL)
+                .unwrap()
+                .to_pixel(),
+            RgbaPixel::new(0xff, 0xff, 0xff, 0xff)
+        );
+        assert_eq!(
+            button
+                .get_background_color(WidgetPathState::PRELIGHT)
+                .unwrap()
+                .to_pixel(),
+            RgbaPixel::new(0xd8, 0xe5, 0xf8, 0xff)
+        );
+        assert_eq!(
+            button
+                .get_border_color(WidgetPathState::FOCUSED)
+                .unwrap()
+                .to_pixel(),
+            RgbaPixel::new(0x38, 0x69, 0xbb, 0xff)
+        );
+        let padding = button.get_padding(WidgetPathState::NORMAL).unwrap();
+        assert_eq!(
+            (padding.top, padding.right, padding.bottom, padding.left),
+            (5, 9, 5, 9)
+        );
+
+        let (_entry_widget, entry) = context_for(&screen, &environment, "entry", &[]);
+        assert_eq!(
+            entry
+                .get_background_color(WidgetPathState::NORMAL)
+                .unwrap()
+                .to_pixel(),
+            RgbaPixel::new(0xff, 0xff, 0xff, 0xff)
+        );
+        assert_eq!(
+            entry
+                .get_border_color(WidgetPathState::FOCUSED)
+                .unwrap()
+                .to_pixel(),
+            RgbaPixel::new(0x38, 0x69, 0xbb, 0xff)
+        );
+
+        let (_textview_widget, textview) = context_for(&screen, &environment, "textview", &[]);
+        assert_eq!(
+            textview
+                .get_background_color(WidgetPathState::NORMAL)
+                .unwrap()
+                .to_pixel(),
+            RgbaPixel::new(0xff, 0xff, 0xff, 0xff)
+        );
+
+        // Application CSS at priority 600 overrides built-in fallback rules cleanly.
+        let app_provider = crate::css::CssProvider::new();
+        app_provider
+            .load_from_data(
+                "window { background-color: #112233; } button { background-color: #445566; }",
+                STYLE_PROVIDER_PRIORITY_APPLICATION,
+            )
+            .unwrap();
+        environment.add_css_provider_for_screen(
+            &screen,
+            &app_provider,
+            STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        assert_eq!(
+            window
+                .get_background_color(WidgetPathState::NORMAL)
+                .unwrap()
+                .to_pixel(),
+            RgbaPixel::new(0x11, 0x22, 0x33, 0xff)
+        );
+        assert_eq!(
+            button
+                .get_background_color(WidgetPathState::NORMAL)
+                .unwrap()
+                .to_pixel(),
+            RgbaPixel::new(0x44, 0x55, 0x66, 0xff)
+        );
     }
 }

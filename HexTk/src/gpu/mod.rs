@@ -313,6 +313,70 @@ impl GpuPresenter {
         }
     }
 
+    /// Creates a GPU presenter attached to a native Wayland `(wl_display, wl_surface)` pair.
+    /// Under `GpuPreference::Auto`, tries Vulkan (`VK_KHR_wayland_surface`) first, then
+    /// OpenGL/EGL (`libwayland-egl` + `EGL_PLATFORM_WAYLAND_KHR`), falling back to `wl_shm` CPU.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn for_wayland_surface(
+        handles: crate::wayland::WaylandSurfaceHandles,
+        width: u32,
+        height: u32,
+        preference: GpuPreference,
+    ) -> Result<Self, GpuError> {
+        match preference {
+            GpuPreference::Cpu => Err(GpuError("GPU disabled by preference".into())),
+            GpuPreference::Vulkan => {
+                let (win, info) =
+                    vulkan::VulkanWindow::new_wayland(handles.display, handles.surface, width, height)?;
+                Ok(Self {
+                    backend: PresenterBackend::Vulkan(win),
+                    info,
+                })
+            }
+            GpuPreference::OpenGl => {
+                let (win, info) =
+                    opengl::OpenGlWindow::new_wayland(handles.display, handles.surface, width, height)?;
+                Ok(Self {
+                    backend: PresenterBackend::OpenGl(win),
+                    info,
+                })
+            }
+            GpuPreference::Auto => {
+                if let Ok((win, info)) = vulkan::VulkanWindow::new_wayland(
+                    handles.display,
+                    handles.surface,
+                    width,
+                    height,
+                ) {
+                    if info.hardware {
+                        return Ok(Self {
+                            backend: PresenterBackend::Vulkan(win),
+                            info,
+                        });
+                    }
+                }
+                match opengl::OpenGlWindow::new_wayland(
+                    handles.display,
+                    handles.surface,
+                    width,
+                    height,
+                ) {
+                    Ok((win, info)) if info.hardware => Ok(Self {
+                        backend: PresenterBackend::OpenGl(win),
+                        info,
+                    }),
+                    Ok(_) => Err(GpuError(
+                        "no hardware Wayland GPU available; falling back to smooth wl_shm rendering"
+                            .into(),
+                    )),
+                    Err(gl_err) => Err(GpuError(format!(
+                        "no hardware Wayland GPU available ({gl_err}); falling back to wl_shm rendering"
+                    ))),
+                }
+            }
+        }
+    }
+
     pub fn backend(&self) -> GpuBackendKind {
         self.info.backend
     }

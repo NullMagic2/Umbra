@@ -12,6 +12,81 @@ use crate::tools::ImageAttachment;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::SystemTime;
+
+/// Maximum number of recent AI screenshot captures retained in RAM before older ones are pruned.
+pub const MAX_RETAINED_SCREENSHOTS: usize = 16;
+
+/// Returns the volatile RAM-backed directory for AI screenshots:
+/// prefers `$XDG_RUNTIME_DIR/umbra-screenshots` (`/run/user/$UID/umbra-screenshots`, private
+/// per-user tmpfs), then `/dev/shm/umbra-screenshots`, falling back to `std::env::temp_dir()`.
+pub fn screenshot_dir() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+        {
+            return runtime_dir.join("umbra-screenshots");
+        }
+        let shm = Path::new("/dev/shm");
+        if shm.is_dir() {
+            return shm.join("umbra-screenshots");
+        }
+    }
+    std::env::temp_dir().join("umbra-screenshots")
+}
+
+/// Ensures the RAM screenshot directory exists and prunes captures older than `max_keep`.
+pub fn prepare_screenshot_dir() -> Result<PathBuf, std::io::Error> {
+    let dir = screenshot_dir();
+    fs::create_dir_all(&dir)?;
+    prune_old_screenshots(&dir, MAX_RETAINED_SCREENSHOTS);
+    Ok(dir)
+}
+
+/// Removes the oldest image captures in `dir` so at most `max_keep` remain.
+pub fn prune_old_screenshots(dir: &Path, max_keep: usize) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_file() {
+                return None;
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)?;
+            if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+                return None;
+            }
+            let modified = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            Some((modified, path))
+        })
+        .collect();
+    if files.len() <= max_keep {
+        return;
+    }
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, path) in files.into_iter().skip(max_keep) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Deletes all volatile screenshots stored in the current session's RAM screenshot directory
+/// (called when clearing the conversation).
+pub fn clear_screenshots() {
+    prune_old_screenshots(&screenshot_dir(), 0);
+}
 
 #[derive(Clone, Debug, Default)]
 pub enum CaptureTarget {
@@ -753,5 +828,40 @@ mod tests {
         let decoded = image::open(&dst).unwrap().to_rgba8();
         assert_eq!(decoded.dimensions(), (64, 32));
         assert_eq!(*decoded.get_pixel(10, 10), image::Rgba([12, 34, 56, 255]));
+    }
+
+    #[test]
+    fn screenshot_dir_uses_volatile_storage_and_prunes_oldest() {
+        let dir = screenshot_dir();
+        assert!(
+            dir.ends_with("umbra-screenshots"),
+            "unexpected screenshot dir: {}",
+            dir.display()
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let s = dir.to_string_lossy();
+            assert!(
+                s.starts_with("/run/") || s.starts_with("/dev/shm/") || s.starts_with("/tmp/"),
+                "expected RAM/tmpfs or temp dir, got {s}"
+            );
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        for i in 0..5 {
+            fs::write(tmp.path().join(format!("shot_{i}.png")), b"png").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+        prune_old_screenshots(tmp.path(), 2);
+        let mut remaining: Vec<String> = fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        remaining.sort();
+        assert_eq!(remaining, vec!["shot_3.png", "shot_4.png"]);
+
+        prune_old_screenshots(tmp.path(), 0);
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
 }

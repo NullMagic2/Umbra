@@ -50,6 +50,7 @@ const VK_STYPE_IMAGE_MEMORY_BARRIER: u32 = 45;
 const VK_STYPE_SWAPCHAIN_CREATE_INFO_KHR: u32 = 1_000_001_000;
 const VK_STYPE_PRESENT_INFO_KHR: u32 = 1_000_001_001;
 const VK_STYPE_XLIB_SURFACE_CREATE_INFO_KHR: u32 = 1_000_004_000;
+const VK_STYPE_WAYLAND_SURFACE_CREATE_INFO_KHR: u32 = 1_000_006_000;
 
 const VK_API_VERSION_1_0: u32 = 1 << 22;
 const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
@@ -114,6 +115,15 @@ struct VkXlibSurfaceCreateInfoKHR {
     flags: VkFlags,
     dpy: *mut c_void,
     window: c_ulong,
+}
+
+#[repr(C)]
+struct VkWaylandSurfaceCreateInfoKHR {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: VkFlags,
+    display: *mut c_void,
+    surface: *mut c_void,
 }
 
 #[repr(C)]
@@ -433,6 +443,12 @@ type PfnCreateXlibSurfaceKHR = unsafe extern "C" fn(
     *const c_void,
     *mut VkSurfaceKHR,
 ) -> VkResult;
+type PfnCreateWaylandSurfaceKHR = unsafe extern "C" fn(
+    VkInstance,
+    *const VkWaylandSurfaceCreateInfoKHR,
+    *const c_void,
+    *mut VkSurfaceKHR,
+) -> VkResult;
 type PfnDestroySurfaceKHR = unsafe extern "C" fn(VkInstance, VkSurfaceKHR, *const c_void);
 type PfnGetPhysicalDeviceSurfaceSupportKHR =
     unsafe extern "C" fn(VkPhysicalDevice, u32, VkSurfaceKHR, *mut VkBool32) -> VkResult;
@@ -576,7 +592,8 @@ pub(super) struct VkFns {
     get_physical_device_properties: PfnGetPhysicalDeviceProperties,
     get_physical_device_memory_properties: PfnGetPhysicalDeviceMemoryProperties,
     get_physical_device_queue_family_properties: PfnGetPhysicalDeviceQueueFamilyProperties,
-    create_xlib_surface: PfnCreateXlibSurfaceKHR,
+    create_xlib_surface: Option<PfnCreateXlibSurfaceKHR>,
+    create_wayland_surface: Option<PfnCreateWaylandSurfaceKHR>,
     destroy_surface: PfnDestroySurfaceKHR,
     get_surface_support: PfnGetPhysicalDeviceSurfaceSupportKHR,
     get_surface_capabilities: PfnGetPhysicalDeviceSurfaceCapabilitiesKHR,
@@ -660,7 +677,9 @@ fn device_name(props: &VkPhysicalDevicePropertiesRaw) -> String {
         .into_owned()
 }
 
-fn create_instance_raw(with_xlib_surface: bool) -> Result<(Library, VkInstance, PfnGetInstanceProcAddr), GpuError> {
+fn create_instance_raw(
+    surface_ext: Option<&'static [u8]>,
+) -> Result<(Library, VkInstance, PfnGetInstanceProcAddr), GpuError> {
     let lib = unsafe { Library::new("libvulkan.so.1") }
         .map_err(|e| GpuError(format!("libvulkan.so.1 unavailable: {e}")))?;
     let get_proc: PfnGetInstanceProcAddr = unsafe {
@@ -682,7 +701,10 @@ fn create_instance_raw(with_xlib_surface: bool) -> Result<(Library, VkInstance, 
     };
     let exts = [
         b"VK_KHR_surface\0".as_ptr().cast::<c_char>(),
-        b"VK_KHR_xlib_surface\0".as_ptr().cast::<c_char>(),
+        surface_ext
+            .unwrap_or(b"VK_KHR_xlib_surface\0")
+            .as_ptr()
+            .cast::<c_char>(),
     ];
     let create_info = VkInstanceCreateInfo {
         s_type: VK_STYPE_INSTANCE_CREATE_INFO,
@@ -691,8 +713,12 @@ fn create_instance_raw(with_xlib_surface: bool) -> Result<(Library, VkInstance, 
         p_application_info: &app_info,
         enabled_layer_count: 0,
         pp_enabled_layer_names: ptr::null(),
-        enabled_extension_count: if with_xlib_surface { exts.len() as u32 } else { 0 },
-        pp_enabled_extension_names: if with_xlib_surface { exts.as_ptr() } else { ptr::null() },
+        enabled_extension_count: if surface_ext.is_some() { exts.len() as u32 } else { 0 },
+        pp_enabled_extension_names: if surface_ext.is_some() {
+            exts.as_ptr()
+        } else {
+            ptr::null()
+        },
     };
     let mut instance = ptr::null_mut();
     let res = unsafe { create_instance(&create_info, ptr::null(), &mut instance) };
@@ -703,7 +729,7 @@ fn create_instance_raw(with_xlib_surface: bool) -> Result<(Library, VkInstance, 
 }
 
 pub(super) fn probe() -> Option<GpuDeviceInfo> {
-    let (_lib, instance, get_proc) = create_instance_raw(false).ok()?;
+    let (_lib, instance, get_proc) = create_instance_raw(None).ok()?;
     let destroy_instance: PfnDestroyInstance =
         unsafe { load_proc(get_proc, instance, b"vkDestroyInstance\0") }.ok()?;
     let enum_devs: PfnEnumeratePhysicalDevices =
@@ -738,8 +764,8 @@ pub(super) fn probe() -> Option<GpuDeviceInfo> {
 
 struct VulkanSharedDevice {
     _vk_lib: Library,
-    _x11_lib: Library,
-    x_close_display: PfnXCloseDisplay,
+    _x11_lib: Option<Library>,
+    x_close_display: Option<PfnXCloseDisplay>,
     display: *mut c_void,
     display_key: String,
     fns: VkFns,
@@ -763,8 +789,10 @@ impl Drop for VulkanSharedDevice {
             if !self.instance.is_null() {
                 (self.fns.destroy_instance)(self.instance, ptr::null());
             }
-            if !self.display.is_null() {
-                (self.x_close_display)(self.display);
+            if let Some(close) = self.x_close_display {
+                if !self.display.is_null() {
+                    close(self.display);
+                }
             }
         }
     }
@@ -776,63 +804,28 @@ std::thread_local! {
 }
 
 impl VulkanSharedDevice {
-    fn acquire(
-        display_name: Option<&str>,
-        first_window_id: u32,
-    ) -> Result<(std::rc::Rc<Self>, VkSurfaceKHR), GpuError> {
-        let key = display_name.unwrap_or("").to_owned();
-        if let Some(existing) = SHARED_VULKAN.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .filter(|s| s.display_key == key)
-                .cloned()
-        }) {
-            let surf_ci = VkXlibSurfaceCreateInfoKHR {
-                s_type: VK_STYPE_XLIB_SURFACE_CREATE_INFO_KHR,
-                p_next: ptr::null(),
-                flags: 0,
-                dpy: existing.display,
-                window: c_ulong::from(first_window_id),
-            };
-            let mut surface = 0u64;
-            let res = unsafe {
-                (existing.fns.create_xlib_surface)(
-                    existing.instance,
-                    &surf_ci,
-                    ptr::null(),
-                    &mut surface,
-                )
-            };
-            if res != VK_SUCCESS || surface == 0 {
-                return Err(GpuError(format!("vkCreateXlibSurfaceKHR failed ({res})")));
-            }
-            let mut supported = 0u32;
-            let sres = unsafe {
-                (existing.fns.get_surface_support)(
-                    existing.physical,
-                    existing.queue_family,
-                    surface,
-                    &mut supported,
-                )
-            };
-            if sres != VK_SUCCESS || supported == 0 {
-                unsafe {
-                    (existing.fns.destroy_surface)(existing.instance, surface, ptr::null());
-                }
-                return Err(GpuError("surface incompatible with shared Vulkan queue".into()));
-            }
-            return Ok((existing, surface));
-        }
-
-        let (vk_lib, instance, get_proc) = create_instance_raw(true)?;
-        let fns = unsafe {
-            VkFns {
+    fn load_fns(
+        get_proc: PfnGetInstanceProcAddr,
+        instance: VkInstance,
+        wayland: bool,
+    ) -> Result<VkFns, GpuError> {
+        unsafe {
+            Ok(VkFns {
                 destroy_instance: load_proc(get_proc, instance, b"vkDestroyInstance\0")?,
                 enumerate_physical_devices: load_proc(get_proc, instance, b"vkEnumeratePhysicalDevices\0")?,
                 get_physical_device_properties: load_proc(get_proc, instance, b"vkGetPhysicalDeviceProperties\0")?,
                 get_physical_device_memory_properties: load_proc(get_proc, instance, b"vkGetPhysicalDeviceMemoryProperties\0")?,
                 get_physical_device_queue_family_properties: load_proc(get_proc, instance, b"vkGetPhysicalDeviceQueueFamilyProperties\0")?,
-                create_xlib_surface: load_proc(get_proc, instance, b"vkCreateXlibSurfaceKHR\0")?,
+                create_xlib_surface: if !wayland {
+                    Some(load_proc(get_proc, instance, b"vkCreateXlibSurfaceKHR\0")?)
+                } else {
+                    None
+                },
+                create_wayland_surface: if wayland {
+                    Some(load_proc(get_proc, instance, b"vkCreateWaylandSurfaceKHR\0")?)
+                } else {
+                    None
+                },
                 destroy_surface: load_proc(get_proc, instance, b"vkDestroySurfaceKHR\0")?,
                 get_surface_support: load_proc(get_proc, instance, b"vkGetPhysicalDeviceSurfaceSupportKHR\0")?,
                 get_surface_capabilities: load_proc(get_proc, instance, b"vkGetPhysicalDeviceSurfaceCapabilitiesKHR\0")?,
@@ -875,61 +868,37 @@ impl VulkanSharedDevice {
                 wait_for_fences: load_proc(get_proc, instance, b"vkWaitForFences\0")?,
                 reset_fences: load_proc(get_proc, instance, b"vkResetFences\0")?,
                 queue_submit: load_proc(get_proc, instance, b"vkQueueSubmit\0")?,
-            }
-        };
-
-        let x11_lib = unsafe { Library::new("libX11.so.6") }.map_err(|e| {
-            unsafe { (fns.destroy_instance)(instance, ptr::null()) };
-            GpuError(format!("libX11.so.6 unavailable: {e}"))
-        })?;
-        let x_open: PfnXOpenDisplay = unsafe {
-            *x11_lib
-                .get::<PfnXOpenDisplay>(b"XOpenDisplay\0")
-                .map_err(|e| {
-                    (fns.destroy_instance)(instance, ptr::null());
-                    GpuError(format!("XOpenDisplay missing: {e}"))
-                })?
-        };
-        let x_close_display: PfnXCloseDisplay = unsafe {
-            *x11_lib
-                .get::<PfnXCloseDisplay>(b"XCloseDisplay\0")
-                .map_err(|e| {
-                    (fns.destroy_instance)(instance, ptr::null());
-                    GpuError(format!("XCloseDisplay missing: {e}"))
-                })?
-        };
-        let cname = display_name.and_then(|s| CString::new(s).ok());
-        let display = unsafe { x_open(cname.as_ref().map_or(ptr::null(), |s| s.as_ptr())) };
-        if display.is_null() {
-            unsafe { (fns.destroy_instance)(instance, ptr::null()) };
-            return Err(GpuError("XOpenDisplay failed".into()));
+            })
         }
+    }
 
-        let surf_ci = VkXlibSurfaceCreateInfoKHR {
-            s_type: VK_STYPE_XLIB_SURFACE_CREATE_INFO_KHR,
-            p_next: ptr::null(),
-            flags: 0,
-            dpy: display,
-            window: c_ulong::from(first_window_id),
-        };
-        let mut surface = 0u64;
-        let res = unsafe { (fns.create_xlib_surface)(instance, &surf_ci, ptr::null(), &mut surface) };
-        if res != VK_SUCCESS || surface == 0 {
-            unsafe {
-                x_close_display(display);
-                (fns.destroy_instance)(instance, ptr::null());
+    fn finish_device(
+        vk_lib: Library,
+        x11_lib: Option<Library>,
+        x_close_display: Option<PfnXCloseDisplay>,
+        display: *mut c_void,
+        display_key: String,
+        get_proc: PfnGetInstanceProcAddr,
+        instance: VkInstance,
+        fns: VkFns,
+        surface: VkSurfaceKHR,
+    ) -> Result<(std::rc::Rc<Self>, VkSurfaceKHR), GpuError> {
+        let cleanup = |destroy_surf: bool| unsafe {
+            if destroy_surf && surface != 0 {
+                (fns.destroy_surface)(instance, surface, ptr::null());
             }
-            return Err(GpuError(format!("vkCreateXlibSurfaceKHR failed ({res})")));
-        }
+            if let Some(close) = x_close_display {
+                if !display.is_null() {
+                    close(display);
+                }
+            }
+            (fns.destroy_instance)(instance, ptr::null());
+        };
 
         let (physical, queue_family, info) = match select_physical_device(&fns, instance, surface) {
             Ok(found) => found,
             Err(err) => {
-                unsafe {
-                    (fns.destroy_surface)(instance, surface, ptr::null());
-                    x_close_display(display);
-                    (fns.destroy_instance)(instance, ptr::null());
-                }
+                cleanup(true);
                 return Err(err);
             }
         };
@@ -962,11 +931,7 @@ impl VulkanSharedDevice {
         let mut device = ptr::null_mut();
         let res = unsafe { (fns.create_device)(physical, &dci, ptr::null(), &mut device) };
         if res != VK_SUCCESS || device.is_null() {
-            unsafe {
-                (fns.destroy_surface)(instance, surface, ptr::null());
-                x_close_display(display);
-                (fns.destroy_instance)(instance, ptr::null());
-            }
+            cleanup(true);
             return Err(GpuError(format!("vkCreateDevice failed ({res})")));
         }
         let mut queue = ptr::null_mut();
@@ -978,7 +943,7 @@ impl VulkanSharedDevice {
             _x11_lib: x11_lib,
             x_close_display,
             display,
-            display_key: key,
+            display_key,
             fns,
             vk2d_fns,
             instance,
@@ -991,6 +956,188 @@ impl VulkanSharedDevice {
         });
         SHARED_VULKAN.with(|slot| *slot.borrow_mut() = Some(shared.clone()));
         Ok((shared, surface))
+    }
+
+    fn verify_existing_surface(
+        existing: &std::rc::Rc<Self>,
+        surface: VkSurfaceKHR,
+    ) -> Result<(), GpuError> {
+        let mut supported = 0u32;
+        let sres = unsafe {
+            (existing.fns.get_surface_support)(
+                existing.physical,
+                existing.queue_family,
+                surface,
+                &mut supported,
+            )
+        };
+        if sres != VK_SUCCESS || supported == 0 {
+            unsafe {
+                (existing.fns.destroy_surface)(existing.instance, surface, ptr::null());
+            }
+            return Err(GpuError("surface incompatible with shared Vulkan queue".into()));
+        }
+        Ok(())
+    }
+
+    fn acquire(
+        display_name: Option<&str>,
+        first_window_id: u32,
+    ) -> Result<(std::rc::Rc<Self>, VkSurfaceKHR), GpuError> {
+        let key = format!("x11:{}", display_name.unwrap_or(""));
+        if let Some(existing) = SHARED_VULKAN.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .filter(|s| s.display_key == key)
+                .cloned()
+        }) {
+            let create_xlib = existing
+                .fns
+                .create_xlib_surface
+                .ok_or_else(|| GpuError("shared Vulkan instance has no Xlib WSI".into()))?;
+            let surf_ci = VkXlibSurfaceCreateInfoKHR {
+                s_type: VK_STYPE_XLIB_SURFACE_CREATE_INFO_KHR,
+                p_next: ptr::null(),
+                flags: 0,
+                dpy: existing.display,
+                window: c_ulong::from(first_window_id),
+            };
+            let mut surface = 0u64;
+            let res = unsafe { create_xlib(existing.instance, &surf_ci, ptr::null(), &mut surface) };
+            if res != VK_SUCCESS || surface == 0 {
+                return Err(GpuError(format!("vkCreateXlibSurfaceKHR failed ({res})")));
+            }
+            Self::verify_existing_surface(&existing, surface)?;
+            return Ok((existing, surface));
+        }
+
+        let (vk_lib, instance, get_proc) = create_instance_raw(Some(b"VK_KHR_xlib_surface\0"))?;
+        let fns = Self::load_fns(get_proc, instance, false)?;
+
+        let x11_lib = unsafe { Library::new("libX11.so.6") }.map_err(|e| {
+            unsafe { (fns.destroy_instance)(instance, ptr::null()) };
+            GpuError(format!("libX11.so.6 unavailable: {e}"))
+        })?;
+        let x_open: PfnXOpenDisplay = unsafe {
+            *x11_lib
+                .get::<PfnXOpenDisplay>(b"XOpenDisplay\0")
+                .map_err(|e| {
+                    (fns.destroy_instance)(instance, ptr::null());
+                    GpuError(format!("XOpenDisplay missing: {e}"))
+                })?
+        };
+        let x_close_display: PfnXCloseDisplay = unsafe {
+            *x11_lib
+                .get::<PfnXCloseDisplay>(b"XCloseDisplay\0")
+                .map_err(|e| {
+                    (fns.destroy_instance)(instance, ptr::null());
+                    GpuError(format!("XCloseDisplay missing: {e}"))
+                })?
+        };
+        let cname = display_name.and_then(|s| CString::new(s).ok());
+        let display = unsafe { x_open(cname.as_ref().map_or(ptr::null(), |s| s.as_ptr())) };
+        if display.is_null() {
+            unsafe { (fns.destroy_instance)(instance, ptr::null()) };
+            return Err(GpuError("XOpenDisplay failed".into()));
+        }
+
+        let create_xlib = fns
+            .create_xlib_surface
+            .ok_or_else(|| GpuError("vkCreateXlibSurfaceKHR missing".into()))?;
+        let surf_ci = VkXlibSurfaceCreateInfoKHR {
+            s_type: VK_STYPE_XLIB_SURFACE_CREATE_INFO_KHR,
+            p_next: ptr::null(),
+            flags: 0,
+            dpy: display,
+            window: c_ulong::from(first_window_id),
+        };
+        let mut surface = 0u64;
+        let res = unsafe { create_xlib(instance, &surf_ci, ptr::null(), &mut surface) };
+        if res != VK_SUCCESS || surface == 0 {
+            unsafe {
+                x_close_display(display);
+                (fns.destroy_instance)(instance, ptr::null());
+            }
+            return Err(GpuError(format!("vkCreateXlibSurfaceKHR failed ({res})")));
+        }
+
+        Self::finish_device(
+            vk_lib,
+            Some(x11_lib),
+            Some(x_close_display),
+            display,
+            key,
+            get_proc,
+            instance,
+            fns,
+            surface,
+        )
+    }
+
+    fn acquire_wayland(
+        wl_display: *mut c_void,
+        wl_surface: *mut c_void,
+    ) -> Result<(std::rc::Rc<Self>, VkSurfaceKHR), GpuError> {
+        if wl_display.is_null() || wl_surface.is_null() {
+            return Err(GpuError("null Wayland display or surface".into()));
+        }
+        let key = format!("wayland:{wl_display:p}");
+        if let Some(existing) = SHARED_VULKAN.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .filter(|s| s.display_key == key)
+                .cloned()
+        }) {
+            let create_wl = existing
+                .fns
+                .create_wayland_surface
+                .ok_or_else(|| GpuError("shared Vulkan instance has no Wayland WSI".into()))?;
+            let surf_ci = VkWaylandSurfaceCreateInfoKHR {
+                s_type: VK_STYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
+                p_next: ptr::null(),
+                flags: 0,
+                display: wl_display,
+                surface: wl_surface,
+            };
+            let mut surface = 0u64;
+            let res = unsafe { create_wl(existing.instance, &surf_ci, ptr::null(), &mut surface) };
+            if res != VK_SUCCESS || surface == 0 {
+                return Err(GpuError(format!("vkCreateWaylandSurfaceKHR failed ({res})")));
+            }
+            Self::verify_existing_surface(&existing, surface)?;
+            return Ok((existing, surface));
+        }
+
+        let (vk_lib, instance, get_proc) = create_instance_raw(Some(b"VK_KHR_wayland_surface\0"))?;
+        let fns = Self::load_fns(get_proc, instance, true)?;
+        let create_wl = fns
+            .create_wayland_surface
+            .ok_or_else(|| GpuError("vkCreateWaylandSurfaceKHR missing".into()))?;
+        let surf_ci = VkWaylandSurfaceCreateInfoKHR {
+            s_type: VK_STYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
+            p_next: ptr::null(),
+            flags: 0,
+            display: wl_display,
+            surface: wl_surface,
+        };
+        let mut surface = 0u64;
+        let res = unsafe { create_wl(instance, &surf_ci, ptr::null(), &mut surface) };
+        if res != VK_SUCCESS || surface == 0 {
+            unsafe { (fns.destroy_instance)(instance, ptr::null()) };
+            return Err(GpuError(format!("vkCreateWaylandSurfaceKHR failed ({res})")));
+        }
+
+        Self::finish_device(
+            vk_lib,
+            None,
+            None,
+            wl_display,
+            key,
+            get_proc,
+            instance,
+            fns,
+            surface,
+        )
     }
 }
 
@@ -1026,13 +1173,12 @@ pub(super) struct VulkanWindow {
 }
 
 impl VulkanWindow {
-    pub(super) fn new(
-        display_name: Option<&str>,
-        window_id: u32,
+    fn from_shared(
+        shared: std::rc::Rc<VulkanSharedDevice>,
+        surface: VkSurfaceKHR,
         width: u32,
         height: u32,
     ) -> Result<(Self, GpuDeviceInfo), GpuError> {
-        let (shared, surface) = VulkanSharedDevice::acquire(display_name, window_id)?;
         let info = shared.info.clone();
         let queue_family = shared.queue_family;
         let vk2d_fns = shared.vk2d_fns;
@@ -1070,6 +1216,26 @@ impl VulkanWindow {
             win.vk2d = super::vulkan_2d::Vulkan2dState::new(&win, fns2d).ok();
         }
         Ok((win, info))
+    }
+
+    pub(super) fn new(
+        display_name: Option<&str>,
+        window_id: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<(Self, GpuDeviceInfo), GpuError> {
+        let (shared, surface) = VulkanSharedDevice::acquire(display_name, window_id)?;
+        Self::from_shared(shared, surface, width, height)
+    }
+
+    pub(super) fn new_wayland(
+        wl_display: *mut c_void,
+        wl_surface: *mut c_void,
+        width: u32,
+        height: u32,
+    ) -> Result<(Self, GpuDeviceInfo), GpuError> {
+        let (shared, surface) = VulkanSharedDevice::acquire_wayland(wl_display, wl_surface)?;
+        Self::from_shared(shared, surface, width, height)
     }
 
     pub(super) fn supports_draw_list(&self) -> bool {

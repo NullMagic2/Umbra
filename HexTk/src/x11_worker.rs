@@ -714,7 +714,7 @@ impl Shared {
     }
 
     // Fires the armed watch once the connection holds unread input.
-    fn check_event_watch(&self, connection: &mut X11Connection) {
+    fn check_event_watch(&self, connection: &mut NativeConnection) {
         if lock(&self.event_watch).is_none() || !connection.has_pending_input() {
             return;
         }
@@ -803,6 +803,10 @@ struct WorkerHandle {
     shared: Arc<Shared>,
     thread_id: thread::ThreadId,
     thread: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(target_os = "linux")]
+    wayland_surfaces: Option<crate::wayland::WaylandSurfaceRegistry>,
+    #[cfg(target_os = "linux")]
+    wayland_clipboard: Option<crate::wayland::WaylandClipboardBridge>,
 }
 
 impl Drop for WorkerHandle {
@@ -1294,7 +1298,34 @@ fn poll_messages_with<T>(
     Ok(report)
 }
 
-fn run_worker(shared: &Shared, receiver: Receiver<()>, mut connection: X11Connection) {
+enum NativeConnection {
+    X11(X11Connection),
+    #[cfg(target_os = "linux")]
+    Wayland(crate::wayland::WaylandConnection),
+}
+
+impl NativeConnection {
+    fn has_pending_input(&mut self) -> bool {
+        match self {
+            Self::X11(connection) => connection.has_pending_input(),
+            #[cfg(target_os = "linux")]
+            Self::Wayland(connection) => connection.has_pending_input(),
+        }
+    }
+
+    fn execute(
+        &mut self,
+        operation: X11Operation,
+    ) -> (Result<X11OperationResult, X11WorkerError>, bool) {
+        match self {
+            Self::X11(connection) => execute(connection, operation),
+            #[cfg(target_os = "linux")]
+            Self::Wayland(connection) => connection.execute(operation),
+        }
+    }
+}
+
+fn run_worker(shared: &Shared, receiver: Receiver<()>, mut connection: NativeConnection) {
     while shared.wait_for_work(&receiver) {
         loop {
             if shared.closing.load(Ordering::Acquire) {
@@ -1316,7 +1347,7 @@ fn run_worker(shared: &Shared, receiver: Receiver<()>, mut connection: X11Connec
                 shared.retire(job.id);
                 continue;
             }
-            let (result, terminal) = execute(&mut connection, job.operation);
+            let (result, terminal) = connection.execute(job.operation);
             if job
                 .retirement
                 .is_some_and(|resource| resource.must_close(&result))
@@ -1456,7 +1487,9 @@ impl X11Worker {
             .spawn(move || {
                 // A worker panic must still complete every accepted future.
                 let result = catch_unwind(AssertUnwindSafe(|| match factory() {
-                    Ok(connection) => run_worker(&worker_shared, receiver, connection),
+                    Ok(connection) => {
+                        run_worker(&worker_shared, receiver, NativeConnection::X11(connection))
+                    }
                     Err(error) => {
                         terminate(&worker_shared, X11WorkerError::Connection(Arc::new(error)))
                     }
@@ -1472,8 +1505,113 @@ impl X11Worker {
                 shared,
                 thread_id,
                 thread: Mutex::new(Some(thread)),
+                #[cfg(target_os = "linux")]
+                wayland_surfaces: None,
+                #[cfg(target_os = "linux")]
+                wayland_clipboard: None,
             }),
         })
+    }
+
+    /// Spawns a native Linux Wayland worker thread, connecting to the compositor synchronously
+    /// on the worker thread so connection failures can fall back cleanly to X11.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_wayland(
+        display_name: Option<String>,
+    ) -> Result<(Self, crate::x11::X11Setup), X11WorkerError> {
+        let (sender, receiver) = sync_channel(1);
+        let shared = Arc::new(Shared {
+            state: Mutex::new(QueueState {
+                next_id: 0,
+                queued: VecDeque::new(),
+                unfinished: BTreeMap::new(),
+                admission: Vec::new(),
+            }),
+            closing: AtomicBool::new(false),
+            sender,
+            event_watch: Mutex::new(None),
+        });
+        let surfaces = crate::wayland::WaylandSurfaceRegistry::default();
+        let clipboard = crate::wayland::WaylandClipboardBridge::default();
+        let worker_shared = Arc::clone(&shared);
+        let worker_surfaces = surfaces.clone();
+        let worker_clipboard = clipboard.clone();
+        let (init_tx, init_rx) = sync_channel::<Result<crate::x11::X11Setup, Arc<X11Error>>>(1);
+        let thread = thread::Builder::new()
+            .name("hex-toolkit-wayland".into())
+            .spawn(move || {
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    match crate::wayland::WaylandConnection::connect(
+                        display_name.as_deref(),
+                        worker_surfaces,
+                        worker_clipboard,
+                    ) {
+                        Ok(connection) => {
+                            let setup = connection.setup();
+                            let _ = init_tx.send(Ok(setup));
+                            run_worker(
+                                &worker_shared,
+                                receiver,
+                                NativeConnection::Wayland(connection),
+                            );
+                        }
+                        Err(error) => {
+                            let error = Arc::new(error);
+                            let _ = init_tx.send(Err(Arc::clone(&error)));
+                            terminate(&worker_shared, X11WorkerError::Connection(error));
+                        }
+                    }
+                }));
+                if result.is_err() {
+                    terminate(&worker_shared, X11WorkerError::WorkerPanicked);
+                }
+            })
+            .map_err(|error| X11WorkerError::WorkerSpawn(Arc::new(error)))?;
+        let setup = match init_rx.recv() {
+            Ok(Ok(setup)) => setup,
+            Ok(Err(error)) => {
+                let _ = thread.join();
+                return Err(X11WorkerError::Connection(error));
+            }
+            Err(_) => {
+                let _ = thread.join();
+                return Err(X11WorkerError::WorkerPanicked);
+            }
+        };
+        let thread_id = thread.thread().id();
+        Ok((
+            Self {
+                handle: Arc::new(WorkerHandle {
+                    shared,
+                    thread_id,
+                    thread: Mutex::new(Some(thread)),
+                    wayland_surfaces: Some(surfaces),
+                    wayland_clipboard: Some(clipboard),
+                }),
+            },
+            setup,
+        ))
+    }
+
+    pub(crate) fn is_wayland(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.handle.wayland_surfaces.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn wayland_surface(&self, window_id: u32) -> Option<crate::wayland::WaylandSurfaceHandles> {
+        self.handle.wayland_surfaces.as_ref()?.get(window_id)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn wayland_clipboard(&self) -> Option<crate::wayland::WaylandClipboardBridge> {
+        self.handle.wayland_clipboard.clone()
     }
 
     /// Move an explicitly initialized connection to the worker. This method does

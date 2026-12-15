@@ -212,6 +212,7 @@ struct RuntimeInner {
     main_loop: crate::context::MainLoop,
     window_environment: crate::window_group::WindowEnvironment,
     resources: RefCell<Vec<crate::resource_registry::BuilderResources>>,
+    gtk_init: RefCell<Option<crate::toolkit_init::WeakGtkInitialization>>,
 }
 
 impl RuntimeInner {
@@ -248,6 +249,7 @@ impl RuntimeInner {
             main_loop,
             window_environment,
             resources: RefCell::default(),
+            gtk_init: RefCell::new(None),
         }
     }
 }
@@ -705,6 +707,8 @@ pub(crate) struct ApplicationInner {
     startup: Signal<()>,
     command_line: Signal<ApplicationCommandLine, i32>,
     resource_base_path: RefCell<Option<String>>,
+    gtk_init: RefCell<Option<crate::toolkit_init::GtkInitialization>>,
+    startup_arguments: RefCell<Option<Vec<String>>>,
 }
 
 impl Drop for ApplicationInner {
@@ -797,6 +801,8 @@ impl Application {
             startup: Signal::new(),
             command_line: Signal::new(),
             resource_base_path: RefCell::new(id.map(default_resource_base_path)),
+            gtk_init: RefCell::new(None),
+            startup_arguments: RefCell::new(None),
         }));
         Ok(application)
     }
@@ -1572,6 +1578,10 @@ impl Application {
     /// activate and returns once it is written; a primary emits activate and runs its loop.
     pub fn run_main_loop(&self) -> Result<(), ApplicationError> {
         self.register()?;
+        if !self.is_remote() {
+            let mut empty = Vec::new();
+            self.ensure_gtk_initialized(&mut empty);
+        }
         self.activate()?;
         if self.is_remote() {
             self.flush();
@@ -1589,27 +1599,31 @@ impl Application {
         if arguments.iter().any(|argument| argument.contains('\0')) {
             return Err(ApplicationError::InvalidName);
         }
-        self.register()?;
+        let mut remaining = arguments.to_vec();
+        self.register_with_arguments(Some(&mut remaining))?;
+        if !self.is_remote() {
+            self.ensure_gtk_initialized(&mut remaining);
+        }
         let flags = self.get_flags();
         let status = if flags.contains(ApplicationFlags::HANDLES_COMMAND_LINE) {
             if let Some(bus) = self.bus().filter(|bus| bus.remote) {
                 return self.remote_command_line(&bus, arguments);
             }
-            let command_line = ApplicationCommandLine::local(arguments);
+            let command_line = ApplicationCommandLine::local(&remaining);
             self.emit_command_line(&command_line)
-        } else if arguments.len() <= 1 {
+        } else if remaining.len() <= 1 {
             self.activate()?;
             0
         } else if flags.contains(ApplicationFlags::HANDLES_OPEN) {
             let cwd = std::env::current_dir().unwrap_or_default();
-            let uris: Vec<String> = arguments[1..]
+            let uris: Vec<String> = remaining[1..]
                 .iter()
                 .map(|argument| command_line_uri(argument, &cwd))
                 .collect();
             self.open(&uris, "")?;
             0
         } else {
-            let program = arguments.first().map_or("", String::as_str);
+            let program = remaining.first().map_or("", String::as_str);
             eprintln!("{program}: {CANNOT_OPEN_FILES_MESSAGE}");
             COMMAND_LINE_FAILURE_STATUS
         };
@@ -3276,6 +3290,21 @@ impl ApplicationRuntime {
 
     pub fn display_manager(&self) -> crate::gdk_desktop::GdkNativeDisplayManager {
         self.0.debug.manager.clone()
+    }
+
+    pub(crate) fn gtk_initialization(&self) -> Option<crate::toolkit_init::GtkInitialization> {
+        self.0
+            .gtk_init
+            .borrow()
+            .as_ref()
+            .and_then(crate::toolkit_init::WeakGtkInitialization::upgrade)
+    }
+
+    pub(crate) fn register_gtk_initialization(
+        &self,
+        init: crate::toolkit_init::WeakGtkInitialization,
+    ) {
+        self.0.gtk_init.replace(Some(init));
     }
 
     fn default_display(&self) -> Option<crate::gdk_desktop::GdkDisplay> {
@@ -4959,6 +4988,13 @@ impl Application {
     /// g_application_register: no session bus means a local primary; on the bus a primary
     /// exports and owns the id unless non-unique, a remote checks DescribeAll; primaries start.
     pub fn register(&self) -> Result<(), ApplicationError> {
+        self.register_with_arguments(None)
+    }
+
+    fn register_with_arguments(
+        &self,
+        arguments: Option<&mut Vec<String>>,
+    ) -> Result<(), ApplicationError> {
         if self.is_registered() {
             return Ok(());
         }
@@ -4968,7 +5004,13 @@ impl Application {
         }
         self.0.registered.set(true);
         if !self.is_remote() {
+            if let Some(args) = &arguments {
+                self.0.startup_arguments.replace(Some((*args).clone()));
+            }
             self.run_startup();
+            if let (Some(target), Some(parsed)) = (arguments, self.0.startup_arguments.take()) {
+                *target = parsed;
+            }
         }
         Ok(())
     }
@@ -5087,9 +5129,34 @@ impl Application {
         self.0.startup.emit(&());
     }
 
-    /// gtk_application_startup: GTK's display tooltips (gtk_init), the session registration,
-    /// then the automatic resources.
+    /// Ensures GtkInitialization has run once for this runtime: installs gtk_main_do_event,
+    /// tooltips, per-display services (settings, theme/user CSS, icon theme), and opens the
+    /// default display when one is available. Headless runs without a display still complete
+    /// initialization without failing.
+    fn ensure_gtk_initialized(&self, arguments: &mut Vec<String>) {
+        let init = crate::toolkit_init::GtkInitialization::new(&self.0.runtime);
+        if self.0.gtk_init.borrow().is_none() {
+            self.0.gtk_init.replace(Some(init.clone()));
+        }
+        if init.is_initialized() {
+            return;
+        }
+        let _ = self.0.runtime.context().wait_future(
+            init.init_check(arguments),
+            crate::toolkit_init::GTK_DISPLAY_OPEN_TIMEOUT,
+        );
+    }
+
+    /// gtk_application_startup: GTK initialization (event routing, default display, display
+    /// services and tooltips), the session registration, then the automatic resources.
     pub fn startup_default(&self) {
+        let taken = self.0.startup_arguments.take();
+        let restore = taken.is_some();
+        let mut arguments = taken.unwrap_or_default();
+        self.ensure_gtk_initialized(&mut arguments);
+        if restore {
+            self.0.startup_arguments.replace(Some(arguments));
+        }
         if let Some(events) = self.0.runtime.event_runtime() {
             events.install_display_tooltips();
         }
@@ -5636,5 +5703,64 @@ member='NameOwnerChanged',arg0='{sender}'"
         self.before_emit(platform);
         self.0.open.emit(&ApplicationOpenRequest { uris, hint });
         BusCallResult::Reply(Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    #[test]
+    fn application_run_auto_initializes_gtk_even_without_display() {
+        let manager = crate::gdk_desktop::GdkNativeDisplayManager::new();
+        manager.program().set_allowed_backends("none").unwrap();
+        let runtime = ApplicationRuntime::with_display_manager(&manager);
+        let app = Application::new(None, &runtime).unwrap();
+
+        let activated = Rc::new(Cell::new(false));
+        let initialized_during_activate = Rc::new(Cell::new(false));
+        let app_clone = app.clone();
+        let runtime_clone = runtime.clone();
+        let activated_clone = activated.clone();
+        let init_flag = initialized_during_activate.clone();
+        app.connect_activate(move |_| {
+            activated_clone.set(true);
+            init_flag.set(
+                crate::toolkit_init::GtkInitialization::new(&runtime_clone).is_initialized(),
+            );
+            app_clone.quit();
+        });
+
+        let status = app.run(&["hextk-test-app".to_owned()]).unwrap();
+        assert_eq!(status, 0);
+        assert!(activated.get());
+        assert!(initialized_during_activate.get());
+        assert!(crate::toolkit_init::GtkInitialization::new(&runtime).is_initialized());
+    }
+
+    #[test]
+    fn application_run_reuses_existing_gtk_initialization() {
+        let manager = crate::gdk_desktop::GdkNativeDisplayManager::new();
+        manager.program().set_allowed_backends("none").unwrap();
+        let runtime = ApplicationRuntime::with_display_manager(&manager);
+        let init = crate::toolkit_init::GtkInitialization::new(&runtime);
+        let mut args = vec!["hextk-preinit".to_owned()];
+        let parsed = runtime
+            .context()
+            .wait_future(init.parse_args(&mut args), std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(parsed);
+        assert!(init.is_initialized());
+
+        let app = Application::new(None, &runtime).unwrap();
+        let app_clone = app.clone();
+        app.connect_activate(move |_| {
+            app_clone.quit();
+        });
+        let status = app.run(&["hextk-preinit".to_owned()]).unwrap();
+        assert_eq!(status, 0);
+        assert!(init.is_initialized());
     }
 }

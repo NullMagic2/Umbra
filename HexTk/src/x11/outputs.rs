@@ -163,6 +163,15 @@ pub struct X11OutputId {
 }
 
 impl X11OutputId {
+    #[cfg(target_os = "linux")]
+    pub(crate) const fn from_parts(owner: OwnerId, root: u32, output: u32) -> Self {
+        Self {
+            owner,
+            root,
+            output,
+        }
+    }
+
     pub const fn native_id(self) -> u32 {
         self.output
     }
@@ -601,6 +610,16 @@ pub(super) struct OutputWatchState {
 }
 
 impl X11OutputWatch {
+    #[cfg(target_os = "linux")]
+    pub(crate) const fn from_parts(owner: OwnerId, root: u32, first_event: u8) -> Self {
+        Self {
+            owner,
+            root,
+            first_event,
+            desktop_manager: None,
+            desktop_property: None,
+        }
+    }
     pub fn desktop_manager(self) -> Option<X11PeerWindow> {
         self.desktop_manager
     }

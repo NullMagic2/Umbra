@@ -6736,15 +6736,39 @@ impl GdkWindow {
                 *slot = Some(GpuWindowSlot::Disabled);
                 return false;
             }
-            let display_name = self.0.display.0.display.name();
-            let display_opt = (!display_name.is_empty()).then_some(display_name);
-            match crate::gpu::GpuPresenter::for_x11_window(
-                display_opt,
-                self.native_window().id(),
-                width,
-                height,
-                pref,
-            ) {
+            #[cfg(target_os = "linux")]
+            let presenter_result = if let Some(handles) = self
+                .0
+                .display
+                .0
+                .worker
+                .wayland_surface(self.native_window().id())
+            {
+                crate::gpu::GpuPresenter::for_wayland_surface(handles, width, height, pref)
+            } else {
+                let display_name = self.0.display.0.display.name();
+                let display_opt = (!display_name.is_empty()).then_some(display_name);
+                crate::gpu::GpuPresenter::for_x11_window(
+                    display_opt,
+                    self.native_window().id(),
+                    width,
+                    height,
+                    pref,
+                )
+            };
+            #[cfg(not(target_os = "linux"))]
+            let presenter_result = {
+                let display_name = self.0.display.0.display.name();
+                let display_opt = (!display_name.is_empty()).then_some(display_name);
+                crate::gpu::GpuPresenter::for_x11_window(
+                    display_opt,
+                    self.native_window().id(),
+                    width,
+                    height,
+                    pref,
+                )
+            };
+            match presenter_result {
                 Ok(presenter) => *slot = Some(GpuWindowSlot::Active(presenter)),
                 Err(_) => {
                     *slot = Some(GpuWindowSlot::Disabled);

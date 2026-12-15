@@ -560,6 +560,169 @@ struct RuntimeInner {
 #[derive(Clone)]
 pub struct ClipboardRuntime(Rc<RuntimeInner>);
 
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub(crate) struct WaylandClipboardBackend {
+    worker: crate::x11_worker::X11Worker,
+    bridge: crate::wayland::WaylandClipboardBridge,
+}
+
+#[cfg(target_os = "linux")]
+impl WaylandClipboardBackend {
+    fn new(
+        worker: crate::x11_worker::X11Worker,
+        bridge: crate::wayland::WaylandClipboardBridge,
+    ) -> Self {
+        Self { worker, bridge }
+    }
+
+    async fn sync_worker(&self) {
+        if let Ok(fut) = self.worker.submit(crate::x11_worker::X11Operation::Synchronize) {
+            let _ = fut.await;
+        }
+    }
+
+    fn target_to_wayland_mimes(name: &str) -> Vec<String> {
+        match name {
+            "UTF8_STRING" | "COMPOUND_TEXT" | "TEXT" | "STRING" => vec![
+                "text/plain;charset=utf-8".to_owned(),
+                "text/plain".to_owned(),
+                name.to_owned(),
+            ],
+            "text/plain;charset=utf-8" => vec![
+                "text/plain;charset=utf-8".to_owned(),
+                "text/plain".to_owned(),
+                "UTF8_STRING".to_owned(),
+            ],
+            other => vec![other.to_owned()],
+        }
+    }
+
+    fn resolve_offer_mime(&self, requested: &str) -> String {
+        let mimes = self.bridge.available_mimes();
+        for candidate in Self::target_to_wayland_mimes(requested) {
+            if mimes.iter().any(|m| m.eq_ignore_ascii_case(&candidate)) {
+                return mimes
+                    .into_iter()
+                    .find(|m| m.eq_ignore_ascii_case(&candidate))
+                    .unwrap_or(candidate);
+            }
+        }
+        Self::target_to_wayland_mimes(requested)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| requested.to_owned())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ClipboardBackend for WaylandClipboardBackend {
+    fn owns(&self, _selection: SelectionTarget) -> ClipboardFuture<bool> {
+        let owned = self.bridge.owns_selection();
+        Box::pin(async move { Ok(owned) })
+    }
+
+    fn claim(&self, _selection: SelectionTarget, server: ClipboardServer) -> ClipboardFuture<bool> {
+        let backend = self.clone();
+        Box::pin(async move {
+            let mut entries = std::collections::HashMap::new();
+            for tgt in &server.targets {
+                if let Ok(data) = (server.get)(tgt) {
+                    let Some(raw) = data.data() else {
+                        continue;
+                    };
+                    let bytes = raw.to_vec();
+                    let name = tgt.name();
+                    for mime in Self::target_to_wayland_mimes(name) {
+                        entries.entry(mime).or_insert_with(|| bytes.clone());
+                    }
+                }
+            }
+            backend.bridge.set_local_selection(entries);
+            backend.sync_worker().await;
+            Ok(true)
+        })
+    }
+
+    fn release(&self, _selection: SelectionTarget) -> ClipboardFuture<()> {
+        let backend = self.clone();
+        Box::pin(async move {
+            backend.bridge.release_local_selection();
+            backend.sync_worker().await;
+            Ok(())
+        })
+    }
+
+    fn set_store_targets(
+        &self,
+        _selection: SelectionTarget,
+        _targets: Option<Vec<SelectionTarget>>,
+    ) -> ClipboardFuture<()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn request(
+        &self,
+        selection: SelectionTarget,
+        target_sel: SelectionTarget,
+    ) -> ClipboardFuture<SelectionData> {
+        let backend = self.clone();
+        Box::pin(async move {
+            backend.sync_worker().await;
+            let mime = backend.resolve_offer_mime(target_sel.name());
+            let bytes = match backend.bridge.request_read(mime) {
+                Ok(local) => local,
+                Err(rx) => {
+                    backend.sync_worker().await;
+                    rx.recv_timeout(CLIPBOARD_TIMEOUT)
+                        .ok()
+                        .flatten()
+                        .ok_or(ClipboardError::Unavailable)?
+                }
+            };
+            let mut data = SelectionData::new(selection, target_sel.clone());
+            data.set(target_sel, SelectionFormat::Bits8, &bytes);
+            Ok(data)
+        })
+    }
+
+    fn targets(&self, _selection: SelectionTarget) -> ClipboardFuture<Vec<SelectionTarget>> {
+        let backend = self.clone();
+        Box::pin(async move {
+            backend.sync_worker().await;
+            let mimes = backend.bridge.available_mimes();
+            let mut out = Vec::new();
+            let mut has_utf8_text = false;
+            for mime in &mimes {
+                if mime.eq_ignore_ascii_case("text/plain;charset=utf-8")
+                    || mime.eq_ignore_ascii_case("text/plain")
+                {
+                    has_utf8_text = true;
+                }
+                if let Ok(sel) = SelectionTarget::new(mime) {
+                    if !out.contains(&sel) {
+                        out.push(sel);
+                    }
+                }
+            }
+            if has_utf8_text {
+                for alias in ["UTF8_STRING", "text/plain;charset=utf-8", "STRING"] {
+                    if let Ok(sel) = SelectionTarget::new(alias) {
+                        if !out.contains(&sel) {
+                            out.push(sel);
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    fn store(&self, _targets: Vec<SelectionTarget>) -> ClipboardFuture<()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 impl ClipboardRuntime {
     pub fn new(context: MainContext, backend: Rc<dyn ClipboardBackend>) -> Self {
         Self::with_text_locale(context, backend, SelectionTextLocale::default())
@@ -618,11 +781,25 @@ impl ClipboardRuntime {
         if let Some(backend) = known {
             return Ok(backend);
         }
-        let backend: Rc<dyn ClipboardBackend> = Rc::new(X11ClipboardBackend::connect(
-            self.0.context.clone(),
-            display,
-            services.timestamp.clone(),
-        )?);
+        #[cfg(target_os = "linux")]
+        let wayland_backend: Option<Rc<dyn ClipboardBackend>> = display
+            .native_display()
+            .and_then(|native| {
+                let worker = native.worker();
+                worker
+                    .wayland_clipboard()
+                    .map(|bridge| Rc::new(WaylandClipboardBackend::new(worker, bridge)) as Rc<dyn ClipboardBackend>)
+            });
+        #[cfg(not(target_os = "linux"))]
+        let wayland_backend: Option<Rc<dyn ClipboardBackend>> = None;
+        let backend: Rc<dyn ClipboardBackend> = match wayland_backend {
+            Some(backend) => backend,
+            None => Rc::new(X11ClipboardBackend::connect(
+                self.0.context.clone(),
+                display,
+                services.timestamp.clone(),
+            )?),
+        };
         services
             .native
             .borrow_mut()

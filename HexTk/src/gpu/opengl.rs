@@ -38,6 +38,7 @@ const EGL_WINDOW_BIT: EglInt = 0x0004;
 const EGL_OPENGL_ES2_BIT: EglInt = 0x0004;
 const EGL_OPENGL_ES_API: EglEnum = 0x30A0;
 const EGL_CONTEXT_CLIENT_VERSION: EglInt = 0x3098;
+const EGL_PLATFORM_WAYLAND_KHR: EglEnum = 0x31D8;
 
 const GL_TEXTURE_2D: c_uint = 0x0DE1;
 const GL_ALPHA: c_uint = 0x1906;
@@ -74,7 +75,13 @@ const ATLAS_DIM: u32 = 1024;
 type PfnXOpenDisplay = unsafe extern "C" fn(*const c_char) -> *mut c_void;
 type PfnXCloseDisplay = unsafe extern "C" fn(*mut c_void) -> c_int;
 
+type PfnWlEglWindowCreate = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> *mut c_void;
+type PfnWlEglWindowResize = unsafe extern "C" fn(*mut c_void, c_int, c_int, c_int, c_int);
+type PfnWlEglWindowDestroy = unsafe extern "C" fn(*mut c_void);
+
 type PfnEglGetDisplay = unsafe extern "C" fn(*mut c_void) -> EglDisplay;
+type PfnEglGetPlatformDisplay =
+    unsafe extern "C" fn(EglEnum, *mut c_void, *const isize) -> EglDisplay;
 type PfnEglInitialize = unsafe extern "C" fn(EglDisplay, *mut EglInt, *mut EglInt) -> EglBool;
 type PfnEglTerminate = unsafe extern "C" fn(EglDisplay) -> EglBool;
 type PfnEglBindApi = unsafe extern "C" fn(EglEnum) -> EglBool;
@@ -511,9 +518,14 @@ struct GlyphProgram {
 pub(super) struct OpenGlWindow {
     _egl_lib: Library,
     _gl_lib: Library,
-    _x11_lib: Library,
-    x_close_display: PfnXCloseDisplay,
+    _x11_lib: Option<Library>,
+    x_close_display: Option<PfnXCloseDisplay>,
     x_display: *mut c_void,
+    _wl_egl_lib: Option<Library>,
+    wl_egl_window: *mut c_void,
+    wl_egl_resize: Option<PfnWlEglWindowResize>,
+    wl_egl_destroy: Option<PfnWlEglWindowDestroy>,
+    wl_egl_size: (u32, u32),
     egl: EglFns,
     gl: GlFns,
     egl_display: EglDisplay,
@@ -536,6 +548,18 @@ pub(super) struct OpenGlWindow {
     glyph_verts: Vec<f32>,
 }
 
+struct NativeEglTarget {
+    x11_lib: Option<Library>,
+    x_close_display: Option<PfnXCloseDisplay>,
+    x_display: *mut c_void,
+    wl_egl_lib: Option<Library>,
+    wl_egl_window: *mut c_void,
+    wl_egl_resize: Option<PfnWlEglWindowResize>,
+    wl_egl_destroy: Option<PfnWlEglWindowDestroy>,
+    egl_display: EglDisplay,
+    native_window: c_ulong,
+}
+
 impl OpenGlWindow {
     pub(super) fn new(
         display_name: Option<&str>,
@@ -551,7 +575,6 @@ impl OpenGlWindow {
         .map_err(|e| GpuError(format!("libGLESv2/libGL unavailable: {e}")))?;
         let x11_lib = unsafe { Library::new("libX11.so.6") }
             .map_err(|e| GpuError(format!("libX11.so.6 unavailable: {e}")))?;
-
         let x_open: PfnXOpenDisplay = unsafe {
             *x11_lib.get(b"XOpenDisplay\0").map_err(|e| GpuError(e.to_string()))?
         };
@@ -561,6 +584,114 @@ impl OpenGlWindow {
         let get_display: PfnEglGetDisplay = unsafe {
             *egl_lib.get(b"eglGetDisplay\0").map_err(|e| GpuError(e.to_string()))?
         };
+        let cname = display_name.and_then(|s| CString::new(s).ok());
+        let x_display = unsafe { x_open(cname.as_ref().map_or(ptr::null(), |s| s.as_ptr())) };
+        if x_display.is_null() {
+            return Err(GpuError("XOpenDisplay failed".into()));
+        }
+        let egl_display = unsafe { get_display(x_display) };
+        if egl_display.is_null() {
+            unsafe { x_close_display(x_display) };
+            return Err(GpuError("eglGetDisplay failed".into()));
+        }
+        Self::from_native_target(
+            egl_lib,
+            gl_lib,
+            NativeEglTarget {
+                x11_lib: Some(x11_lib),
+                x_close_display: Some(x_close_display),
+                x_display,
+                wl_egl_lib: None,
+                wl_egl_window: ptr::null_mut(),
+                wl_egl_resize: None,
+                wl_egl_destroy: None,
+                egl_display,
+                native_window: c_ulong::from(window_id),
+            },
+            width,
+            height,
+        )
+    }
+
+    pub(super) fn new_wayland(
+        wl_display: *mut c_void,
+        wl_surface: *mut c_void,
+        width: u32,
+        height: u32,
+    ) -> Result<(Self, GpuDeviceInfo), GpuError> {
+        if wl_display.is_null() || wl_surface.is_null() {
+            return Err(GpuError("null Wayland display or surface".into()));
+        }
+        let egl_lib = unsafe { Library::new("libEGL.so.1") }
+            .map_err(|e| GpuError(format!("libEGL.so.1 unavailable: {e}")))?;
+        let gl_lib = unsafe {
+            Library::new("libGLESv2.so.2").or_else(|_| Library::new("libGL.so.1"))
+        }
+        .map_err(|e| GpuError(format!("libGLESv2/libGL unavailable: {e}")))?;
+        let wl_egl_lib = unsafe { Library::new("libwayland-egl.so.1") }
+            .or_else(|_| unsafe { Library::new("libwayland-egl.so") })
+            .map_err(|e| GpuError(format!("libwayland-egl.so.1 unavailable: {e}")))?;
+        let wl_create: PfnWlEglWindowCreate = unsafe {
+            *wl_egl_lib
+                .get(b"wl_egl_window_create\0")
+                .map_err(|e| GpuError(e.to_string()))?
+        };
+        let wl_resize: PfnWlEglWindowResize = unsafe {
+            *wl_egl_lib
+                .get(b"wl_egl_window_resize\0")
+                .map_err(|e| GpuError(e.to_string()))?
+        };
+        let wl_destroy: PfnWlEglWindowDestroy = unsafe {
+            *wl_egl_lib
+                .get(b"wl_egl_window_destroy\0")
+                .map_err(|e| GpuError(e.to_string()))?
+        };
+
+        let egl_display = if let Ok(get_plat) =
+            unsafe { egl_lib.get::<PfnEglGetPlatformDisplay>(b"eglGetPlatformDisplay\0") }
+        {
+            unsafe { (*get_plat)(EGL_PLATFORM_WAYLAND_KHR, wl_display, ptr::null()) }
+        } else {
+            let get_display: PfnEglGetDisplay = unsafe {
+                *egl_lib.get(b"eglGetDisplay\0").map_err(|e| GpuError(e.to_string()))?
+            };
+            unsafe { get_display(wl_display) }
+        };
+        if egl_display.is_null() {
+            return Err(GpuError("eglGetPlatformDisplay(Wayland) failed".into()));
+        }
+        let w = width.max(1) as c_int;
+        let h = height.max(1) as c_int;
+        let wl_egl_window = unsafe { wl_create(wl_surface, w, h) };
+        if wl_egl_window.is_null() {
+            return Err(GpuError("wl_egl_window_create failed".into()));
+        }
+        Self::from_native_target(
+            egl_lib,
+            gl_lib,
+            NativeEglTarget {
+                x11_lib: None,
+                x_close_display: None,
+                x_display: ptr::null_mut(),
+                wl_egl_lib: Some(wl_egl_lib),
+                wl_egl_window,
+                wl_egl_resize: Some(wl_resize),
+                wl_egl_destroy: Some(wl_destroy),
+                egl_display,
+                native_window: wl_egl_window as usize as c_ulong,
+            },
+            width,
+            height,
+        )
+    }
+
+    fn from_native_target(
+        egl_lib: Library,
+        gl_lib: Library,
+        target: NativeEglTarget,
+        width: u32,
+        height: u32,
+    ) -> Result<(Self, GpuDeviceInfo), GpuError> {
         let initialize: PfnEglInitialize = unsafe {
             *egl_lib.get(b"eglInitialize\0").map_err(|e| GpuError(e.to_string()))?
         };
@@ -638,15 +769,28 @@ impl OpenGlWindow {
             }
         };
 
-        let cname = display_name.and_then(|s| CString::new(s).ok());
-        let x_display = unsafe { x_open(cname.as_ref().map_or(ptr::null(), |s| s.as_ptr())) };
-        if x_display.is_null() {
-            return Err(GpuError("XOpenDisplay failed".into()));
-        }
-        let egl_display = unsafe { get_display(x_display) };
+        let cleanup_target = |terminate_egl: bool| unsafe {
+            if terminate_egl && !target.egl_display.is_null() {
+                (egl.terminate)(target.egl_display);
+            }
+            if let Some(destroy) = target.wl_egl_destroy {
+                if !target.wl_egl_window.is_null() {
+                    destroy(target.wl_egl_window);
+                }
+            }
+            if let Some(close) = target.x_close_display {
+                if !target.x_display.is_null() {
+                    close(target.x_display);
+                }
+            }
+        };
+
+        let egl_display = target.egl_display;
         let (mut major, mut minor) = (0, 0);
-        if egl_display.is_null() || unsafe { initialize(egl_display, &mut major, &mut minor) } == EGL_FALSE {
-            unsafe { x_close_display(x_display) };
+        if egl_display.is_null()
+            || unsafe { initialize(egl_display, &mut major, &mut minor) } == EGL_FALSE
+        {
+            cleanup_target(false);
             return Err(GpuError("eglInitialize failed".into()));
         }
         let _ = unsafe { bind_api(EGL_OPENGL_ES_API) };
@@ -658,38 +802,38 @@ impl OpenGlWindow {
         ];
         let mut cfg = ptr::null_mut();
         let mut num = 0;
-        if unsafe { choose_cfg(egl_display, cfg_attrs.as_ptr(), &mut cfg, 1, &mut num) } == EGL_FALSE || num == 0 {
-            unsafe {
-                (egl.terminate)(egl_display);
-                x_close_display(x_display);
-            }
-            return Err(GpuError("eglChooseConfig found no RGBA8 X11 config".into()));
+        if unsafe { choose_cfg(egl_display, cfg_attrs.as_ptr(), &mut cfg, 1, &mut num) }
+            == EGL_FALSE
+            || num == 0
+        {
+            cleanup_target(true);
+            return Err(GpuError("eglChooseConfig found no RGBA8 config".into()));
         }
-        let surface = unsafe { create_surface(egl_display, cfg, c_ulong::from(window_id), ptr::null()) };
+        let surface =
+            unsafe { create_surface(egl_display, cfg, target.native_window, ptr::null()) };
         if surface.is_null() {
-            unsafe {
-                (egl.terminate)(egl_display);
-                x_close_display(x_display);
-            }
+            cleanup_target(true);
             return Err(GpuError("eglCreateWindowSurface failed".into()));
         }
         let ctx_attrs = [EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE];
         let context = unsafe { create_ctx(egl_display, cfg, ptr::null_mut(), ctx_attrs.as_ptr()) };
         if context.is_null() {
-            unsafe {
-                (egl.destroy_surface)(egl_display, surface);
-                (egl.terminate)(egl_display);
-                x_close_display(x_display);
-            }
+            unsafe { (egl.destroy_surface)(egl_display, surface) };
+            cleanup_target(true);
             return Err(GpuError("eglCreateContext failed".into()));
         }
 
         let mut win = Self {
             _egl_lib: egl_lib,
             _gl_lib: gl_lib,
-            _x11_lib: x11_lib,
-            x_close_display,
-            x_display,
+            _x11_lib: target.x11_lib,
+            x_close_display: target.x_close_display,
+            x_display: target.x_display,
+            _wl_egl_lib: target.wl_egl_lib,
+            wl_egl_window: target.wl_egl_window,
+            wl_egl_resize: target.wl_egl_resize,
+            wl_egl_destroy: target.wl_egl_destroy,
+            wl_egl_size: (width.max(1), height.max(1)),
             egl,
             gl,
             egl_display,
@@ -738,6 +882,7 @@ impl OpenGlWindow {
         height: u32,
     ) -> Result<GpuDeviceInfo, GpuError> {
         unsafe {
+            self.resize_wl_egl_if_needed(width, height);
             if (self.egl.make_current)(self.egl_display, self.surface, self.surface, self.context) == EGL_FALSE {
                 return Err(GpuError("eglMakeCurrent failed".into()));
             }
@@ -818,7 +963,17 @@ impl OpenGlWindow {
         }
     }
 
+    unsafe fn resize_wl_egl_if_needed(&mut self, width: u32, height: u32) {
+        if let Some(resize) = self.wl_egl_resize {
+            if !self.wl_egl_window.is_null() && self.wl_egl_size != (width, height) {
+                unsafe { resize(self.wl_egl_window, width as c_int, height as c_int, 0, 0) };
+                self.wl_egl_size = (width, height);
+            }
+        }
+    }
+
     unsafe fn ensure_fbo(&mut self, width: u32, height: u32) -> Result<(), GpuError> {
+        unsafe { self.resize_wl_egl_if_needed(width, height) };
         if self.fbo_w == width && self.fbo_h == height {
             return Ok(());
         }
@@ -869,6 +1024,7 @@ impl OpenGlWindow {
         let hf = h as f32;
 
         unsafe {
+            self.resize_wl_egl_if_needed(w, h);
             if (self.egl.make_current)(self.egl_display, self.surface, self.surface, self.context) == EGL_FALSE {
                 return Err(GpuError("eglMakeCurrent failed".into()));
             }
@@ -1196,6 +1352,7 @@ impl OpenGlWindow {
         }
 
         unsafe {
+            self.resize_wl_egl_if_needed(width, height);
             if (self.egl.make_current)(self.egl_display, self.surface, self.surface, self.context) == EGL_FALSE {
                 return Err(GpuError("eglMakeCurrent failed".into()));
             }
@@ -1327,10 +1484,17 @@ impl Drop for OpenGlWindow {
                 if !self.surface.is_null() {
                     (self.egl.destroy_surface)(self.egl_display, self.surface);
                 }
+                if let Some(destroy) = self.wl_egl_destroy {
+                    if !self.wl_egl_window.is_null() {
+                        destroy(self.wl_egl_window);
+                    }
+                }
                 (self.egl.terminate)(self.egl_display);
             }
-            if !self.x_display.is_null() {
-                (self.x_close_display)(self.x_display);
+            if let Some(close) = self.x_close_display {
+                if !self.x_display.is_null() {
+                    close(self.x_display);
+                }
             }
         }
     }

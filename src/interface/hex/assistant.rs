@@ -518,6 +518,7 @@ impl Ui {
         self.log = Default::default();
         self.log.dirty = true;
         self.model.clear_conversation();
+        crate::screenshot::clear_screenshots();
         Ok(())
     }
     pub(super) fn compact_conversation(&mut self) -> Result {
@@ -681,8 +682,6 @@ impl Ui {
         if self.model.settings.active_model_key().is_none() {
             return self.settings();
         }
-        let info = self.selected_model().cloned();
-        let vision = self.selected_model_supports_vision() || !self.images.is_empty();
         if self.cancel.is_some() && self.queue.is_none() {
             return Err("Wait for the selection action to finish or cancel it first.".into());
         }
@@ -695,9 +694,65 @@ impl Ui {
                 .lock()
                 .unwrap()
                 .push_back(agent::QueuedUserMessage { prompt, images });
-            self.status("Follow-up queued");
+            self.status("Follow-up queued (click Steer to interrupt now)");
             return Ok(());
         }
+        self.start_agent_turn(prompt, images)
+    }
+
+    /// Interrupts an active streaming/reasoning turn immediately and starts a steered turn
+    /// with the current prompt (plus any already-queued follow-up messages), preserving all
+    /// completed tool calls and results in conversation history.
+    pub(super) fn steer(&mut self) -> Result {
+        if self.cancel.is_none() {
+            return self.send();
+        }
+        if self.queue.is_none() {
+            return Err("Wait for the selection action to finish or cancel it first.".into());
+        }
+        if self.model.settings.active_model_key().is_none() {
+            return self.settings();
+        }
+        let mut parts = Vec::new();
+        let mut combined_images = Vec::new();
+        if let Some(queue) = &self.queue {
+            if let Ok(mut guard) = queue.lock() {
+                for queued in guard.drain(..) {
+                    if !queued.prompt.trim().is_empty() {
+                        parts.push(queued.prompt);
+                    }
+                    combined_images.extend(queued.images);
+                }
+            }
+        }
+        let raw_prompt = self.prompt.get_buffer().text();
+        let typed_images = std::mem::take(&mut self.images);
+        if !raw_prompt.trim().is_empty() {
+            parts.push(raw_prompt);
+        }
+        combined_images.extend(typed_images);
+        if parts.is_empty() && combined_images.is_empty() {
+            self.status("Type a steering message first");
+            return Ok(());
+        }
+        let prompt = if parts.is_empty() {
+            "Please inspect the attached image(s).".to_owned()
+        } else {
+            parts.join("\n\n")
+        };
+        self.update_model()?;
+        self.prompt.get_buffer().set_text("")?;
+        self.pending_steer = Some((prompt, combined_images));
+        if let Some(cancel) = &self.cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.status("Interrupting current step to steer…");
+        Ok(())
+    }
+
+    fn start_agent_turn(&mut self, prompt: String, images: Vec<ImageAttachment>) -> Result {
+        let info = self.selected_model().cloned();
+        let vision = self.selected_model_supports_vision() || !images.is_empty();
         let context = self.agent_context();
         let settings = &context.settings;
         let cwd = context.working_directory.clone();
@@ -720,6 +775,7 @@ impl Ui {
         self.cancel = Some(cancel.clone());
         let queue = agent::shared_message_queue();
         self.queue = Some(queue.clone());
+        let _ = self.steer_button.widget().set_visible(true);
         let tx = self.tx.clone();
         thread::spawn(move || {
             let result = client.ask_streaming(
@@ -777,8 +833,14 @@ impl Ui {
                 ui.model.conversation = history;
                 ui.queue = None;
                 ui.cancel = None;
+                let _ = ui.steer_button.widget().set_visible(false);
                 ui.log.finish();
                 ui.grants.clear();
+                if let Some((steer_prompt, steer_images)) = ui.pending_steer.take() {
+                    ui.log.user(&steer_prompt, steer_images.len(), false);
+                    ui.status("Steering…");
+                    return ui.start_agent_turn(steer_prompt, steer_images);
+                }
                 match result {
                     Ok(_) => ui.status("Ready"),
                     Err(e) => {

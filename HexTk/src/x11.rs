@@ -609,6 +609,16 @@ pub struct X11GraphicsContext {
 }
 
 impl X11GraphicsContext {
+    #[cfg(target_os = "linux")]
+    pub(crate) const fn from_parts(owner: OwnerId, id: u32, root: u32, depth: u8) -> Self {
+        Self {
+            owner,
+            id,
+            root,
+            depth,
+        }
+    }
+
     /// Protocol context resource ID, without granting cross-connection ownership.
     pub const fn id(self) -> u32 {
         self.id
@@ -684,6 +694,11 @@ pub struct X11Atom {
 }
 
 impl X11Atom {
+    #[cfg(target_os = "linux")]
+    pub(crate) const fn from_parts(owner: OwnerId, id: u32) -> Self {
+        Self { owner, id }
+    }
+
     /// Return the protocol atom ID; this does not grant cross-connection ownership.
     pub const fn id(self) -> u32 {
         self.id
@@ -698,6 +713,11 @@ pub struct X11PeerWindow {
 }
 
 impl X11PeerWindow {
+    #[cfg(target_os = "linux")]
+    pub(crate) const fn from_parts(owner: OwnerId, id: u32) -> Self {
+        Self { owner, id }
+    }
+
     pub const fn id(self) -> u32 {
         self.id
     }
@@ -1323,6 +1343,11 @@ pub struct X11Window {
 }
 
 impl X11Window {
+    #[cfg(target_os = "linux")]
+    pub(crate) const fn from_parts(owner: OwnerId, id: u32) -> Self {
+        Self { owner, id }
+    }
+
     /// Return only the protocol window ID, never an Xlib/XCB pointer.
     pub const fn id(self) -> u32 {
         self.id
@@ -1338,6 +1363,11 @@ pub struct X11RequestSerial {
 }
 
 impl X11RequestSerial {
+    #[cfg(target_os = "linux")]
+    pub(crate) const fn from_parts(owner: OwnerId, next: u64) -> Self {
+        Self { owner, next }
+    }
+
     pub const fn next_sequence(self) -> u64 {
         self.next
     }

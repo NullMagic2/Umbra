@@ -879,6 +879,7 @@ impl AgentClient {
         let mut current_task = messages.len().saturating_sub(1);
         let started = Instant::now();
         let mut last_failed_compact_fp: Option<u64> = None;
+        let mut empty_reply_nudges = 0usize;
 
         // The request runs until the model answers without calling a tool, or is stopped.
         let mut round = 0usize;
@@ -1057,6 +1058,24 @@ impl AgentClient {
                     messages.push(json!({"role": "assistant", "content": reply}));
                 }
                 if queued.is_empty() {
+                    if should_nudge_empty_post_tool_reply(round, &reply, empty_reply_nudges, cancel)
+                    {
+                        empty_reply_nudges += 1;
+                        if !reasoning.trim().is_empty() {
+                            messages.push(json!({
+                                "role": "assistant",
+                                "content": "",
+                                "reasoning_content": reasoning,
+                            }));
+                        }
+                        messages.push(json!({
+                            "role": "user",
+                            "content": "Continue: provide the final response to the user based on the tool results above, or invoke another tool if more work is needed."
+                        }));
+                        emit(AgentEvent::Progress("Continuing reply…".to_owned()));
+                        round += 1;
+                        continue;
+                    }
                     return Ok(final_answer);
                 }
                 let clean = strip_think_blocks(&final_answer);
@@ -3184,6 +3203,23 @@ pub fn tool_finished_progress(
     Some(format!("{label} {state} ({elapsed_secs}s). Waiting for AI…"))
 }
 
+const MAX_EMPTY_POST_TOOL_NUDGES: usize = 2;
+
+/// Returns true when a post-tool round (`round > 0`) ended with no tool calls and no visible
+/// reply (e.g. a reasoning model emitted only `reasoning_content` or hit EOS right after
+/// thinking), so the loop should nudge the model to emit its answer instead of silently stopping.
+fn should_nudge_empty_post_tool_reply(
+    round: usize,
+    visible_reply: &str,
+    nudges_used: usize,
+    cancel: &AtomicBool,
+) -> bool {
+    round > 0
+        && visible_reply.trim().is_empty()
+        && nudges_used < MAX_EMPTY_POST_TOOL_NUDGES
+        && !cancel.load(Ordering::Relaxed)
+}
+
 pub fn shared_cancel_flag() -> Arc<AtomicBool> {
     Arc::new(AtomicBool::new(false))
 }
@@ -3608,5 +3644,47 @@ mod loop_tests {
         let count=client.count_request_tokens(&payload).unwrap();assert!(count>0 && count<262144);
         assert_eq!(client.count_request_tokens(&payload).unwrap(),count);
         assert_eq!(server.join().unwrap().len(),1);
+    }
+
+    #[test]
+    fn empty_reply_after_tool_triggers_continuation_nudge() {
+        let (url, server) = scripted_server(vec![
+            (
+                200,
+                json!({
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "compile", "arguments": "{}"}
+                    }]
+                }),
+            ),
+            // Round 1 after tool returns only reasoning / empty visible text and no tool calls.
+            (200, json!({"content": "", "reasoning_content": "Compile succeeded, done."})),
+            // Round 2 after automatic continuation nudge emits the user-facing reply.
+            (200, json!({"content": "Build succeeded with zero errors."})),
+        ]);
+        let client = AgentClient::new(AiProvider::Strata, url, Some("test".into()), 0.0).unwrap();
+        let mut messages = vec![json!({"role": "user", "content": "Build the project"})];
+        let answer = client
+            .run_tool_loop(
+                "test",
+                false,
+                &mut messages,
+                None,
+                None,
+                &AtomicBool::new(false),
+                false,
+                &mut |_| {},
+                |_, _, _| ToolOutput::text(r#"{"ok":true}"#),
+            )
+            .unwrap();
+        assert!(
+            answer.contains("Build succeeded with zero errors."),
+            "unexpected answer: {answer:?}"
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 3, "expected tool call + empty round + nudged reply");
     }
 }

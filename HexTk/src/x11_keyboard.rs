@@ -239,6 +239,18 @@ fn check_reply(
 }
 
 impl X11CoreKeymap {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_parts(
+        query: X11KeyboardMappingRequest,
+        columns: u8,
+        symbols: Vec<u32>,
+    ) -> Self {
+        Self {
+            query,
+            columns,
+            symbols,
+        }
+    }
     /// Parse the correlated reply after the caller's native I/O; sequence, wire length and row
     /// products must agree. No server identity is validated.
     pub fn from_reply(
@@ -366,6 +378,18 @@ pub struct X11CoreModifierMap {
 }
 
 impl X11CoreModifierMap {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_parts(
+        range: X11KeyboardRange,
+        per_modifier: u8,
+        keycodes: Vec<u8>,
+    ) -> Self {
+        Self {
+            range,
+            per_modifier,
+            keycodes,
+        }
+    }
     pub fn from_reply(
         query: X11ModifierMappingRequest,
         expected: X11Request,

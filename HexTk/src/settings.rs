@@ -2086,37 +2086,59 @@ impl Drop for StyleBindingInner {
 }
 
 const BUILTIN_GTK4_LIGHT_CSS: &str = r#"
+window { background-color: #edeef0; color: #202329; font-size: 14px; }
 window.popup { background-color: transparent; }
-button { border-radius: 6px; }
-button:hover { background-color: #e5f1fb; border-color: #0078d4; }
-button:active { background-color: #cce4f7; border-color: #005a9e; }
+button { background-color: #ffffff; color: #202329; border: 1px solid #abb2be; border-radius: 6px; padding: 5px 9px; }
+button:hover { background-color: #d8e5f8; border-color: #3869bb; }
+button:active { background-color: #bfd6f6; border-color: #2b5499; }
+button:focus, entry:focus { border-color: #3869bb; }
+button:disabled, entry:disabled { color: #8c93a0; background-color: #f3f4f6; }
+entry { background-color: #ffffff; color: #202329; border: 1px solid #abb2be; border-radius: 6px; padding: 5px 9px; }
+textview, text { background-color: #ffffff; color: #202329; }
+textview selection, text selection, entry selection { background-color: #bfd6fb; color: #10274a; }
+scrollbar { background-color: #f3f4f5; }
 scrollbar button { min-width: 12px; min-height: 12px; padding: 1px; border: 0; border-radius: 3px; background-color: transparent; }
 scrollbar button:hover { background-color: #e2e5ea; border: 0; }
 scrollbar button:active { background-color: #cfd4dc; border: 0; }
+scrollbar slider { background-color: #8a9099; min-width: 8px; min-height: 8px; border-radius: 4px; }
+scrollbar.vertical slider { min-height: 20px; }
+scrollbar.horizontal slider { min-width: 20px; }
+scrollbar:hover slider { background-color: #687789; }
 menu { background-color: #ffffff; color: #2e3436; border: 1px solid #d5d7dc; border-radius: 12px; padding: 6px; }
 menuitem { background-color: transparent; color: #2e3436; border-radius: 6px; padding: 6px 12px; margin: 1px 0; }
-menuitem:hover, menuitem:selected { background-color: #ebebee; color: #1e2226; }
+menuitem:hover, menuitem:selected { background-color: #d8e5f8; color: #1e2226; }
 menuitem:disabled { color: #9a9fa8; }
 menu separator { min-height: 1px; background-color: #e4e6ea; margin: 5px 6px; }
-menubar { background-color: #f6f6f7; border-bottom: 1px solid #dcdee2; padding: 0 6px; }
+menubar { background-color: #f6f6f7; color: #2e3436; border-bottom: 1px solid #dcdee2; padding: 0 6px; }
 menubar > menuitem { border-radius: 6px; padding: 5px 10px; margin: 0 1px; }
-menubar > menuitem:hover, menubar > menuitem:selected { background-color: #e5f1fb; color: #1e2226; }
+menubar > menuitem:hover, menubar > menuitem:selected { background-color: #d8e5f8; color: #1e2226; }
 "#;
 
 const BUILTIN_GTK4_DARK_CSS: &str = r#"
+window { background-color: #272a30; color: #eceff4; font-size: 14px; }
 window.popup { background-color: transparent; }
-button { border-radius: 6px; }
-button:hover { background-color: #294360; border-color: #4cc2ff; }
-button:active { background-color: #1f3650; border-color: #38a8e8; }
-scrollbar button { min-width: 12px; min-height: 12px; padding: 1px; border: 0; border-radius: 3px; background-color: transparent; }
+button { background-color: #343942; color: #eceff4; border: 1px solid #4c5361; border-radius: 6px; padding: 5px 9px; }
+button:hover { background-color: #294360; border-color: #4cc2ff; color: #ffffff; }
+button:active { background-color: #1f3650; border-color: #38a8e8; color: #ffffff; }
+button:focus, entry:focus { border-color: #4cc2ff; }
+button:disabled, entry:disabled { color: #7c8391; background-color: #2c3038; }
+entry { background-color: #22252b; color: #eceff4; border: 1px solid #4c5361; border-radius: 6px; padding: 5px 9px; }
+textview, text { background-color: #22252b; color: #eceff4; }
+textview selection, text selection, entry selection { background-color: #394961; color: #ffffff; }
+scrollbar { background-color: #23262c; }
+scrollbar button { min-width: 12px; min-height: 12px; padding: 1px; border: 0; border-radius: 3px; background-color: transparent; color: #b5bdc9; }
 scrollbar button:hover { background-color: #363c46; border: 0; }
 scrollbar button:active { background-color: #454d5a; border: 0; }
+scrollbar slider { background-color: #5c6370; min-width: 8px; min-height: 8px; border-radius: 4px; }
+scrollbar.vertical slider { min-height: 20px; }
+scrollbar.horizontal slider { min-width: 20px; }
+scrollbar:hover slider { background-color: #7c8594; }
 menu { background-color: #2e3239; color: #eceff4; border: 1px solid #454b56; border-radius: 12px; padding: 6px; }
 menuitem { background-color: transparent; color: #eceff4; border-radius: 6px; padding: 6px 12px; margin: 1px 0; }
 menuitem:hover, menuitem:selected { background-color: #3f4550; color: #ffffff; }
 menuitem:disabled { color: #7c8391; }
 menu separator { min-height: 1px; background-color: #434954; margin: 5px 6px; }
-menubar { background-color: #23262c; border-bottom: 1px solid #383d46; padding: 0 6px; }
+menubar { background-color: #23262c; color: #eceff4; border-bottom: 1px solid #383d46; padding: 0 6px; }
 menubar > menuitem { border-radius: 6px; padding: 5px 10px; margin: 0 1px; }
 menubar > menuitem:hover, menubar > menuitem:selected { background-color: #294360; color: #ffffff; }
 "#;
@@ -2263,5 +2285,26 @@ pub struct SettingsImModuleBinding {
 impl Drop for SettingsImModuleBinding {
     fn drop(&mut self) {
         self.settings.disconnect(self.handler);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_light_and_dark_themes_parse_cleanly() {
+        let light = crate::css::CssStylesheet::parse(
+            BUILTIN_GTK4_LIGHT_CSS,
+            STYLE_PROVIDER_PRIORITY_THEME,
+        )
+        .expect("valid built-in light CSS");
+        let dark = crate::css::CssStylesheet::parse(
+            BUILTIN_GTK4_DARK_CSS,
+            STYLE_PROVIDER_PRIORITY_THEME,
+        )
+        .expect("valid built-in dark CSS");
+        assert!(light.rule_count() > 0);
+        assert!(dark.rule_count() > 0);
     }
 }

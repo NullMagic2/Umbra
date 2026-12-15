@@ -5,8 +5,8 @@ button:hover { background-color: #e5f1fb; border-color: #0078d4; }
 button:active { background-color: #cce4f7; border-color: #005a9e; }
 button:focus, entry:focus { border-color: #0078d4; }
 window.popup { background-color: transparent; }
-menu { background-color: #ffffff; color: #2e3436; border: 1px solid #d5d7dc; border-radius: 12px; padding: 6px; }
-menuitem { background-color: transparent; color: #2e3436; border-radius: 6px; padding: 6px 12px; margin: 1px 0; }
+menu { background-color: #ffffff; color: #2e3436; border: 1px solid #d5d7dc; border-radius: 12px; padding: 6px; font-family: 'Ubuntu Sans', sans-serif; font-size: 14px; }
+menuitem { background-color: transparent; color: #2e3436; border-radius: 6px; padding: 6px 12px; margin: 1px 0; font-family: 'Ubuntu Sans', sans-serif; font-size: 14px; }
 menu separator { min-height: 1px; background-color: #e4e6ea; margin: 5px 6px; }
 menuitem:hover, menuitem:selected { background-color: #ebebee; color: #1e2226; }
 menuitem:disabled { color: #9a9fa8; }

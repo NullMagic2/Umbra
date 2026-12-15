@@ -9391,6 +9391,11 @@ impl Menu {
                     .map_err(menu_native_error)?
                     .map_err(menu_native_error)?;
             }
+            self.sync_popup_corner_shape(
+                rectangle.width.max(0) as u32,
+                rectangle.height.max(0) as u32,
+                &native.outer.window,
+            );
         }
         *self.0.native_geometry.borrow_mut() = Some(Rc::new(MenuNativeGeometry {
             key: self.geometry_key(),
@@ -9405,6 +9410,62 @@ impl Menu {
         self.0.scroll_offset.set(scroll.offset);
         self.widget().queue_draw()?;
         Ok(())
+    }
+
+    /// Clip the popup menu's native windows to its CSS `border-radius` so non-composited /
+    /// X11 popup corners outside the rounded border stay cleanly transparent rather than white.
+    fn sync_popup_corner_shape(
+        &self,
+        width: u32,
+        height: u32,
+        outer: &crate::gdk_window::GdkWindow,
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let radii = self
+            .widget()
+            .get_style_context()
+            .ok()
+            .and_then(|ctx| ctx.capture().ok())
+            .map(|snap| {
+                let css = snap.computed();
+                let (w, h) = (f64::from(width), f64::from(height));
+                let resolve = |corner: crate::css::CssCornerRadius| {
+                    corner.x.resolve(w).min(corner.y.resolve(h)).max(0.0)
+                };
+                [
+                    resolve(css.border_radii.top_left),
+                    resolve(css.border_radii.top_right),
+                    resolve(css.border_radii.bottom_right),
+                    resolve(css.border_radii.bottom_left),
+                ]
+            })
+            .unwrap_or([0.0; 4]);
+        let key = radii.map(|r| (r.clamp(0.0, 4096.0) * 16.0).round() as u32);
+        let has_radius = key.iter().any(|&v| v > 0);
+        let previous = self.0.shaped_bounds.get();
+        if previous == Some((width, height, key)) {
+            return;
+        }
+        if !has_radius && previous.is_none() {
+            return;
+        }
+        let mut applied = outer
+            .queue_rounded_bounding_shape(width, height, radii)
+            .is_ok();
+        if let Some(toplevel_window) = self.toplevel().and_then(|t| t.widget().get_window()) {
+            if toplevel_window.native_window().id() != outer.native_window().id() {
+                applied |= toplevel_window
+                    .queue_rounded_bounding_shape(width, height, radii)
+                    .is_ok();
+            }
+        }
+        if applied {
+            self.0
+                .shaped_bounds
+                .set(has_radius.then_some((width, height, key)));
+        }
     }
 }
 
@@ -9572,6 +9633,7 @@ impl crate::widget::WidgetClass for MenuWidgetClass {
             menu_class_error(&menu, error);
         }
         let retired = menu.0.native.borrow_mut().take();
+        menu.0.shaped_bounds.set(None);
         if let Some(native) = retired.as_ref() {
             menu.release_native_child_windows(&native.bin.window);
         }
@@ -10237,6 +10299,7 @@ struct MenuInner {
     hovered_arrow: Cell<Option<MenuScrollArrow>>,
     toplevel: RefCell<Option<crate::window::Window>>,
     own_popup: RefCell<Option<MenuOwnPopup>>,
+    shaped_bounds: Cell<Option<(u32, u32, [u32; 4])>>,
 }
 
 impl Drop for MenuInner {
@@ -10328,6 +10391,7 @@ impl Menu {
             hovered_arrow: Cell::new(None),
             toplevel: RefCell::new(None),
             own_popup: RefCell::new(None),
+            shaped_bounds: Cell::new(None),
         }));
         let widget = menu.widget();
         widget.set_has_window(true).map_err(menu_native_error)?;

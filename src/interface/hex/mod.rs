@@ -124,6 +124,8 @@ struct Ui {
     model_refresh: u64,
     cancel: Option<Arc<AtomicBool>>,
     queue: Option<agent::SharedMessageQueue>,
+    pending_steer: Option<(String, Vec<ImageAttachment>)>,
+    steer_button: Button,
     images: Vec<ImageAttachment>,
     grants: Vec<PathBuf>,
     log: transcript::Transcript,
@@ -625,8 +627,20 @@ impl Ui {
             75,
             Some("mail-send"),
         )?;
+        let steer_button = control(
+            action(&controls, "Steer", &tx, Self::steer)?,
+            "compact",
+            72,
+            Some("go-next"),
+        )?;
+        steer_button.widget().set_no_show_all(true)?;
+        steer_button.widget().set_visible(false)?;
+        steer_button.widget().set_tooltip_text(Some(
+            "Interrupt current reasoning/step and send immediately (Ctrl+Shift+Enter)",
+        ))?;
         control(
             action(&controls, "Cancel", &tx, |ui| {
+                ui.pending_steer = None;
                 if let Some(cancel) = &ui.cancel {
                     cancel.store(true, Ordering::Relaxed);
                 }
@@ -720,6 +734,8 @@ impl Ui {
             models: vec![],
             model_refresh: 0,
             queue: None,
+            pending_steer: None,
+            steer_button,
             images: vec![],
             grants: vec![],
             log: transcript::Transcript::default(),
@@ -791,6 +807,7 @@ impl Ui {
                 0x2c => Ui::settings,
                 0x67 | 0x47 => Ui::goto_line,
                 0x66 | 0x46 | 0x68 | 0x48 => Ui::find_dialog,
+                0xff0d if shift => Ui::steer,
                 0xff0d => Ui::send,
                 0x7a | 0x5a if shift => |ui| ui.undo(true),
                 0x7a | 0x5a => |ui| ui.undo(false),

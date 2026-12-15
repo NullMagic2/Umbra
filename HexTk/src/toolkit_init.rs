@@ -495,8 +495,20 @@ impl Drop for InitInner {
 #[derive(Clone)]
 pub struct GtkInitialization(Rc<InitInner>);
 
+#[derive(Clone)]
+pub struct WeakGtkInitialization(Weak<InitInner>);
+
+impl WeakGtkInitialization {
+    pub fn upgrade(&self) -> Option<GtkInitialization> {
+        self.0.upgrade().map(GtkInitialization)
+    }
+}
+
 impl GtkInitialization {
     pub fn new(runtime: &ApplicationRuntime) -> Self {
+        if let Some(existing) = runtime.gtk_initialization() {
+            return existing;
+        }
         let manager = runtime.display_manager();
         let style = runtime.window_environment().style_environment();
         // CSS url() images and resource icon paths read the runtime's registered resources.
@@ -506,7 +518,7 @@ impl GtkInitialization {
             .window_environment()
             .icon_theme()
             .set_resource_provider(Some(Rc::new(resources)));
-        Self(Rc::new(InitInner {
+        let initialization = Self(Rc::new(InitInner {
             runtime: runtime.clone(),
             gdk: crate::gdk_program::GdkInitialization::new(&manager),
             directories: SettingsDirectories::from_environment(),
@@ -523,7 +535,13 @@ impl GtkInitialization {
             modules_argument: RefCell::new(None),
             services: RefCell::new(Vec::new()),
             handlers: RefCell::new(Vec::new()),
-        }))
+        }));
+        runtime.register_gtk_initialization(initialization.downgrade());
+        initialization
+    }
+
+    pub fn downgrade(&self) -> WeakGtkInitialization {
+        WeakGtkInitialization(Rc::downgrade(&self.0))
     }
 
     pub fn runtime(&self) -> ApplicationRuntime {
@@ -836,7 +854,7 @@ impl GtkInitialization {
             .gdk
             .program()
             .get_display_arg_name()
-            .or_else(|| std::env::var(DISPLAY_ENVIRONMENT).ok())
+            .or_else(|| self.0.gdk.program().preferred_env_display_name())
             .unwrap_or_default()
     }
 
@@ -849,7 +867,12 @@ impl GtkInitialization {
             return Ok(display);
         }
         let name = self.display_name();
-        let cookie = xauthority_cookie(&name);
+        let cookie = xauthority_cookie(&name).or_else(|| {
+            std::env::var(DISPLAY_ENVIRONMENT)
+                .ok()
+                .as_deref()
+                .and_then(xauthority_cookie)
+        });
         self.0
             .gdk
             .init_check(arguments, cookie, GTK_DISPLAY_OPEN_TIMEOUT)

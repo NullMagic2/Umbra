@@ -981,10 +981,12 @@ fn take_screenshot_tool(
     app_bridge: &mut dyn FnMut(AppToolRequest) -> Result<ToolOutput, String>,
 ) -> ToolOutput {
     let target = args.get("target").and_then(Value::as_str).unwrap_or("umbra");
-    let shots_dir = session::data_dir().join("screenshots");
-    if let Err(e) = fs::create_dir_all(&shots_dir) {
-        return ToolOutput::text(json!({"ok": false, "error": e.to_string()}).to_string());
-    }
+    let shots_dir = match crate::screenshot::prepare_screenshot_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            return ToolOutput::text(json!({"ok": false, "error": e.to_string()}).to_string());
+        }
+    };
 
     let filename = args
         .get("filename")

@@ -288,6 +288,8 @@ pub mod widget;
 pub mod widget_layout;
 pub mod widget_object;
 pub mod widget_tree;
+#[cfg(target_os = "linux")]
+pub(crate) mod wayland;
 #[cfg(unix)]
 pub mod x11;
 #[cfg(unix)]

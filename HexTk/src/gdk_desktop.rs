@@ -4241,6 +4241,18 @@ impl GdkNativeDisplay {
         self.0.worker.clone()
     }
 
+    pub fn is_wayland(&self) -> bool {
+        self.0.worker.is_wayland()
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        if self.is_wayland() {
+            "wayland"
+        } else {
+            "x11"
+        }
+    }
+
     pub fn get_name(&self) -> &str {
         self.0.identity.name()
     }
@@ -5480,9 +5492,10 @@ impl GdkNativeDisplayManager {
             return Ok(display);
         }
         let name = self
-            .program()
+            .0
+            .program
             .get_display_arg_name()
-            .or_else(|| std::env::var("DISPLAY").ok())
+            .or_else(|| self.0.program.preferred_env_display_name())
             .ok_or(GdkNativeDesktopError::Program(
                 crate::gdk_program::GdkProgramError::MissingDisplayName,
             ))?;
@@ -5565,42 +5578,132 @@ impl GdkNativeDisplayManager {
         opening: &GdkDisplayOpening,
     ) -> Result<GdkNativeDisplay, GdkNativeDesktopError> {
         opening.claim()?;
-        self.0
+        let backends = self
+            .0
             .program
             .prepare_opening()
             .map_err(GdkNativeDesktopError::Program)?;
-        // As XOpenDisplay, an empty name selects $DISPLAY.
-        let environment;
-        let name = if name.is_empty() {
-            environment = std::env::var("DISPLAY").map_err(|_| {
-                GdkNativeDesktopError::Program(
-                    crate::gdk_program::GdkProgramError::MissingDisplayName,
-                )
-            })?;
-            environment.as_str()
-        } else {
-            name
-        };
-        let address = crate::x11::X11Display::parse(name).map_err(GdkNativeDesktopError::Native)?;
-        let identity = GdkDisplay::new(name).map_err(GdkNativeDesktopError::Desktop)?;
-        let worker = crate::x11_worker::X11Worker::with_factory(move || {
-            crate::x11::X11Connection::connect(address, cookie.as_ref(), timeout)
-        })
-        .map_err(GdkNativeDesktopError::Worker)?;
-        let display = GdkNativeDisplay::from_worker_unpublished(
-            worker,
-            &identity,
-            opening,
-            Some(&self.0.program),
-        )
-        .await?;
-        // gdk_x11_screen_new loads the monitors before the display is announced; a server whose
-        // outputs cannot be read still opens, without monitors, rather than failing the open.
-        let _ = display
-            .refresh_outputs(crate::x11::outputs::X11OutputOptions::default())
-            .await;
-        display.emit_opened(Some(self));
-        Ok(display)
+        let looks_like_x11 = name.contains(':') || name.starts_with("/tmp/.X11-unix/");
+        let x11_allowed = backends.contains(&crate::gdk_program::GdkBackendKind::X11);
+        let mut cookie = cookie;
+        let mut last_error: Option<GdkNativeDesktopError> = None;
+
+        for (index, backend) in backends.iter().copied().enumerate() {
+            let has_fallback = index + 1 < backends.len();
+            match backend {
+                crate::gdk_program::GdkBackendKind::Wayland => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        if looks_like_x11 && x11_allowed {
+                            continue;
+                        }
+                        let wl_name = if !name.is_empty() && !looks_like_x11 {
+                            Some(name.to_owned())
+                        } else {
+                            std::env::var("WAYLAND_DISPLAY")
+                                .ok()
+                                .filter(|s| !s.is_empty())
+                        };
+                        let Some(wl_name) = wl_name else {
+                            if !has_fallback {
+                                return Err(GdkNativeDesktopError::Program(
+                                    crate::gdk_program::GdkProgramError::MissingDisplayName,
+                                ));
+                            }
+                            continue;
+                        };
+                        match crate::x11_worker::X11Worker::with_wayland(Some(wl_name.clone())) {
+                            Ok((worker, _setup)) => {
+                                let identity = GdkDisplay::new(&wl_name)
+                                    .map_err(GdkNativeDesktopError::Desktop)?;
+                                let display = GdkNativeDisplay::from_worker_unpublished(
+                                    worker,
+                                    &identity,
+                                    opening,
+                                    Some(&self.0.program),
+                                )
+                                .await?;
+                                let _ = display
+                                    .refresh_outputs(
+                                        crate::x11::outputs::X11OutputOptions::default(),
+                                    )
+                                    .await;
+                                display.emit_opened(Some(self));
+                                return Ok(display);
+                            }
+                            Err(err) => {
+                                last_error = Some(GdkNativeDesktopError::Worker(err));
+                                if has_fallback {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        if !has_fallback {
+                            return Err(GdkNativeDesktopError::Program(
+                                crate::gdk_program::GdkProgramError::NoAllowedBackend,
+                            ));
+                        }
+                    }
+                }
+                crate::gdk_program::GdkBackendKind::X11 => {
+                    let env_display = std::env::var("DISPLAY").ok().filter(|s| !s.is_empty());
+                    let x11_name = if !name.is_empty() && looks_like_x11 {
+                        name.to_owned()
+                    } else if let Some(d) = env_display {
+                        d
+                    } else if !name.is_empty() {
+                        name.to_owned()
+                    } else {
+                        last_error = Some(GdkNativeDesktopError::Program(
+                            crate::gdk_program::GdkProgramError::MissingDisplayName,
+                        ));
+                        continue;
+                    };
+                    let address = match crate::x11::X11Display::parse(&x11_name) {
+                        Ok(address) => address,
+                        Err(err) => {
+                            last_error = Some(GdkNativeDesktopError::Native(err));
+                            continue;
+                        }
+                    };
+                    let identity =
+                        GdkDisplay::new(&x11_name).map_err(GdkNativeDesktopError::Desktop)?;
+                    let x11_cookie = cookie.take();
+                    let worker = crate::x11_worker::X11Worker::with_factory(move || {
+                        crate::x11::X11Connection::connect(address, x11_cookie.as_ref(), timeout)
+                    })
+                    .map_err(GdkNativeDesktopError::Worker)?;
+                    match GdkNativeDisplay::from_worker_unpublished(
+                        worker,
+                        &identity,
+                        opening,
+                        Some(&self.0.program),
+                    )
+                    .await
+                    {
+                        Ok(display) => {
+                            let _ = display
+                                .refresh_outputs(crate::x11::outputs::X11OutputOptions::default())
+                                .await;
+                            display.emit_opened(Some(self));
+                            return Ok(display);
+                        }
+                        Err(err) => {
+                            last_error = Some(err);
+                            if has_fallback {
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Err(last_error.unwrap_or(GdkNativeDesktopError::Program(
+            crate::gdk_program::GdkProgramError::MissingDisplayName,
+        )))
     }
 
     // The first registered display becomes the default before display-opened observers run.

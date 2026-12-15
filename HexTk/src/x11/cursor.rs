@@ -164,6 +164,11 @@ impl X11CursorImage {
     pub fn hotspot(&self) -> [u16; 2] {
         self.hotspot
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pixels(&self) -> &[RgbaPixel] {
+        &self.pixels
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -181,6 +186,11 @@ pub struct X11CursorLease {
 }
 
 impl X11CursorLease {
+    #[cfg(target_os = "linux")]
+    pub(crate) const fn from_parts(owner: crate::identity::OwnerId, id: u32) -> Self {
+        Self { owner, id }
+    }
+
     pub fn id(self) -> u32 {
         self.id
     }
