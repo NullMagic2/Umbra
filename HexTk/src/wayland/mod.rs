@@ -26,10 +26,10 @@ use crate::x11::{
     X11Error, X11Event, X11EventKind, X11EventMask, X11FocusDestination, X11FocusRevert,
     X11FocusState, X11GeometryObservation, X11GraphicsContext, X11InputEvent, X11InputKind,
     X11NativeDesktopOperation, X11NativeDesktopResult, X11ObservedFocus, X11ObservedMessage,
-    X11PeerWindow, X11PixmapFormat, X11PointerObservation, X11PropertyReply, X11Request,
-    X11RequestSerial, X11ResizeEdge, X11Screen, X11ScreenMetadata, X11ServerMessage, X11Setup,
-    X11SyncReport, X11TreeObservation, X11Visual, X11Window, X11WindowAttributes,
-    X11WindowControl, X11WindowGeometry, X11WindowMapState, X11WmStateHint,
+    X11PeerWindow, X11PixmapFormat, X11PointerObservation, X11PropertyData, X11PropertyReply,
+    X11PropertyState, X11Request, X11RequestSerial, X11ResizeEdge, X11Screen, X11ScreenMetadata,
+    X11ServerMessage, X11Setup, X11SyncReport, X11TreeObservation, X11Visual, X11Window,
+    X11WindowAttributes, X11WindowControl, X11WindowGeometry, X11WindowMapState, X11WmStateHint,
 };
 use crate::x11_keyboard::{
     X11CoreKeymap, X11CoreModifierMap, X11KeyboardMappingRequest, X11KeyboardRange,
@@ -56,7 +56,7 @@ use ffi::{
     wl_fixed_to_f64, write,
 };
 use shm::{ShmSlot, ShmSurface};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, c_int, c_void};
 use std::ptr;
 use std::sync::{Arc, Mutex};
@@ -77,35 +77,93 @@ pub(crate) struct WaylandSurfaceHandles {
 unsafe impl Send for WaylandSurfaceHandles {}
 unsafe impl Sync for WaylandSurfaceHandles {}
 
+#[derive(Default)]
+struct WaylandSurfaceRegistryInner {
+    handles: HashMap<u32, WaylandSurfaceHandles>,
+    gpu_bound: HashSet<u32>,
+    server_decorations: bool,
+}
+
 /// Thread-safe registry mapping synthetic HexTk window IDs to live `(wl_display, wl_surface)`
 /// pointers while their Wayland toplevel/popup surface is alive.
 #[derive(Clone, Default)]
 pub(crate) struct WaylandSurfaceRegistry {
-    inner: Arc<Mutex<HashMap<u32, WaylandSurfaceHandles>>>,
+    inner: Arc<Mutex<WaylandSurfaceRegistryInner>>,
 }
 
 impl WaylandSurfaceRegistry {
     fn insert(&self, id: u32, display: *mut WlDisplay, surface: *mut WlProxy) {
-        if let Ok(mut map) = self.inner.lock() {
-            map.insert(
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.handles.insert(
                 id,
                 WaylandSurfaceHandles {
                     display: display.cast(),
                     surface: surface.cast(),
                 },
             );
+            guard.gpu_bound.remove(&id);
         }
     }
 
     pub fn remove(&self, id: u32) {
-        if let Ok(mut map) = self.inner.lock() {
-            map.remove(&id);
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.handles.remove(&id);
+            guard.gpu_bound.remove(&id);
         }
     }
 
     pub fn get(&self, id: u32) -> Option<WaylandSurfaceHandles> {
-        self.inner.lock().ok()?.get(&id).copied()
+        self.inner.lock().ok()?.handles.get(&id).copied()
     }
+
+    pub fn mark_gpu_bound(&self, id: u32) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.gpu_bound.insert(id);
+        }
+    }
+
+    pub fn is_gpu_bound(&self, id: u32) -> bool {
+        self.inner
+            .lock()
+            .map(|guard| guard.gpu_bound.contains(&id))
+            .unwrap_or(false)
+    }
+
+    pub fn set_server_decorations(&self, supported: bool) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.server_decorations = supported;
+        }
+    }
+
+    pub fn supports_server_decorations(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|guard| guard.server_decorations)
+            .unwrap_or(false)
+    }
+}
+
+/// Resolves the next physical surface size `(width, height)` after an `xdg_surface.configure`.
+/// Compositor sizes in `xdg_toplevel.configure` / `xdg_popup.configure` are in logical surface
+/// coordinates (`0` means "client chooses its own size"), whereas `current` is already in
+/// physical backing pixels and must never be scaled a second time.
+fn resolve_configured_physical_size(
+    current: (u16, u16),
+    pending_logical: (i32, i32),
+    scale: i32,
+) -> (u16, u16) {
+    let factor = scale.max(1);
+    let w = if pending_logical.0 > 0 {
+        (pending_logical.0.saturating_mul(factor)).clamp(1, i32::from(u16::MAX)) as u16
+    } else {
+        current.0.max(1)
+    };
+    let h = if pending_logical.1 > 0 {
+        (pending_logical.1.saturating_mul(factor)).clamp(1, i32::from(u16::MAX)) as u16
+    } else {
+        current.1.max(1)
+    };
+    (w, h)
 }
 
 /// Shared Wayland clipboard bridge between the Wayland worker thread and `WaylandClipboardBackend`.
@@ -456,6 +514,47 @@ impl WaylandState {
             win_id = entry.parent;
         }
         None
+    }
+
+    /// Resolves `(ancestor_surface_id, offset_x, offset_y, clip_x0, clip_y0, clip_x1, clip_y1)`
+    /// in ancestor surface physical pixels, intersecting every ancestor window's bounds so child
+    /// windows (e.g. scrolled viewports) are clipped identically to X11.
+    fn surface_ancestor_clip_rect(
+        &self,
+        win_id: u32,
+    ) -> Option<(u32, i32, i32, i32, i32, i32, i32)> {
+        let mut chain = Vec::new();
+        let mut cur = win_id;
+        let mut anc_id = None;
+        for _ in 0..64 {
+            let entry = self.windows.get(&cur)?;
+            chain.push((cur, entry.geometry));
+            if entry.role.is_some() {
+                anc_id = Some(cur);
+                break;
+            }
+            if entry.parent == ROOT_WINDOW_ID || entry.parent == 0 {
+                return None;
+            }
+            cur = entry.parent;
+        }
+        let anc_id = anc_id?;
+        let (_, anc_geom) = *chain.last()?;
+        let mut ox = 0i32;
+        let mut oy = 0i32;
+        let mut cx0 = 0i32;
+        let mut cy0 = 0i32;
+        let mut cx1 = i32::from(anc_geom.width);
+        let mut cy1 = i32::from(anc_geom.height);
+        for &(_, geom) in chain.iter().rev().skip(1) {
+            ox += i32::from(geom.x);
+            oy += i32::from(geom.y);
+            cx0 = cx0.max(ox);
+            cy0 = cy0.max(oy);
+            cx1 = cx1.min(ox + i32::from(geom.width));
+            cy1 = cy1.min(oy + i32::from(geom.height));
+        }
+        Some((anc_id, ox, oy, cx0, cy0, cx1, cy1))
     }
 
     /// Hit-tests the mapped window tree rooted at `surface_win` at surface-local physical coords
@@ -911,8 +1010,8 @@ impl WaylandState {
                 xdg_popup,
                 decoration,
                 configured: false,
-                pending_w: i32::from(geom.width),
-                pending_h: i32::from(geom.height),
+                pending_w: 0,
+                pending_h: 0,
                 activated: false,
                 maximized: false,
                 fullscreen: false,
@@ -924,7 +1023,94 @@ impl WaylandState {
                 max_size: (0, 0),
             });
         }
+        // Apply buffer scale upfront so both GPU (Vulkan/EGL) and wl_shm buffers present at 1:1
+        // logical size on HiDPI outputs instead of rendering 2x/3x oversized.
+        self.apply_surface_scale_and_geometry(win_id, false);
         Ok(())
+    }
+
+    fn apply_surface_scale_and_geometry(&self, win_id: u32, set_window_geometry: bool) {
+        let Some(entry) = self.windows.get(&win_id) else {
+            return;
+        };
+        let Some(role) = entry.role.as_ref() else {
+            return;
+        };
+        let scale = role.scale.max(1);
+        unsafe {
+            if !role.wl_surface.is_null() && (self.wl.proxy_get_version)(role.wl_surface) >= 3 {
+                let mut scale_args = [WlArgument::int(scale)];
+                self.wl.call(role.wl_surface, 8, &mut scale_args);
+            }
+            if set_window_geometry && !role.xdg_surface.is_null() {
+                let logical_w = (i32::from(entry.geometry.width) / scale).max(1);
+                let logical_h = (i32::from(entry.geometry.height) / scale).max(1);
+                let mut geom_args = [
+                    WlArgument::int(0),
+                    WlArgument::int(0),
+                    WlArgument::int(logical_w),
+                    WlArgument::int(logical_h),
+                ];
+                self.wl.call(role.xdg_surface, 3, &mut geom_args);
+            }
+        }
+    }
+
+    fn synthesize_property_reply(
+        &mut self,
+        win_id: u32,
+        prop_name: &[u8],
+    ) -> Option<X11PropertyReply> {
+        let owner = self.owner;
+        let atom_type = X11Atom::from_parts(owner, 4); // ATOM
+        match prop_name {
+            b"_NET_WM_STATE" => {
+                let (maximized, fullscreen, activated) = self
+                    .windows
+                    .get(&win_id)
+                    .and_then(|e| e.role.as_ref())
+                    .map(|r| (r.maximized, r.fullscreen, r.activated))?;
+                let mut words = Vec::new();
+                if maximized {
+                    words.push(self.intern_atom_bytes(b"_NET_WM_STATE_MAXIMIZED_HORZ"));
+                    words.push(self.intern_atom_bytes(b"_NET_WM_STATE_MAXIMIZED_VERT"));
+                }
+                if fullscreen {
+                    words.push(self.intern_atom_bytes(b"_NET_WM_STATE_FULLSCREEN"));
+                }
+                if activated {
+                    words.push(self.intern_atom_bytes(b"_NET_WM_STATE_FOCUSED"));
+                }
+                let data = X11PropertyData::from_words(words).ok()?;
+                Some(X11PropertyReply {
+                    property_type: Some(atom_type),
+                    format: 32,
+                    data: Some(data),
+                    bytes_after: 0,
+                    deleted: false,
+                    request: self.next_request(20),
+                })
+            }
+            b"_NET_SUPPORTED" if win_id == ROOT_WINDOW_ID => {
+                let words = vec![
+                    self.intern_atom_bytes(b"_NET_WM_STATE"),
+                    self.intern_atom_bytes(b"_NET_WM_STATE_MAXIMIZED_HORZ"),
+                    self.intern_atom_bytes(b"_NET_WM_STATE_MAXIMIZED_VERT"),
+                    self.intern_atom_bytes(b"_NET_WM_STATE_FULLSCREEN"),
+                    self.intern_atom_bytes(b"_NET_WM_STATE_FOCUSED"),
+                ];
+                let data = X11PropertyData::from_words(words).ok()?;
+                Some(X11PropertyReply {
+                    property_type: Some(atom_type),
+                    format: 32,
+                    data: Some(data),
+                    bytes_after: 0,
+                    deleted: false,
+                    request: self.next_request(20),
+                })
+            }
+            _ => None,
+        }
     }
 
     fn destroy_surface_role(&mut self, win_id: u32) {
@@ -1561,10 +1747,19 @@ unsafe extern "C" fn wl_surface_dispatcher(
     if opcode == 2 {
         // preferred_buffer_scale(factor)
         let factor = unsafe { (*args.add(0)).i }.max(1);
+        let mut changed = false;
+        let mut configured = false;
         if let Some(entry) = state.windows.get_mut(&win_id) {
             if let Some(role) = entry.role.as_mut() {
-                role.scale = factor;
+                if role.scale != factor {
+                    role.scale = factor;
+                    changed = true;
+                    configured = role.configured;
+                }
             }
+        }
+        if changed {
+            state.apply_surface_scale_and_geometry(win_id, configured);
         }
     }
     0
@@ -1598,10 +1793,16 @@ unsafe extern "C" fn xdg_surface_dispatcher(
             return 0;
         };
         let scale = role.scale.max(1);
-        if role.pending_w > 0 && role.pending_h > 0 {
-            entry.geometry.width = (role.pending_w * scale).clamp(1, i32::from(u16::MAX)) as u16;
-            entry.geometry.height = (role.pending_h * scale).clamp(1, i32::from(u16::MAX)) as u16;
-        }
+        let pending = (role.pending_w, role.pending_h);
+        role.pending_w = 0;
+        role.pending_h = 0;
+        let (nw, nh) = resolve_configured_physical_size(
+            (entry.geometry.width, entry.geometry.height),
+            pending,
+            scale,
+        );
+        entry.geometry.width = nw;
+        entry.geometry.height = nh;
         let first = !role.configured;
         role.configured = true;
         (
@@ -1610,6 +1811,7 @@ unsafe extern "C" fn xdg_surface_dispatcher(
             first.then_some((entry.geometry.width, entry.geometry.height)),
         )
     };
+    state.apply_surface_scale_and_geometry(win_id, true);
     state.push_event(X11EventKind::Configure {
         event_window: win_id,
         window: win_id,
@@ -1667,21 +1869,35 @@ unsafe extern "C" fn xdg_toplevel_dispatcher(
                 }
             }
             let mut focus_changed = None;
+            let mut wm_state_changed = false;
             if let Some(entry) = state.windows.get_mut(&win_id) {
                 if let Some(role) = entry.role.as_mut() {
-                    if w > 0 {
-                        role.pending_w = w;
-                    }
-                    if h > 0 {
-                        role.pending_h = h;
-                    }
+                    role.pending_w = w;
+                    role.pending_h = h;
                     if role.activated != activated {
                         role.activated = activated;
                         focus_changed = Some(activated);
+                        wm_state_changed = true;
                     }
-                    role.maximized = maximized;
-                    role.fullscreen = fullscreen;
+                    if role.maximized != maximized {
+                        role.maximized = maximized;
+                        wm_state_changed = true;
+                    }
+                    if role.fullscreen != fullscreen {
+                        role.fullscreen = fullscreen;
+                        wm_state_changed = true;
+                    }
                 }
+            }
+            if wm_state_changed {
+                let atom = state.intern_atom_bytes(b"_NET_WM_STATE");
+                let time_ms = state.last_time_ms;
+                state.push_event(X11EventKind::PropertyChanged {
+                    window: win_id,
+                    atom,
+                    time_ms,
+                    state: X11PropertyState::NewValue,
+                });
             }
             if let Some(focused) = focus_changed {
                 if focused {
@@ -1737,12 +1953,8 @@ unsafe extern "C" fn xdg_popup_dispatcher(
                     let scale = role.scale.max(1);
                     entry.geometry.x = (x * scale).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
                     entry.geometry.y = (y * scale).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-                    if w > 0 {
-                        role.pending_w = w;
-                    }
-                    if h > 0 {
-                        role.pending_h = h;
-                    }
+                    role.pending_w = w;
+                    role.pending_h = h;
                 }
             }
         }
@@ -2600,6 +2812,9 @@ impl WaylandConnection {
             root.geometry.width = sw;
             root.geometry.height = sh;
         }
+        state
+            .surfaces
+            .set_server_decorations(!state.decoration_mgr.is_null());
 
         if state.compositor.is_null() || state.xdg_wm_base.is_null() {
             return Err(X11Error::Unsupported(
@@ -2942,33 +3157,44 @@ impl WaylandConnection {
                 let id = window.id();
                 let mut needs_commit = ptr::null_mut();
                 let mut override_redirect = false;
-                let mut geom = X11WindowGeometry {
-                    x: 0,
-                    y: 0,
-                    width: 1,
-                    height: 1,
-                };
+                let mut was_configured = false;
                 if let Some(entry) = self.state.windows.get_mut(&id) {
                     entry.mapped = true;
                     override_redirect = entry.override_redirect;
-                    geom = entry.geometry;
                     if let Some(role) = entry.role.as_ref() {
                         needs_commit = role.wl_surface;
+                        was_configured = role.configured;
                     }
                 }
                 if !needs_commit.is_null() {
+                    self.state.apply_surface_scale_and_geometry(id, was_configured);
                     unsafe {
                         // Initial empty commit triggers compositor's xdg_surface.configure!
                         self.state.wl.call(needs_commit, 6, &mut []);
                         let _ = (self.state.wl.display_roundtrip)(self.state.display);
                     }
                 }
+                let (geom, now_configured) = self
+                    .state
+                    .windows
+                    .get(&id)
+                    .map(|e| (e.geometry, e.role.as_ref().is_some_and(|r| r.configured)))
+                    .unwrap_or((
+                        X11WindowGeometry {
+                            x: 0,
+                            y: 0,
+                            width: 1,
+                            height: 1,
+                        },
+                        false,
+                    ));
                 self.state.push_event(X11EventKind::Map {
                     event_window: id,
                     window: id,
                     override_redirect,
                 });
-                if !needs_commit.is_null() {
+                // If xdg_surface_dispatcher didn't already enqueue the initial Expose, queue one now.
+                if !needs_commit.is_null() && (was_configured || !now_configured) {
                     self.state.push_event(X11EventKind::Expose {
                         window: id,
                         x: 0,
@@ -2982,8 +3208,17 @@ impl WaylandConnection {
             }
             X11Operation::Configure { window, geometry } => {
                 let id = window.id();
+                let mut sync_surface = false;
+                let mut set_geom = false;
                 if let Some(entry) = self.state.windows.get_mut(&id) {
                     entry.geometry = geometry;
+                    if let Some(role) = entry.role.as_ref() {
+                        sync_surface = true;
+                        set_geom = role.configured;
+                    }
+                }
+                if sync_surface {
+                    self.state.apply_surface_scale_and_geometry(id, set_geom);
                 }
                 Ok(R::Configured(self.state.next_request(12)))
             }
@@ -3422,13 +3657,46 @@ impl WaylandConnection {
                 if self.state.shm.is_null() {
                     return Err(X11Error::Unsupported("Wayland wl_shm unavailable"));
                 }
-                let (anc_id, ox, oy) = self
+                let (anc_id, ox, oy, cx0, cy0, cx1, cy1) = self
                     .state
-                    .surface_ancestor_and_offset(window.id())
+                    .surface_ancestor_clip_rect(window.id())
                     .ok_or(X11Error::Invalid("unknown Wayland window"))?;
+                // Protocol invariant: never attach a wl_shm buffer to a wl_surface owned by a
+                // Vulkan/EGL dmabuf swapchain (triggers wp_linux_drm_syncobj explicit-sync error).
+                if self.state.surfaces.is_gpu_bound(anc_id) {
+                    return Ok(R::SurfaceUploaded(None));
+                }
                 let src_dims = surface.dimensions();
                 let dst_x = ox + i32::from(position.x);
                 let dst_y = oy + i32::from(position.y);
+                let src_w = src_dims.width() as i32;
+                let src_h = src_dims.height() as i32;
+                let ix0 = dst_x.max(cx0);
+                let iy0 = dst_y.max(cy0);
+                let ix1 = (dst_x + src_w).min(cx1);
+                let iy1 = (dst_y + src_h).min(cy1);
+                if ix1 <= ix0 || iy1 <= iy0 {
+                    return Ok(R::SurfaceUploaded(None));
+                }
+                let clipped_w = (ix1 - ix0) as u32;
+                let clipped_h = (iy1 - iy0) as u32;
+                let full_src = surface.pixels();
+                let clipped_buf;
+                let (upload_pixels, upload_w, upload_h, upload_x, upload_y) =
+                    if ix0 == dst_x && iy0 == dst_y && clipped_w == src_dims.width() && clipped_h == src_dims.height() {
+                        (full_src, src_dims.width(), src_dims.height(), dst_x, dst_y)
+                    } else {
+                        let sx0 = (ix0 - dst_x) as usize;
+                        let sy0 = (iy0 - dst_y) as usize;
+                        let stride = src_dims.width() as usize;
+                        let mut cropped = Vec::with_capacity((clipped_w * clipped_h) as usize);
+                        for row in 0..(clipped_h as usize) {
+                            let start = (sy0 + row) * stride + sx0;
+                            cropped.extend_from_slice(&full_src[start..start + clipped_w as usize]);
+                        }
+                        clipped_buf = cropped;
+                        (clipped_buf.as_slice(), clipped_w, clipped_h, ix0, iy0)
+                    };
                 let shm_proxy = self.state.shm;
                 let s = &mut *self.state;
                 let entry = s
@@ -3451,11 +3719,11 @@ impl WaylandConnection {
                         win_h,
                         role.scale,
                         alpha,
-                        surface.pixels(),
-                        src_dims.width(),
-                        src_dims.height(),
-                        dst_x,
-                        dst_y,
+                        upload_pixels,
+                        upload_w,
+                        upload_h,
+                        upload_x,
+                        upload_y,
                     )
                     .map_err(|_| X11Error::Unsupported("wl_shm surface presentation failed"))?;
                 Ok(R::SurfaceUploaded(Some(self.state.next_request(72))))
@@ -3645,7 +3913,13 @@ impl WaylandConnection {
                     modifiers: self.state.current_modifiers(),
                 }]))
             }
-            X11DesktopOperation::ReadProperty { .. } => Ok(D::Property(None)),
+            X11DesktopOperation::ReadProperty { window, name } => {
+                let win_id = window.map_or(ROOT_WINDOW_ID, |w| w.id());
+                let reply = self
+                    .state
+                    .synthesize_property_reply(win_id, name.as_bytes());
+                Ok(D::Property(reply))
+            }
             X11DesktopOperation::SelectionOwner { .. } => Ok(D::SelectionOwner(None)),
             X11DesktopOperation::Extension { .. } => Ok(D::Extension {
                 present: false,
@@ -3751,14 +4025,23 @@ impl WaylandConnection {
                 bounding: false,
                 clip: false,
             }),
-            X11NativeDesktopOperation::PropertyGet { .. } => Ok(N::Property(X11PropertyReply {
-                property_type: None,
-                format: 0,
-                data: None,
-                bytes_after: 0,
-                deleted: false,
-                request: self.state.next_request(20),
-            })),
+            X11NativeDesktopOperation::PropertyGet {
+                window, property, ..
+            } => {
+                let name = self.state.atoms_by_id.get(&property.id()).cloned();
+                let reply = name
+                    .as_deref()
+                    .and_then(|bytes| self.state.synthesize_property_reply(window.id(), bytes))
+                    .unwrap_or_else(|| X11PropertyReply {
+                        property_type: None,
+                        format: 0,
+                        data: None,
+                        bytes_after: 0,
+                        deleted: false,
+                        request: self.state.next_request(20),
+                    });
+                Ok(N::Property(reply))
+            }
             X11NativeDesktopOperation::Version(_) => Ok(N::Version(None)),
             X11NativeDesktopOperation::StoreClipboard { .. } => Ok(N::ClipboardStore(false)),
             _ => Ok(N::Done),
@@ -3808,9 +4091,18 @@ impl WaylandConnection {
                 Ok(C::Sent(self.state.next_request(12)))
             }
             X11CoreWindowOperation::Resize { width, height } => {
+                let mut sync_surface = false;
+                let mut set_geom = false;
                 if let Some(entry) = self.state.windows.get_mut(&id) {
                     entry.geometry.width = width.max(1);
                     entry.geometry.height = height.max(1);
+                    if let Some(role) = entry.role.as_ref() {
+                        sync_surface = true;
+                        set_geom = role.configured;
+                    }
+                }
+                if sync_surface {
+                    self.state.apply_surface_scale_and_geometry(id, set_geom);
                 }
                 Ok(C::Sent(self.state.next_request(12)))
             }
@@ -4096,5 +4388,40 @@ mod tests {
         }
         // Non-existent socket cleanly returns false without crashing.
         assert!(!probe_wayland_display(Some("hextk-nonexistent-wayland-socket-999")));
+    }
+
+    #[test]
+    fn wayland_configure_never_double_scales_physical_geometry() {
+        // 1420x860 logical at scale 2 => 2840x1720 physical.
+        // Compositor sends (0, 0) ("client chooses size"): must stay 2840x1720, NOT 5680x3440!
+        assert_eq!(
+            super::resolve_configured_physical_size((2840, 1720), (0, 0), 2),
+            (2840, 1720)
+        );
+        // Compositor sends explicit logical size 1200x700 at scale 2 => 2400x1400 physical.
+        assert_eq!(
+            super::resolve_configured_physical_size((2840, 1720), (1200, 700), 2),
+            (2400, 1400)
+        );
+        // Subsequent unmaximize configure with (0, 0) keeps current physical size untouched.
+        assert_eq!(
+            super::resolve_configured_physical_size((2400, 1400), (0, 0), 2),
+            (2400, 1400)
+        );
+        // Scale 1x preserves exact logical dimensions.
+        assert_eq!(
+            super::resolve_configured_physical_size((1420, 860), (1024, 768), 1),
+            (1024, 768)
+        );
+    }
+
+    #[test]
+    fn wayland_surface_registry_tracks_server_decorations() {
+        let reg = super::WaylandSurfaceRegistry::default();
+        assert!(!reg.supports_server_decorations());
+        reg.set_server_decorations(true);
+        assert!(reg.supports_server_decorations());
+        reg.set_server_decorations(false);
+        assert!(!reg.supports_server_decorations());
     }
 }

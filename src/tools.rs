@@ -1,4 +1,3 @@
-use crate::session;
 use crate::settings::{SaveMode, ToolExecutionMode};
 use base64::prelude::{BASE64_STANDARD, Engine};
 use image::{ImageEncoder, ImageFormat};

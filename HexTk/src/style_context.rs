@@ -2851,6 +2851,11 @@ const CONTROL_DEFAULTS: &str = "
     scrollbar:hover slider { background-color: #687789; }
     check { border-radius: 4px; }
     progressbar trough, progressbar progress { border-radius: 50px; }
+    .titlebar.default-decoration { background-color: #f3f4f6; color: #202329; border-bottom: 1px solid #d5d7dc; padding: 4px 8px; min-height: 32px; }
+    .titlebar.default-decoration .title { color: #202329; font-weight: bold; }
+    .titlebar.default-decoration button.titlebutton { background-color: #e4e6eb; color: #202329; border: 0; border-radius: 12px; min-width: 24px; min-height: 24px; padding: 0; }
+    .titlebar.default-decoration button.titlebutton:hover { background-color: #d3d7df; }
+    .titlebar.default-decoration button.titlebutton.close:hover { background-color: #e05252; color: #ffffff; }
 ";
 
 struct StyleEnvironmentInner {

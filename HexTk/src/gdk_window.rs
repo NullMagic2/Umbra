@@ -6737,39 +6737,56 @@ impl GdkWindow {
                 return false;
             }
             #[cfg(target_os = "linux")]
-            let presenter_result = if let Some(handles) = self
+            let (presenter_result, wayland_win_id) = if let Some(handles) = self
                 .0
                 .display
                 .0
                 .worker
                 .wayland_surface(self.native_window().id())
             {
-                crate::gpu::GpuPresenter::for_wayland_surface(handles, width, height, pref)
+                (
+                    crate::gpu::GpuPresenter::for_wayland_surface(handles, width, height, pref),
+                    Some(self.native_window().id()),
+                )
             } else {
                 let display_name = self.0.display.0.display.name();
                 let display_opt = (!display_name.is_empty()).then_some(display_name);
-                crate::gpu::GpuPresenter::for_x11_window(
-                    display_opt,
-                    self.native_window().id(),
-                    width,
-                    height,
-                    pref,
+                (
+                    crate::gpu::GpuPresenter::for_x11_window(
+                        display_opt,
+                        self.native_window().id(),
+                        width,
+                        height,
+                        pref,
+                    ),
+                    None,
                 )
             };
             #[cfg(not(target_os = "linux"))]
-            let presenter_result = {
+            let (presenter_result, wayland_win_id) = {
                 let display_name = self.0.display.0.display.name();
                 let display_opt = (!display_name.is_empty()).then_some(display_name);
-                crate::gpu::GpuPresenter::for_x11_window(
-                    display_opt,
-                    self.native_window().id(),
-                    width,
-                    height,
-                    pref,
+                (
+                    crate::gpu::GpuPresenter::for_x11_window(
+                        display_opt,
+                        self.native_window().id(),
+                        width,
+                        height,
+                        pref,
+                    ),
+                    None::<u32>,
                 )
             };
             match presenter_result {
-                Ok(presenter) => *slot = Some(GpuWindowSlot::Active(presenter)),
+                Ok(presenter) => {
+                    #[cfg(target_os = "linux")]
+                    if let Some(wl_id) = wayland_win_id {
+                        self.0.display.0.worker.mark_wayland_gpu_bound(wl_id);
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = wayland_win_id;
+                    *slot = Some(GpuWindowSlot::Active(presenter));
+                }
                 Err(_) => {
                     *slot = Some(GpuWindowSlot::Disabled);
                     return false;
@@ -6837,6 +6854,207 @@ impl GdkWindow {
         presented
     }
 
+    fn cached_physical_bounds(&self) -> Option<(i32, i32, i32, i32)> {
+        let (x, y) = self
+            .0
+            .native_position
+            .get()
+            .map(|(x, y)| (i32::from(x), i32::from(y)))
+            .or_else(|| {
+                self.0
+                    .raster
+                    .last_configured
+                    .get()
+                    .map(|(g, _)| (i32::from(g.x), i32::from(g.y)))
+            })
+            .unwrap_or((0, 0));
+        let (w, h) = self
+            .0
+            .raster
+            .backing_dimensions
+            .get()
+            .map(|d| (d.width() as i32, d.height() as i32))
+            .or_else(|| {
+                self.0
+                    .raster
+                    .last_configured
+                    .get()
+                    .map(|(g, _)| (i32::from(g.width), i32::from(g.height)))
+            })
+            .or_else(|| {
+                self.0
+                    .raster
+                    .surface
+                    .borrow()
+                    .as_ref()
+                    .map(|s| {
+                        let d = s.borrow().dimensions();
+                        (d.width() as i32, d.height() as i32)
+                    })
+            })?;
+        Some((x, y, w.max(0), h.max(0)))
+    }
+
+    /// On Wayland, child `GdkWindow`s share their ancestor toplevel's `wl_surface`. When that
+    /// toplevel is GPU-accelerated (Vulkan/EGL), attaching a `wl_shm` CPU buffer to the same
+    /// `wl_surface` violates explicit sync (`wp_linux_drm_syncobj_surface_v1`). Instead, composite
+    /// the child's clipped damage rects directly into the toplevel's persistent GPU framebuffer.
+    fn try_wayland_child_gpu_present(&self, context: &GdkDrawingContext) -> bool {
+        if !self.0.display.0.worker.is_wayland()
+            || self.0.window_type.get() == GdkNativeWindowType::Toplevel
+        {
+            return false;
+        }
+        let mut chain = Vec::new();
+        let mut cur = self.clone();
+        let mut toplevel = None;
+        for _ in 0..64 {
+            let Some(parent_id) = cur.0.native_parent.get() else {
+                return false;
+            };
+            let parent = self
+                .0
+                .display
+                .0
+                .windows
+                .borrow()
+                .get(&parent_id)
+                .and_then(Weak::upgrade)
+                .map(GdkWindow);
+            let Some(parent) = parent else {
+                return false;
+            };
+            chain.push(cur);
+            if parent.0.window_type.get() == GdkNativeWindowType::Toplevel {
+                toplevel = Some(parent);
+                break;
+            }
+            cur = parent;
+        }
+        let Some(toplevel) = toplevel else {
+            return false;
+        };
+        let Some((_, _, top_w_i, top_h_i)) = toplevel.cached_physical_bounds() else {
+            return false;
+        };
+        let (top_w, top_h) = (top_w_i as u32, top_h_i as u32);
+        if top_w == 0 || top_h == 0 {
+            return false;
+        }
+        // Ensure the toplevel GPU presenter is initialized if eligible; if not GPU-accelerated
+        // (e.g. HEXTK_GPU=cpu or alpha popup), let child fall through to wl_shm CPU presentation.
+        if toplevel.0.raster.gpu.borrow().is_none() {
+            let top_alpha = toplevel.0.raster.whole.get().unwrap_or(false);
+            let _ = toplevel.ensure_gpu_presenter(top_w, top_h, top_alpha);
+        }
+        let mut slot = toplevel.0.raster.gpu.borrow_mut();
+        let Some(GpuWindowSlot::Active(presenter)) = slot.as_mut() else {
+            return false;
+        };
+        if !presenter.supports_draw_list() {
+            return true;
+        }
+        if presenter.needs_full_redraw(top_w, top_h) {
+            // Toplevel hasn't painted its initial GPU frame yet; never touch wl_shm on its surface.
+            toplevel.0.raster.full_damage.set(true);
+            return true;
+        }
+        // Accumulate child offset and ancestor clip intersection in toplevel physical pixels.
+        let mut ox = 0i32;
+        let mut oy = 0i32;
+        let mut cx0 = 0i32;
+        let mut cy0 = 0i32;
+        let mut cx1 = top_w_i;
+        let mut cy1 = top_h_i;
+        for win in chain.iter().rev() {
+            let Some((wx, wy, ww, wh)) = win.cached_physical_bounds() else {
+                return true;
+            };
+            ox += wx;
+            oy += wy;
+            cx0 = cx0.max(ox);
+            cy0 = cy0.max(oy);
+            cx1 = cx1.min(ox + ww);
+            cy1 = cy1.min(oy + wh);
+        }
+        if cx1 <= cx0 || cy1 <= cy0 {
+            return true;
+        }
+        let Ok(visible_clip) = PixelRect::new(
+            i64::from(cx0),
+            i64::from(cy0),
+            (cx1 - cx0) as u32,
+            (cy1 - cy0) as u32,
+        ) else {
+            return true;
+        };
+        let source = context.0.surface.borrow();
+        let src_w = source.dimensions().width() as usize;
+        let src_h = source.dimensions().height() as usize;
+        let clear_bg = self.opaque_clear_pixel();
+        let alpha = context.0.alpha;
+        let mut list = crate::gpu::GpuDrawList::new(top_w, top_h, visible_clip);
+        list.clear_clip = false;
+        let mut union_x0 = i32::MAX;
+        let mut union_y0 = i32::MAX;
+        let mut union_x1 = i32::MIN;
+        let mut union_y1 = i32::MIN;
+        for clip in context.0.clip.rectangles() {
+            let dx0 = (ox + clip.x() as i32).max(cx0);
+            let dy0 = (oy + clip.y() as i32).max(cy0);
+            let dx1 = (ox + clip.right() as i32).min(cx1);
+            let dy1 = (oy + clip.bottom() as i32).min(cy1);
+            if dx1 <= dx0 || dy1 <= dy0 {
+                continue;
+            }
+            let sx0 = (dx0 - ox).max(0) as usize;
+            let sy0 = (dy0 - oy).max(0) as usize;
+            let cw = (dx1 - dx0) as usize;
+            let ch = (dy1 - dy0) as usize;
+            if sx0 + cw > src_w || sy0 + ch > src_h {
+                continue;
+            }
+            let mut pixels = Vec::with_capacity(cw * ch);
+            for row in 0..ch {
+                let start = (sy0 + row) * src_w + sx0;
+                let slice = &source.pixels()[start..start + cw];
+                if alpha || RgbaPixel::all_opaque(slice) {
+                    pixels.extend_from_slice(slice);
+                } else {
+                    pixels.extend(slice.iter().map(|p| p.source_over(clear_bg)));
+                }
+            }
+            if let Ok(dst_rect) =
+                PixelRect::new(i64::from(dx0), i64::from(dy0), cw as u32, ch as u32)
+            {
+                union_x0 = union_x0.min(dx0);
+                union_y0 = union_y0.min(dy0);
+                union_x1 = union_x1.max(dx1);
+                union_y1 = union_y1.max(dy1);
+                list.ops.push(crate::gpu::GpuDrawOp::ImageQuad {
+                    rect: dst_rect,
+                    clip: dst_rect,
+                    src_w: cw as u32,
+                    src_h: ch as u32,
+                    pixels,
+                });
+            }
+        }
+        if list.ops.is_empty() {
+            return true;
+        }
+        if let Ok(damage_clip) = PixelRect::new(
+            i64::from(union_x0),
+            i64::from(union_y0),
+            (union_x1 - union_x0) as u32,
+            (union_y1 - union_y0) as u32,
+        ) {
+            list.clip = damage_clip;
+        }
+        let _ = presenter.render_draw_list(&list);
+        true
+    }
+
     async fn upload_frame(&self, context: &GdkDrawingContext) -> Result<(), GdkWindowError> {
         self.check_upload_backing(context)?;
         if let Some(list) = context.take_gpu_draw_list() {
@@ -6879,6 +7097,9 @@ impl GdkWindow {
             })
         });
         if self.try_gpu_present(&context.0.surface.borrow(), context.0.alpha, dirty) {
+            return Ok(());
+        }
+        if self.try_wayland_child_gpu_present(context) {
             return Ok(());
         }
         let graphics = self.graphics_context().await?;

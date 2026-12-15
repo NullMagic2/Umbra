@@ -1,9 +1,7 @@
-use crate::session;
 use crate::tools::{AppToolRequest, ToolOutput};
 use crate::wayland_input::{self, InputBackend};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};

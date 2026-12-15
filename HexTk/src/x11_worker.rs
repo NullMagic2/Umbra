@@ -1610,6 +1610,23 @@ impl X11Worker {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn mark_wayland_gpu_bound(&self, window_id: u32) {
+        if let Some(surfaces) = self.handle.wayland_surfaces.as_ref() {
+            surfaces.mark_gpu_bound(window_id);
+        }
+    }
+
+    /// True on X11 and on Wayland compositors advertising `zxdg_decoration_manager_v1`.
+    /// False on Wayland compositors that require client-side decorations (e.g. GNOME Mutter).
+    pub(crate) fn supports_server_decorations(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(surfaces) = self.handle.wayland_surfaces.as_ref() {
+            return surfaces.supports_server_decorations();
+        }
+        true
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn wayland_clipboard(&self) -> Option<crate::wayland::WaylandClipboardBridge> {
         self.handle.wayland_clipboard.clone()
     }

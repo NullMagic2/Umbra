@@ -8894,10 +8894,11 @@ impl WindowNative {
         &self,
         event: &crate::gdk_event::GdkEvent,
     ) -> Result<bool, WindowTitlebarActionError> {
-        let Some(gesture) = WindowTitlebarGesture::from_event(event) else {
+        let owner = &self.0.owner;
+        let snapshot = owner.snapshot();
+        let Some(child) = snapshot.titlebar.as_ref().filter(|_| snapshot.decorated) else {
             return Ok(false);
         };
-        let owner = &self.0.owner;
         let Some(runtime) = owner
             .widget()
             .current_event_runtime()
@@ -8908,8 +8909,90 @@ impl WindowNative {
         let Some(target) = runtime.current_event_target() else {
             return Ok(false);
         };
-        let snapshot = owner.snapshot();
-        let Some(child) = snapshot.titlebar.as_ref().filter(|_| snapshot.decorated) else {
+        let device = event
+            .get_device()
+            .ok_or(WindowTitlebarActionError::MissingDevice)?;
+        if self
+            .0
+            .display
+            .identity()
+            .device_is_grabbed(&device)
+            .map_err(WindowTitlebarActionError::Desktop)?
+        {
+            return Ok(false);
+        }
+
+        // Single primary button press on a CSD window: edge resize on outer 5px border of a
+        // resizable non-maximized window, or interactive move drag on the titlebar background.
+        let is_single_primary_press = event.get_event_type()
+            == crate::gdk_event::GdkEventType::ButtonPress
+            && event.get_button() == Some(crate::gdk_event::GDK_BUTTON_PRIMARY)
+            && event.get_click_count().unwrap_or(1) == 1;
+        if is_single_primary_press {
+            let root_pt = event
+                .get_root_coords()
+                .map(|p| (p.x, p.y))
+                .unwrap_or((0.0, 0.0));
+            let time = crate::x11::X11FocusTime::timestamp(event.get_time())
+                .unwrap_or_else(|_| crate::x11::X11FocusTime::current_time());
+            if owner.resizable() && !owner.is_maximized() && !owner.is_fullscreen() {
+                if let Ok(win_pt) = runtime.event_coordinates().point(event, &owner.widget()) {
+                    let alloc = owner.widget().allocation();
+                    if let Some(edge) =
+                        csd_resize_edge(win_pt.x, win_pt.y, alloc.width, alloc.height)
+                    {
+                        let adapter = Rc::downgrade(&self.0);
+                        runtime.context().spawn_local(async move {
+                            if let Some(adapter) = adapter.upgrade() {
+                                let _ = WindowNative(adapter)
+                                    .begin_resize_drag(
+                                        edge,
+                                        crate::gdk_event::GDK_BUTTON_PRIMARY as u8,
+                                        root_pt.0,
+                                        root_pt.1,
+                                        time,
+                                    )
+                                    .await;
+                            }
+                        });
+                        return Ok(true);
+                    }
+                }
+            }
+            let titlebar = child.object.widget_state();
+            if titlebar.is_effectively_visible()
+                && titlebar.is_effectively_sensitive()
+                && titlebar_background(&target, &child.object)?
+            {
+                let point = runtime
+                    .event_coordinates()
+                    .point(event, &titlebar)
+                    .map_err(WindowTitlebarActionError::Coordinates)?;
+                let allocation = titlebar.allocation();
+                if point.x >= 0.0
+                    && point.y >= 0.0
+                    && point.x < f64::from(allocation.width)
+                    && point.y < f64::from(allocation.height)
+                {
+                    let adapter = Rc::downgrade(&self.0);
+                    runtime.context().spawn_local(async move {
+                        if let Some(adapter) = adapter.upgrade() {
+                            let _ = WindowNative(adapter)
+                                .begin_move_drag(
+                                    crate::gdk_event::GDK_BUTTON_PRIMARY as u8,
+                                    root_pt.0,
+                                    root_pt.1,
+                                    time,
+                                )
+                                .await;
+                        }
+                    });
+                    return Ok(true);
+                }
+            }
+        }
+
+        let Some(gesture) = WindowTitlebarGesture::from_event(event) else {
             return Ok(false);
         };
         let titlebar = child.object.widget_state();
@@ -8928,18 +9011,6 @@ impl WindowNative {
             || point.y < 0.0
             || point.x >= f64::from(allocation.width)
             || point.y >= f64::from(allocation.height)
-        {
-            return Ok(false);
-        }
-        let device = event
-            .get_device()
-            .ok_or(WindowTitlebarActionError::MissingDevice)?;
-        if self
-            .0
-            .display
-            .identity()
-            .device_is_grabbed(&device)
-            .map_err(WindowTitlebarActionError::Desktop)?
         {
             return Ok(false);
         }
@@ -9059,12 +9130,48 @@ impl WindowNative {
     }
 }
 
-/// Whether target is the titlebar itself or a HeaderBar's built-in title label.
+/// Whether target is the titlebar itself or a built-in `.title` label inside it.
 fn titlebar_background(
     target: &WidgetState,
     titlebar: &OwnedWidget,
 ) -> Result<bool, WindowTitlebarActionError> {
-    Ok(target.shares_state_with(&titlebar.widget_state()))
+    let tb = titlebar.widget_state();
+    if target.shares_state_with(&tb) {
+        return Ok(true);
+    }
+    let is_title_label = target
+        .get_style_context()
+        .ok()
+        .is_some_and(|ctx| ctx.has_class("title"));
+    if is_title_label && target.is_ancestor(&tb).unwrap_or(false) {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn csd_resize_edge(x: f64, y: f64, width: i32, height: i32) -> Option<crate::x11::X11ResizeEdge> {
+    use crate::x11::X11ResizeEdge as E;
+    const BORDER: f64 = 5.0;
+    let w = f64::from(width);
+    let h = f64::from(height);
+    if w <= BORDER * 2.0 || h <= BORDER * 2.0 || x < 0.0 || y < 0.0 || x >= w || y >= h {
+        return None;
+    }
+    let left = x < BORDER;
+    let right = x >= w - BORDER;
+    let top = y < BORDER;
+    let bottom = y >= h - BORDER;
+    match (left, right, top, bottom) {
+        (true, false, true, false) => Some(E::NorthWest),
+        (false, true, true, false) => Some(E::NorthEast),
+        (true, false, false, true) => Some(E::SouthWest),
+        (false, true, false, true) => Some(E::SouthEast),
+        (true, false, false, false) => Some(E::West),
+        (false, true, false, false) => Some(E::East),
+        (false, false, true, false) => Some(E::North),
+        (false, false, false, true) => Some(E::South),
+        _ => None,
+    }
 }
 
 #[derive(Debug)]
@@ -10285,6 +10392,130 @@ impl Window {
 
     /// Creates, binds and registers an unmapped root child with the screen's system visual,
     /// blocking on the display worker like Xlib; failure rolls the window back.
+    fn install_default_csd_titlebar(&self) -> Result<(), WindowError> {
+        let bar = crate::widget_box::WidgetBox::new(crate::box_layout::BoxOrientation::Horizontal, 6);
+        let bar_widget = bar.widget();
+        let _ = bar_widget.set_size_request(-1, 34);
+        if let Ok(style) = bar_widget.get_style_context() {
+            let _ = style.add_class("default-decoration");
+        }
+        let initial_title = self
+            .snapshot()
+            .title
+            .as_deref()
+            .unwrap_or("")
+            .to_owned();
+        let title_label = crate::widget::Label::new(initial_title);
+        let title_widget = title_label.widget();
+        let _ = title_widget.set_alignment(
+            crate::widget_layout::WidgetLayoutAxis::Horizontal,
+            crate::widget_layout::WidgetAlignment::Center,
+        );
+        let _ = title_widget.set_alignment(
+            crate::widget_layout::WidgetLayoutAxis::Vertical,
+            crate::widget_layout::WidgetAlignment::Center,
+        );
+        if let Ok(style) = title_widget.get_style_context() {
+            let _ = style.add_class("title");
+        }
+        let _ = title_widget.set_visible(true);
+        let _ = bar.pack_start(OwnedWidget::new(title_label.clone()), true, true, 0);
+
+        let weak_label = title_label.downgrade();
+        let _ = self.connect_changed(move |change| {
+            if change.kind == WindowChangeKind::Title {
+                if let Some(label) = weak_label.upgrade() {
+                    let text = change.after.title.as_deref().unwrap_or("");
+                    let _ = label.set_text(text);
+                }
+            }
+        });
+
+        let make_button = |glyph: &str, extra_class: &str| -> crate::widget::Button {
+            let btn = crate::widget::Button::new_with_label(glyph);
+            let w = btn.widget();
+            let _ = w.set_can_focus(false);
+            let _ = w.set_size_request(24, 24);
+            let _ = w.set_alignment(
+                crate::widget_layout::WidgetLayoutAxis::Vertical,
+                crate::widget_layout::WidgetAlignment::Center,
+            );
+            if let Ok(style) = w.get_style_context() {
+                let _ = style.add_class("titlebutton");
+                let _ = style.add_class(extra_class);
+            }
+            let _ = w.set_visible(true);
+            btn
+        };
+
+        let controls = crate::widget_box::WidgetBox::new(
+            crate::box_layout::BoxOrientation::Horizontal,
+            6,
+        );
+        let _ = controls.widget().set_visible(true);
+
+        // Minimize button
+        let min_btn = make_button("−", "minimize");
+        let weak_win = self.downgrade();
+        let _ = min_btn.connect_clicked(move |_| {
+            let Some(win) = weak_win.upgrade() else {
+                return;
+            };
+            let Some(adapter) = win.native_adapter() else {
+                return;
+            };
+            let Some(ctx) = win.window_work_context() else {
+                return;
+            };
+            ctx.spawn_local(async move {
+                let _ = adapter.iconify().await;
+            });
+        });
+        let _ = controls.pack_start(OwnedWidget::new(min_btn), false, false, 0);
+
+        // Maximize / Restore button (resizable windows only)
+        if self.resizable() {
+            let max_btn = make_button("□", "maximize");
+            let weak_win = self.downgrade();
+            let _ = max_btn.connect_clicked(move |_| {
+                let Some(win) = weak_win.upgrade() else {
+                    return;
+                };
+                let Some(adapter) = win.native_adapter() else {
+                    return;
+                };
+                let Some(ctx) = win.window_work_context() else {
+                    return;
+                };
+                ctx.spawn_local(async move {
+                    if adapter.is_maximized().await.unwrap_or(false) {
+                        let _ = adapter.unmaximize().await;
+                    } else {
+                        let _ = adapter.maximize().await;
+                    }
+                });
+            });
+            let _ = controls.pack_start(OwnedWidget::new(max_btn), false, false, 0);
+        }
+
+        // Close button
+        if self.deletable() {
+            let close_btn = make_button("×", "close");
+            let weak_win = self.downgrade();
+            let _ = close_btn.connect_clicked(move |_| {
+                if let Some(win) = weak_win.upgrade() {
+                    let _ = win.close_attached();
+                }
+            });
+            let _ = controls.pack_start(OwnedWidget::new(close_btn), false, false, 0);
+        }
+
+        let _ = bar.pack_end(OwnedWidget::new(controls), false, false, 0);
+        let _ = bar_widget.set_visible(true);
+        let _ = self.set_titlebar(Some(&OwnedWidget::new(bar)))?;
+        Ok(())
+    }
+
     fn realize_native_toplevel(&self) -> Result<(), crate::widget::WidgetNativeError> {
         use crate::widget::WidgetNativeError as E;
         let services = self
@@ -10315,6 +10546,17 @@ impl Window {
             if let Ok(settings) = screen.get_settings() {
                 self.widget().set_settings(Some(settings))?;
             }
+        }
+        // On Wayland compositors without server-side decorations (e.g. GNOME Mutter),
+        // automatically install a built-in CSD titlebar for normal decorated toplevels so the
+        // window has title text, drag-to-move, edge resize, and minimize/maximize/close controls.
+        if !display.worker().supports_server_decorations()
+            && self.get_window_type() == WindowType::Toplevel
+            && self.get_decorated()
+            && self.inner.plug_role.borrow().is_none()
+            && self.snapshot().titlebar.is_none()
+        {
+            let _ = self.install_default_csd_titlebar();
         }
         let request = self.requested_size();
         let _ = self.allocate_configure_request(request);
@@ -10505,5 +10747,46 @@ pub(crate) fn notify_global_gpu_preference_changed() {
             }
         }
         let _ = window.widget().queue_draw();
+    }
+}
+
+#[cfg(test)]
+mod csd_tests {
+    use super::{Window, csd_resize_edge};
+    use crate::x11::X11ResizeEdge;
+
+    #[test]
+    fn default_csd_titlebar_installs_and_syncs_title() {
+        let win = Window::new();
+        win.set_title(Some("Initial Title")).expect("set_title");
+        assert!(win.snapshot().titlebar.is_none());
+        win.install_default_csd_titlebar()
+            .expect("install default CSD titlebar");
+        assert!(win.snapshot().titlebar.is_some());
+        assert!(win.snapshot().client_decorations_requested());
+        let tb = win
+            .snapshot()
+            .titlebar
+            .as_ref()
+            .expect("titlebar present")
+            .object
+            .widget_state();
+        assert!(tb.get_style_context().expect("style").has_class("default-decoration"));
+        assert!(tb.get_style_context().expect("style").has_class("titlebar"));
+        win.set_title(Some("Updated Title")).expect("update title");
+        assert_eq!(win.snapshot().title.as_deref(), Some("Updated Title"));
+    }
+
+    #[test]
+    fn csd_resize_edge_detects_corners_edges_and_interior() {
+        assert_eq!(csd_resize_edge(2.0, 2.0, 800, 600), Some(X11ResizeEdge::NorthWest));
+        assert_eq!(csd_resize_edge(798.0, 2.0, 800, 600), Some(X11ResizeEdge::NorthEast));
+        assert_eq!(csd_resize_edge(2.0, 598.0, 800, 600), Some(X11ResizeEdge::SouthWest));
+        assert_eq!(csd_resize_edge(798.0, 598.0, 800, 600), Some(X11ResizeEdge::SouthEast));
+        assert_eq!(csd_resize_edge(2.0, 300.0, 800, 600), Some(X11ResizeEdge::West));
+        assert_eq!(csd_resize_edge(798.0, 300.0, 800, 600), Some(X11ResizeEdge::East));
+        assert_eq!(csd_resize_edge(400.0, 2.0, 800, 600), Some(X11ResizeEdge::North));
+        assert_eq!(csd_resize_edge(400.0, 598.0, 800, 600), Some(X11ResizeEdge::South));
+        assert_eq!(csd_resize_edge(400.0, 300.0, 800, 600), None);
     }
 }

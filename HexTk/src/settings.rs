@@ -2112,6 +2112,11 @@ menu separator { min-height: 1px; background-color: #e4e6ea; margin: 5px 6px; }
 menubar { background-color: #f6f6f7; color: #2e3436; border-bottom: 1px solid #dcdee2; padding: 0 6px; }
 menubar > menuitem { border-radius: 6px; padding: 5px 10px; margin: 0 1px; }
 menubar > menuitem:hover, menubar > menuitem:selected { background-color: #d8e5f8; color: #1e2226; }
+.titlebar.default-decoration { background-color: #f3f4f6; color: #202329; border-bottom: 1px solid #d5d7dc; padding: 4px 8px; min-height: 32px; }
+.titlebar.default-decoration .title { color: #202329; font-weight: bold; }
+.titlebar.default-decoration button.titlebutton { background-color: #e4e6eb; color: #202329; border: 0; border-radius: 12px; min-width: 24px; min-height: 24px; padding: 0; }
+.titlebar.default-decoration button.titlebutton:hover { background-color: #d3d7df; }
+.titlebar.default-decoration button.titlebutton.close:hover { background-color: #e05252; color: #ffffff; }
 "#;
 
 const BUILTIN_GTK4_DARK_CSS: &str = r#"
@@ -2141,6 +2146,11 @@ menu separator { min-height: 1px; background-color: #434954; margin: 5px 6px; }
 menubar { background-color: #23262c; color: #eceff4; border-bottom: 1px solid #383d46; padding: 0 6px; }
 menubar > menuitem { border-radius: 6px; padding: 5px 10px; margin: 0 1px; }
 menubar > menuitem:hover, menubar > menuitem:selected { background-color: #294360; color: #ffffff; }
+.titlebar.default-decoration { background-color: #2c3038; color: #eceff4; border-bottom: 1px solid #3c424d; padding: 4px 8px; min-height: 32px; }
+.titlebar.default-decoration .title { color: #eceff4; font-weight: bold; }
+.titlebar.default-decoration button.titlebutton { background-color: #3a3f4a; color: #eceff4; border: 0; border-radius: 12px; min-width: 24px; min-height: 24px; padding: 0; }
+.titlebar.default-decoration button.titlebutton:hover { background-color: #4c5361; }
+.titlebar.default-decoration button.titlebutton.close:hover { background-color: #d94b4b; color: #ffffff; }
 "#;
 
 impl StyleBindingInner {
