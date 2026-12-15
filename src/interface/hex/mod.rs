@@ -111,6 +111,7 @@ struct Ui {
     history: HashMap<u64, editor::Undo>,
     sidebar: project_tree::ProjectTree,
     recent: menu::RecentMenus,
+    languages: menu::LanguageMenu,
     expanded: std::collections::HashSet<String>,
     toggled_dirs: std::collections::HashSet<PathBuf>,
     directory_rows: HashMap<PathBuf, usize>,
@@ -308,7 +309,7 @@ impl Ui {
             .unwrap_or_else(|| (width / 4 - 10).clamp(345, 520))
             .clamp(MIN_AGENT, available - tree_width);
         let root = WidgetBox::new(BoxOrientation::Vertical, 0);
-        let (bar, recent) = menu::bar(&runtime, &tx, model.settings.ui_language)?;
+        let (bar, recent, languages) = menu::bar(&runtime, &tx, model.settings.ui_language)?;
         let chrome = tk::surface::RgbaPixel::new(250, 250, 250, 255);
 
         bar.widget().set_size_request(-1, 26)?;
@@ -662,6 +663,7 @@ impl Ui {
             autoscroll,
             sidebar,
             recent,
+            languages,
             expanded: Default::default(),
             toggled_dirs: Default::default(),
             directory_rows: Default::default(),

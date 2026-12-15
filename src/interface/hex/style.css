@@ -10,6 +10,8 @@ menuitem { background-color: transparent; color: #2e3436; border-radius: 6px; pa
 menu separator { min-height: 1px; background-color: #e4e6ea; margin: 5px 6px; }
 menuitem:hover, menuitem:selected { background-color: #ebebee; color: #1e2226; }
 menuitem:disabled { color: #9a9fa8; }
+#languageChoice check, #languageChoice check:checked { margin-right: 7px; border: 0; background-color: transparent; }
+#languageChoice check:checked { color: #175fc4; }
 #project, #agent { background-color: #edeef0; }
 #section { color: #616975; font-size: 13px; }
 #icon, #compact, #clear { background-color: transparent; border: 0; padding: 0; }

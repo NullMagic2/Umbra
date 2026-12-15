@@ -2625,7 +2625,9 @@ impl WidgetPaintSnapshot {
             .transpose()?
             .unwrap_or(content);
         let mut linear_samples = false;
-        if self.focus_visible && !content.is_empty() {
+        // Framed entries already draw their focus border around the outer box.
+        // An outline in the text viewport overlaps the insertion caret.
+        if self.focus_visible && (self.entry.is_none() || style.border_width == 0) && !content.is_empty() {
             let outline = WINDOW_FOCUS_OUTLINE_WIDTH
                 .min(content.width() / 2)
                 .min(content.height() / 2);

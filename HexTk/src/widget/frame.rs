@@ -3851,6 +3851,13 @@ impl WidgetState {
         Ok(None)
     }
 
+    /// Resizing a native child replaces the surface being painted by its frame owner.
+    pub(crate) fn native_paint_in_flight(&self) -> bool {
+        self.frame_owner().ok().flatten().is_some_and(|owner| {
+            owner.inner.frame.binding.borrow().as_ref().is_some_and(|binding| binding.paint.is_some())
+        })
+    }
+
     pub fn bound_frame_clock(&self) -> Result<Option<GdkFrameClock>, WidgetError> {
         Ok(self
             .frame_owner()?

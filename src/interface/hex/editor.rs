@@ -209,6 +209,8 @@ impl Ui {
                 self.model.sync_active_text(text)?;
                 if update_tabs {
                     self.refresh_tabs()?;
+                } else {
+                    self.languages.select(&self.model.active_document().unwrap().language)?;
                 }
                 self.line_numbers()?;
                 self.refresh_changes()?;
@@ -458,6 +460,7 @@ impl Ui {
     fn update_pages(&mut self) -> Result {
         let active = self.model.active_index();
         let docs = self.model.documents();
+        self.languages.select(&docs[active].language)?;
         let title = docs[active].display_name();
         self.window
             .set_title(Some(&format!("{title} — Umbra Code Editor 0.7")))?;

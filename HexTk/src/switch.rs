@@ -2,7 +2,7 @@
 //! Purpose: Own switch position, delayed backend state and caller-clock animation.
 //! Created: 2026-10-05
 //! Architecture: handled signals dispatch requests and ordinary signals publish commits; a
-//! weak WidgetClass measures and paints the switch node, ON/OFF layouts and slider sub-node,
+//! weak WidgetClass measures and paints the switch node and slider sub-node,
 //! owns the input-only event window, and multipress/pan gestures drive the handle.
 //! Provenance: GTK3.24.52 gtkswitch.c, GTK team, LGPL-2.0-or-later; independently
 //! translated active/state distinction, handled accumulator, half-width geometry
@@ -16,7 +16,7 @@ use crate::gesture::{EventSequenceState, Gesture, GesturePanDirection};
 use crate::signal::{HandlerId, Signal};
 use crate::widget::{
     WidgetChange, WidgetClass, WidgetClassError, WidgetDraw, WidgetError, WidgetEvent,
-    WidgetNativeClassFuture, WidgetNativeError, WidgetState, WidgetStateFlags, WidgetTextLayout,
+    WidgetNativeClassFuture, WidgetNativeError, WidgetState, WidgetStateFlags,
 };
 use crate::widget_layout::{WidgetAxisSize, WidgetLayoutAxis};
 use crate::widget_object::{OwnedWidget, WidgetObject};
@@ -32,8 +32,6 @@ const SWITCH_NANOSECONDS_PER_MICROSECOND: u64 = 1000;
 const SWITCH_SLIDER_NODE: &str = "slider";
 /// GtkBuiltinIcon request when the slider node sets no CSS minimum size.
 const SWITCH_SLIDER_DEFAULT_SIZE: i32 = 16;
-const SWITCH_ON_TEXT: &str = "ON";
-const SWITCH_OFF_TEXT: &str = "OFF";
 /// The pan handle switches state once it passes the middle of its travel.
 const SWITCH_PAN_THRESHOLD: f64 = 0.5;
 
@@ -156,7 +154,6 @@ struct Inner {
     base_handler: Cell<Option<HandlerId>>,
     event_window: RefCell<Option<GdkWindow>>,
     gestures: RefCell<Option<SwitchGestures>>,
-    labels: RefCell<Option<[WidgetTextLayout; 2]>>,
     in_switch: Cell<bool>,
     class_error: RefCell<Option<WidgetClassError>>,
 }
@@ -276,7 +273,6 @@ impl Switch {
                 base_handler: Cell::new(None),
                 event_window: RefCell::new(None),
                 gestures: RefCell::new(None),
-                labels: RefCell::new(None),
                 in_switch: Cell::new(false),
                 class_error: RefCell::new(None),
             }),
@@ -907,38 +903,6 @@ impl Switch {
             .computed())
     }
 
-    // gtk_switch_create_pango_layouts: ON and OFF layouts from the widget text context.
-    fn label_layouts(&self) -> Result<[WidgetTextLayout; 2], WidgetClassError> {
-        if let Some(labels) = self.inner.labels.borrow().clone() {
-            return Ok(labels);
-        }
-        let widget = self.widget();
-        let layout = |text| {
-            widget
-                .create_pango_layout(Some(text))
-                .map_err(|error| WidgetClassError::Drawing(Box::new(TextError(error))))
-        };
-        let labels = [layout(SWITCH_ON_TEXT)?, layout(SWITCH_OFF_TEXT)?];
-        self.inner.labels.replace(Some(labels.clone()));
-        Ok(labels)
-    }
-
-    // Logical pixel extents of the ON and OFF layouts, rounded out as pango pixel extents.
-    fn label_sizes(&self) -> Result<[(i32, i32); 2], WidgetClassError> {
-        let labels = self.label_layouts()?;
-        let mut sizes = [(0, 0); 2];
-        for (size, layout) in sizes.iter_mut().zip(&labels) {
-            let prepared = layout
-                .prepare()
-                .map_err(|error| WidgetClassError::Drawing(Box::new(TextError(error))))?;
-            *size = (
-                prepared.layout.width().ceil() as i32,
-                prepared.layout.height().ceil() as i32,
-            );
-        }
-        Ok(sizes)
-    }
-
     // gtk_switch_get_content_size inside the switch node box.
     fn measure_class(&self, axis: WidgetLayoutAxis) -> Result<WidgetAxisSize, WidgetClassError> {
         let widget = self.widget();
@@ -962,22 +926,12 @@ impl Switch {
                 natural: default,
             },
         )?;
-        let [on, off] = self.label_sizes()?;
         let content = match axis {
-            WidgetLayoutAxis::Horizontal => {
-                let text = on.0.max(off.0);
-                WidgetAxisSize {
-                    minimum: slider.minimum.max(text).saturating_mul(2),
-                    natural: slider.natural.max(text).saturating_mul(2),
-                }
-            }
-            WidgetLayoutAxis::Vertical => {
-                let text = on.1.max(off.1);
-                WidgetAxisSize {
-                    minimum: slider.minimum.max(text),
-                    natural: slider.natural.max(text),
-                }
-            }
+            WidgetLayoutAxis::Horizontal => WidgetAxisSize {
+                minimum: slider.minimum.saturating_mul(SWITCH_HANDLE_PARTS as i32),
+                natural: slider.natural.saturating_mul(SWITCH_HANDLE_PARTS as i32),
+            },
+            WidgetLayoutAxis::Vertical => slider,
         };
         CssBoxExtents::of(&widget)?.request(axis, content)
     }
@@ -986,26 +940,12 @@ impl Switch {
         self.inner.class_error.replace(Some(error));
     }
 
-    // Trough box, ON and OFF centred in their halves of the content box, the slider at the
-    // handle position, then the focus outline when focus is visible.
+    // Paint the trough, sliding handle and keyboard focus outline.
     fn draw_class(&self, draw: &WidgetDraw) -> Result<(), WidgetClassError> {
         let widget = self.widget();
         let allocation = widget.allocation();
         draw_css_box(&widget, &draw.context, allocation)?;
         let content = CssBoxExtents::of(&widget)?.content_box(allocation);
-        let root = widget
-            .get_style_context()
-            .and_then(|context| context.capture().map_err(Into::into))
-            .map_err(|error| WidgetClassError::Style(Box::new(error)))?
-            .computed();
-        let labels = self.label_layouts()?;
-        let half = content.width / SWITCH_HANDLE_PARTS as i32;
-        let [on, off] = self.label_sizes()?;
-        for (index, (layout, (width, height))) in labels.iter().zip([on, off]).enumerate() {
-            let x = content.x + index as i32 * half + (half - width) / 2;
-            let y = content.y + (content.height - height) / 2;
-            self.paint_label(draw, layout, x, y, root.color)?;
-        }
         let drawing = |error: SwitchError| WidgetClassError::Drawing(Box::new(error));
         let bounds = PixelRect::new(
             i64::from(content.x),
@@ -1025,38 +965,14 @@ impl Switch {
         };
         draw_css_style_box(self.slider_style()?, &draw.context, slider)?;
         if widget.has_visible_focus()? {
+            let root = widget
+                .get_style_context()
+                .and_then(|context| context.capture().map_err(Into::into))
+                .map_err(|error| WidgetClassError::Style(Box::new(error)))?
+                .computed();
             draw_css_outline(&root, &draw.context, allocation)?;
         }
         Ok(())
-    }
-
-    fn paint_label(
-        &self,
-        draw: &WidgetDraw,
-        layout: &WidgetTextLayout,
-        x: i32,
-        y: i32,
-        color: crate::color::ProfiledColor,
-    ) -> Result<(), WidgetClassError> {
-        let text = |error| WidgetClassError::Drawing(Box::new(TextError(error)));
-        let origin = crate::vector_path::PathPoint::new(f64::from(x), f64::from(y))
-            .map_err(|error| WidgetClassError::Drawing(Box::new(error)))?;
-        let mut options = layout.options();
-        options.origin = origin;
-        layout
-            .set_options(options)
-            .map_err(|error| text(Rc::new(error)))?;
-        let prepared = layout.prepare().map_err(text)?;
-        let fills = prepared
-            .layout
-            .vector_fills(crate::vector_path::FlattenOptions::default(), color)
-            .map_err(|error| text(Rc::new(error)))?
-            .into_iter()
-            .map(|fill| crate::vector_render::VectorClippedFill { fill, clip: None })
-            .collect::<Vec<_>>();
-        draw.context
-            .paint_vector_fills(&fills)
-            .map_err(|error| WidgetClassError::Drawing(Box::new(error)))
     }
 
     fn realize_class(&self, widget: &WidgetState) -> Result<(), WidgetNativeError> {
@@ -1091,18 +1007,6 @@ impl Switch {
         }
     }
 }
-
-/// Text layout failures carried as class drawing errors.
-#[derive(Debug)]
-struct TextError(Rc<crate::widget::WidgetTextContextError>);
-
-impl std::fmt::Display for TextError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "switch label text: {:?}", self.0)
-    }
-}
-
-impl std::error::Error for TextError {}
 
 /// GtkSwitch class: the switch gadget request and painting, its input-only event window and the
 /// prelight crossing handlers; failures of size requests are kept for take_class_error.
@@ -1169,9 +1073,6 @@ impl WidgetClass for SwitchWidgetClass {
     }
 
     fn style_updated(&self, widget: &WidgetState) {
-        if let Some(switch) = self.owner() {
-            switch.inner.labels.replace(None);
-        }
         let _ = widget.queue_resize();
     }
 
@@ -1245,5 +1146,32 @@ impl WidgetClass for SwitchWidgetClass {
             let _ = event.widget.unset_state_flags(WidgetStateFlags::PRELIGHT);
         }
         event.widget.button_event_default(event)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switch_request_uses_two_slider_halves_without_caption_space() {
+        let switch = Switch::new();
+        let width = switch.measure_class(WidgetLayoutAxis::Horizontal).unwrap();
+        let height = switch.measure_class(WidgetLayoutAxis::Vertical).unwrap();
+        let content = CssBoxExtents::of(&switch.widget()).unwrap().content_box(GdkRectangle {
+            x: 0,
+            y: 0,
+            width: width.natural,
+            height: height.natural,
+        });
+        assert_eq!(content.width, 2 * SWITCH_SLIDER_DEFAULT_SIZE);
+        assert_eq!(content.height, SWITCH_SLIDER_DEFAULT_SIZE);
+        let bounds = PixelRect::new(0, 0, 40, 20).unwrap();
+        for (active, left) in [(false, 0), (true, 20), (false, 0)] {
+            switch.set_active(active).unwrap();
+            let snapshot = switch.snapshot();
+            assert_eq!(snapshot.state, active);
+            assert_eq!(snapshot.handle_bounds(bounds).unwrap().x(), left);
+        }
     }
 }

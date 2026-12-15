@@ -6131,8 +6131,10 @@ impl EntryRenderer {
                 stems.push((cursor.weak_x, css.secondary_caret_color));
             }
             for (x, color) in stems {
+                // A scrolled line can end exactly at the right clipping edge.
+                let rightmost = (text.right() - caret_width as i64).max(text.x());
                 let rectangle = PixelRect::new(
-                    x.floor() as i64,
+                    (x.floor() as i64).clamp(text.x(), rightmost),
                     cursor.top.floor() as i64,
                     caret_width as u32,
                     cursor.height.ceil() as u32,

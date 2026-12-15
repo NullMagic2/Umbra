@@ -1,6 +1,6 @@
 use super::*;
 use tk::gdk_window::GdkGravity;
-use tk::menu::{Menu, MenuEnvironment, MenuItem, SeparatorMenuItem};
+use tk::menu::{CheckMenuItem, Menu, MenuEnvironment, MenuItem, SeparatorMenuItem};
 use tk::text_view::TextViewAction;
 
 pub(super) fn text_menus(
@@ -93,6 +93,42 @@ impl Ui {
     }
 }
 
+#[derive(Default)]
+pub(super) struct LanguageMenu {
+    items: Vec<(&'static str, CheckMenuItem)>,
+    syncing: Rc<Cell<bool>>,
+}
+
+impl LanguageMenu {
+    fn append(&mut self, menu: &Menu, name: &'static str, tx: &Sender) -> Result {
+        let check = CheckMenuItem::new_with_label(name)?;
+        check.item().widget().set_name(Some("languageChoice"))?;
+        let tx = tx.clone();
+        let syncing = self.syncing.clone();
+        check.item().connect_activate(move |_| {
+            // HexTk also emits activate when set_active synchronizes a tab change.
+            if !syncing.get() {
+                let _ = tx.send(Box::new(move |ui| {
+                    ui.model.active_document_mut().unwrap().set_manual_language(name.to_owned());
+                    ui.load_tab()
+                }));
+            }
+        });
+        menu.shell().append(check.item())?;
+        self.items.push((name, check));
+        Ok(())
+    }
+
+    pub(super) fn select(&self, language: &str) -> Result {
+        self.syncing.set(true);
+        let result = self.items.iter().try_for_each(|(name, check)| {
+            check.set_active(name.eq_ignore_ascii_case(language))
+        });
+        self.syncing.set(false);
+        Ok(result?)
+    }
+}
+
 pub(super) struct RecentMenus {
     files: Menu,
     folders: Menu,
@@ -143,7 +179,7 @@ pub(super) fn bar(
     runtime: &ApplicationRuntime,
     tx: &Sender,
     lang: crate::i18n::UiLanguage,
-) -> Result<(tk::menu::MenuBar, RecentMenus)> {
+) -> Result<(tk::menu::MenuBar, RecentMenus, LanguageMenu)> {
     let title = |k| crate::i18n::tr(lang, k).replace('&', "");
     let env = MenuEnvironment::default();
     env.set_window_environment(&runtime.window_environment());
@@ -255,6 +291,7 @@ pub(super) fn bar(
         ],
     )?;
     let language = submenu(&title("menu.language"))?;
+    let mut languages = LanguageMenu::default();
     for name in [
         "Plain text",
         "Rust",
@@ -273,18 +310,7 @@ pub(super) fn bar(
         "Markdown",
         "Pascal",
     ] {
-        let item = MenuItem::new_with_label(name)?;
-        let tx = tx.clone();
-        item.connect_activate(move |_| {
-            let _ = tx.send(Box::new(move |ui| {
-                ui.model
-                    .active_document_mut()
-                    .unwrap()
-                    .set_manual_language(name.to_owned());
-                ui.load_tab()
-            }));
-        });
-        language.shell().append(&item)?;
+        languages.append(&language, name, tx)?;
     }
     language.widget().show_all()?;
     section(
@@ -321,12 +347,38 @@ pub(super) fn bar(
             Ok(())
         })],
     )?;
-    Ok((bar, recents))
+    Ok((bar, recents, languages))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn language_check_follows_document_without_triggering_a_manual_change() -> Result {
+        let event_loop = tk::context::MainLoop::new(tk::context::MainContext::new());
+        let (jobs, rx) = mpsc::channel();
+        let tx = Sender {
+            jobs,
+            wake: event_loop.handle(),
+            queued: Arc::new(AtomicBool::new(true)),
+        };
+        let menu = Menu::new(&MenuEnvironment::default())?;
+        let mut languages = LanguageMenu::default();
+        for name in ["Plain text", "Rust", "Python"] {
+            languages.append(&menu, name, &tx)?;
+        }
+        for (language, index) in [("Rust", 1), ("Plain Text", 0), ("Python", 2)] {
+            languages.select(language)?;
+            for (i, (_, check)) in languages.items.iter().enumerate() {
+                assert_eq!(check.get_active(), i == index);
+            }
+            assert!(rx.try_recv().is_err());
+        }
+        languages.items[1].1.item().activate()?;
+        assert_eq!(rx.try_iter().count(), 1);
+        Ok(())
+    }
 
     #[test]
     fn gtk4_menu_stylesheets_parse_cleanly() {

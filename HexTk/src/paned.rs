@@ -346,6 +346,7 @@ struct PanedPointer {
     drag_offset: i32,
     drag_root: Option<crate::gdk_event::GdkEventPoint>,
     panning: bool,
+    pending_drag: Option<(crate::widget::WidgetTickId, i32)>,
     prelit: bool,
     /// Touch pan gesture first, then the pointer drag gesture.
     gestures: Vec<crate::gesture::Gesture>,
@@ -2147,6 +2148,9 @@ impl Paned {
     }
 
     async fn unmap_native(&self) -> Result<Option<X11Request>, WidgetNativeError> {
+        if let Some((tick, _)) = self.inner.pointer.borrow_mut().pending_drag.take() {
+            self.widget().remove_tick_callback(tick);
+        }
         let windows = self.native_windows()?;
         let mut first = None;
         for window in &windows {
@@ -2334,8 +2338,18 @@ impl Paned {
         let layout = self
             .measure_context()?
             .allocate(bounds, &mut |query| self.class_request(query))?;
-        self.inner.pointer.borrow_mut().handle = layout.handle;
+        let previous = std::mem::replace(&mut self.inner.pointer.borrow_mut().handle, layout.handle);
         self.configure_native(&layout)?;
+        // The new separator can cover pixels from the shrinking pane. Composited
+        // child windows do not generate an X11 expose for this strip.
+        if previous != layout.handle && let Some(handle) = layout.handle {
+            let area = gdk_rectangle(
+                handle.x() - i64::from(allocation.x),
+                handle.y() - i64::from(allocation.y),
+                handle,
+            )?;
+            self.widget().queue_draw_region(&[area])?;
+        }
         let owner = self.inner.state.borrow().owner;
         for (slot, placed) in [
             (PanedSlot::First, layout.first),
@@ -2399,13 +2413,14 @@ impl Paned {
                     windows[NATIVE_HANDLE]
                         .move_resize(x, y, width, height)
                         .await?;
-                    if mapped {
+                    if mapped && !windows[NATIVE_HANDLE].is_visible().await? {
                         windows[NATIVE_HANDLE].show().await?;
                     }
                 }
-                None => {
+                None if windows[NATIVE_HANDLE].is_visible().await? => {
                     windows[NATIVE_HANDLE].hide().await?;
                 }
+                None => {}
             }
             for (index, slot) in slots.into_iter().enumerate() {
                 let window = &windows[NATIVE_FIRST + index];
@@ -2497,20 +2512,20 @@ impl Paned {
             gesture.connect_drag_update(move |offset| {
                 if let (Some(owner), Some(gesture)) = (owner.upgrade(), weak.upgrade()) {
                     owner.inner.pointer.borrow_mut().panning = true;
-                    if let Some(start) = gesture.get_start_point() {
-                        let offset = owner.root_offset(&gesture).unwrap_or(*offset);
-                        let x = (start.x + offset.x) as i32;
-                        let y = (start.y + offset.y) as i32;
-                        owner.retain(owner.update_drag(x, y));
-                    }
+                    owner.retain(owner.track_drag(&gesture, *offset));
                 }
             });
             let (owner, weak) = (self.downgrade(), gesture.downgrade());
-            gesture.connect_drag_end(move |_| {
+            gesture.connect_drag_end(move |offset| {
                 if let (Some(owner), Some(gesture)) = (owner.upgrade(), weak.upgrade()) {
                     if !owner.inner.pointer.borrow().panning {
                         let denied = gesture.set_state(crate::gesture::EventSequenceState::Denied);
                         owner.retain(denied.map(|_| ()).map_err(gesture_error));
+                    } else if gesture.get_last_event(gesture.get_current_sequence()).is_some_and(|event| {
+                        use crate::gdk_event::GdkEventType;
+                        matches!(event.get_event_type(), GdkEventType::ButtonRelease | GdkEventType::TouchEnd)
+                    }) {
+                        owner.retain(owner.track_drag(&gesture, *offset));
                     }
                 }
             });
@@ -2602,9 +2617,14 @@ impl Paned {
         let root = gesture
             .get_last_event(gesture.get_current_sequence())?
             .get_root_coords()?;
+        // GDK root coordinates use the shared desktop scale. A pane can be
+        // on an output with a different backing scale.
+        let window = self.get_handle_window()?;
+        let ratio = window.get_scale_factor().physical_to_logical(1)
+            / window.get_root_scale_factor().physical_to_logical(1);
         Some(crate::gdk_event::GdkEventPoint {
-            x: root.x - start.x,
-            y: root.y - start.y,
+            x: (root.x - start.x) * ratio,
+            y: (root.y - start.y) * ratio,
         })
     }
 
@@ -2625,6 +2645,18 @@ impl Paned {
             grow(handle.height())?,
         )
         .map_err(|_| PanedError::Layout(PanedLayoutError::ArithmeticOverflow))
+    }
+
+    fn track_drag(
+        &self,
+        gesture: &crate::gesture::Gesture,
+        offset: crate::gdk_event::GdkEventPoint,
+    ) -> Result<(), PanedError> {
+        let Some(start) = gesture.get_start_point() else {
+            return Ok(());
+        };
+        let offset = self.root_offset(gesture).unwrap_or(offset);
+        self.update_drag((start.x + offset.x) as i32, (start.y + offset.y) as i32)
     }
 
     /// GTK update_drag: widget-relative pointer to divider position, mirrored for RTL
@@ -2650,9 +2682,34 @@ impl Paned {
             snapshot.minimum_position,
             snapshot.maximum_position.max(snapshot.minimum_position),
         );
-        if size != snapshot.history.position {
-            self.set_position(size)?;
+        // Keep just the latest target, including a reversal back to the original position.
+        if let Some((_, target)) = &mut self.inner.pointer.borrow_mut().pending_drag {
+            *target = size;
+            return Ok(());
         }
+        if size == snapshot.history.position {
+            return Ok(());
+        }
+        let widget = self.widget();
+        if widget.bound_frame_clock()?.is_none() {
+            return self.set_position(size);
+        }
+        let weak = self.downgrade();
+        let tick = widget.add_tick_callback(move |_| {
+            let Some(owner) = weak.upgrade() else { return false };
+            // Let the previous frame finish before changing its child surfaces.
+            if owner.widget().native_paint_in_flight() {
+                return true;
+            }
+            let pending = owner.inner.pointer.borrow_mut().pending_drag.take();
+            if let Some((_, target)) = pending {
+                if target != owner.position() {
+                    owner.retain(owner.set_position(target));
+                }
+            }
+            false
+        })?;
+        self.inner.pointer.borrow_mut().pending_drag = Some((tick, size));
         Ok(())
     }
 
@@ -2826,4 +2883,32 @@ fn collect_panes(body: &OwnedWidget, panes: &mut Vec<Paned>) -> Result<(), Paned
         collect_panes(&child.object, panes)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod drag_tests {
+    use super::*;
+    use crate::frame_pacing::GdkFrameClock;
+
+    #[test]
+    fn drag_commits_the_latest_position_once_per_frame() {
+        for pane in [Paned::horizontal(), Paned::vertical()] {
+            let clock = GdkFrameClock::with_source(|| 0);
+            pane.widget().show().unwrap();
+            pane.widget().attach_frame_clock(&clock, None).unwrap();
+            pane.set_position(30).unwrap();
+            pane.inner.pointer.borrow_mut().drag_offset = 3;
+            for n in 34..=83 {
+                pane.update_drag(n, n).unwrap();
+            }
+            assert_eq!(pane.position(), 30);
+            clock.drive_at(clock.next_wakeup_us().unwrap()).unwrap();
+            assert_eq!(pane.position(), 80);
+            assert!(pane.inner.pointer.borrow().pending_drag.is_none());
+            pane.update_drag(100, 100).unwrap();
+            pane.update_drag(83, 83).unwrap();
+            clock.drive_at(clock.next_wakeup_us().unwrap()).unwrap();
+            assert_eq!(pane.position(), 80);
+        }
+    }
 }

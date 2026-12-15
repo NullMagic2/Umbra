@@ -23,9 +23,13 @@ curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profi
 . "$HOME/.cargo/env"
 
 export CARGO_TARGET_DIR=/tmp/umbra-target
-./build_deb.sh --skip-tests
-
 VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+if [[ -n "${PACKAGE_REVISION:-}" ]]; then
+    [[ "$PACKAGE_REVISION" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid package revision" >&2; exit 1; }
+    VERSION="$VERSION-$PACKAGE_REVISION"
+fi
+DEB_VERSION="$VERSION" ./build_deb.sh --skip-tests
+
 mkdir -p dist
 mv "umbra-code-editor_${VERSION}_amd64.deb" "dist/umbra-code-editor_${VERSION}_${LABEL}_amd64.deb"
 ls -l dist

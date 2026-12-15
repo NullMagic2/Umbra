@@ -2938,6 +2938,9 @@ const CONTROL_DEFAULTS: &str = "
     scrollbar button { min-width: 12px; min-height: 12px; padding: 1px; border: 0; border-radius: 0; background-color: transparent; }
     scrollbar button:hover { background-color: #e2e5ea; border: 0; }
     scrollbar button:active { background-color: #cfd4dc; border: 0; }
+    switch { background-color: #8a9099; border-radius: 10px; padding: 2px; }
+    switch:checked { background-color: #316bca; }
+    switch slider { background-color: #ffffff; border-radius: 8px; }
     scrollbar slider { background-color: #8a9099; min-width: 8px; min-height: 8px; border-radius: 4px; }
     scrollbar.vertical slider { min-height: 20px; }
     scrollbar.horizontal slider { min-width: 20px; }

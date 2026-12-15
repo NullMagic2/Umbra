@@ -44,6 +44,7 @@ const NAVIGATION_STYLE: &str = "
     button#fileNavigation { font-size: 20px; font-weight: bold; min-width: 22px; padding: 1px 6px; background-color: transparent; border: 0; }
     button#fileNavigation:disabled { color: #696d75; }
     button#fileNavigation:hover, button#fileSearch:hover { background-color: rgba(128,128,128,0.22); }
+    entry#fileSearch:focus { border-color: #0078d4; caret-color: #0078d4; }
     button#fileSearch { border: 0; background-color: transparent; }
     button#fileLocation, entry#fileLocation { border: 1px solid rgba(128,128,128,0.28); background-color: rgba(128,128,128,0.12); padding: 6px 10px; border-radius: 9px; }
     entry#fileLocation:focus { border: 2px solid #db7042; padding: 5px 9px; }
@@ -1174,6 +1175,12 @@ impl FileChooser {
         let name_label = Label::new("Name:");
         let new_folder = FolderControls::new()?;
         let search_entry = Entry::new("")?;
+        search_entry.widget().set_name(Some("fileSearch"))?;
+        // Type-to-search focuses the entry from the chooser's capture handler,
+        // before an event has passed through the entry's timing controller.
+        if let Some(main_loop) = context.default_main_loop() {
+            search_entry.set_cursor_blink_main_loop(Some(main_loop))?;
+        }
         let subtitle_label = Label::new("");
         let view = FileListView::new()?;
         let menu = FileContextMenu::new(&view.tree.widget())?;
@@ -3642,6 +3649,7 @@ impl FileChooser {
             self.0.path.widget(),
             self.0.cancel_location.widget(),
             self.0.search.widget(),
+            &self.0.search_entry.widget(),
             &self.0.location_entry.widget(),
         ] {
             widget

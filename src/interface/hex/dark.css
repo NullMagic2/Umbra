@@ -13,6 +13,7 @@ menuitem { background-color: transparent; color: #eceff4; }
 menu separator { background-color: #434954; }
 menuitem:hover, menuitem:selected { background-color: #3f4550; color: #ffffff; }
 menuitem:disabled { color: #7c8391; }
+#languageChoice check:checked { color: #73baff; }
 #menuBar { background-color: #23262c; border: 0; }
 #thumbScroll, #thumbScroll viewport { background-color: transparent; }
 #thumbName { color: #eceff4; font-size: 12px; }
