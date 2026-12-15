@@ -2912,6 +2912,8 @@ struct ScreenProvider {
 const CONTROL_DEFAULTS: &str = "
     window { background-color: #edeef0; color: #202329; font-size: 14px; }
     window.popup { background-color: transparent; }
+    frame > border { border: 1px solid rgba(128,128,128,0.55); padding: 5px; }
+    frame > border.flat { border: 0; padding: 0; }
     menu { background-color: #ffffff; color: #202329; border: 1px solid #d5d7dc; border-radius: 12px; padding: 6px; }
     menuitem { background-color: transparent; color: #202329; border-radius: 6px; padding: 6px 12px; margin: 1px 0; }
     menuitem:hover, menuitem:selected { background-color: #d8e5f8; color: #202329; }

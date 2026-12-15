@@ -163,3 +163,42 @@ fn button_and_combo_text_center_by_default_and_allow_overrides() {
     combo.set_active(Some(0)).unwrap();
     assert_eq!(cell.get_alignment(), (1.0, 0.5));
 }
+
+#[test]
+fn nested_frame_paints_caption_gap_and_maps_replacement_content() {
+    let win = OffscreenWindow::new().unwrap();
+    let outer = Frame::new(Some("Outer")).unwrap();
+    let card = Frame::new(Some("Card")).unwrap();
+    // Offscreen windows have no screen theme. Supply a visible border so we
+    // can distinguish both strokes from the transparent surface.
+    let css = css::CssProvider::new();
+    css.load_from_data("frame > border { border: 1px solid #777777; padding: 5px; }", 600)
+        .unwrap();
+    for frame in [&outer, &card] {
+        frame.widget().get_style_context().unwrap().add_css_provider(&css, 600);
+    }
+    let first = child();
+    card.set_content(Some(first.clone())).unwrap();
+    outer.set_content(Some(OwnedWidget::new(card.clone()))).unwrap();
+    let body = OwnedWidget::new(outer.clone());
+    body.show_all().unwrap();
+    win.add_child(&body).unwrap();
+    let size = PixelDimensions::new(360, 180).unwrap();
+    win.render_at_size(size).unwrap();
+    assert!(first.widget_state().is_drawable());
+    let image = win.get_pixbuf().unwrap().unwrap();
+    for frame in [&outer, &card] {
+        assert!(frame.widget().get_mapped());
+        assert_eq!(frame.take_class_error(), None);
+        let rect = frame.snapshot().allocation.unwrap().border_box;
+        let x = (rect.x + rect.width / 2) as u32;
+        let y = rect.y as u32;
+        assert_ne!(image.surface().pixel(x, y), image.surface().pixel(x, y + 1));
+    }
+    let replacement = child();
+    card.set_content(Some(replacement.clone())).unwrap();
+    win.render_at_size(size).unwrap();
+    assert!(!first.widget_state().get_mapped());
+    assert!(replacement.widget_state().is_drawable());
+    assert_eq!(card.take_class_error(), None);
+}

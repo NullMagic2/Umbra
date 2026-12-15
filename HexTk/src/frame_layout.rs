@@ -330,7 +330,7 @@ impl FrameLayout {
                 i64::from(border_box.x) + i64::from(extents.left),
                 i64::from(border_box.y) + i64::from(extents.top) + height_extra,
                 gadget_width,
-                gadget_height - height_extra,
+                (gadget_height - height_extra).max(0),
             )?)
         } else {
             None

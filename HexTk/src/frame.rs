@@ -965,8 +965,8 @@ impl Frame {
         }
     }
 
-    /// Draws the solid border with the source label-gap exclusion; a visible Label needs its
-    /// measured ink rectangle from the layout service (no guessed metrics).
+    /// Exclude the allocated title from the border. Callers with exact ink bounds
+    /// can narrow the gap vertically for a text label.
     pub fn draw_border(
         &self,
         context: &crate::widget::WidgetDrawContext,
@@ -994,15 +994,10 @@ impl Frame {
                     .map_err(|_| FrameBorderError::Geometry(FrameLayoutError::NegativeExtent))?;
                 let label_height = u32::try_from(label.height)
                     .map_err(|_| FrameBorderError::Geometry(FrameLayoutError::NegativeExtent))?;
-                let top = i64::from(self.widget().allocation().y);
-                let (y, height) = if child.object.downcast_ref::<Label>().is_some() {
-                    let ink = label_ink.ok_or(FrameBorderError::LabelInkRequired)?;
-                    let offset = (i64::from(label_height) - i64::from(ink.height()))
-                        / i64::from(FRAME_BORDER_EDGES);
-                    (top + offset, ink.height())
-                } else {
-                    (top, label_height)
-                };
+                let height = label_ink
+                    .filter(|_| child.object.downcast_ref::<Label>().is_some())
+                    .map_or(label_height, |ink| ink.height());
+                let y = i64::from(label.y) + (i64::from(label_height) - i64::from(height)) / 2;
                 Some(PixelRect::new(i64::from(label.x), y, label_width, height)?)
             }
             _ => None,
