@@ -580,7 +580,31 @@ impl AgentClient {
             return Err(self.auth_error(body));
         }
         let value = decode_response(self.provider, response)?;
-        Ok(extract_model_infos(&value))
+        let mut models = extract_model_infos(&value);
+        // Single-model llama-server exposes vision support under `/props` -> `modalities.vision`
+        // even when `/v1/models` omits it.
+        if matches!(self.provider, AiProvider::LlamaCpp)
+            && models.iter().any(|m| m.loaded && !m.supports_vision && !m.router_mode)
+        {
+            if let Ok(resp) = self
+                .authorized(self.client.get(self.url("/props")))
+                .timeout(Duration::from_secs(1))
+                .send()
+                && resp.status().is_success()
+                && let Ok(props) = resp.json::<Value>()
+                && props
+                    .pointer("/modalities/vision")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            {
+                for m in &mut models {
+                    if m.loaded {
+                        m.supports_vision = true;
+                    }
+                }
+            }
+        }
+        Ok(models)
     }
 
     /// Loads the selected model on Unsloth Studio, llama.cpp (router mode), or Strata,
@@ -2686,7 +2710,11 @@ fn extract_model_infos(value: &Value) -> Vec<ModelInfo> {
         } else {
             status_str.eq_ignore_ascii_case("loaded") || status_str.eq_ignore_ascii_case("ready")
         };
-        let supports_vision = detect_model_vision(item, id);
+        let combined_id = match model_path.as_deref() {
+            Some(path) if !path.is_empty() => format!("{id} {path}"),
+            _ => id.to_owned(),
+        };
+        let supports_vision = detect_model_vision(item, &combined_id);
         let is_lora_adapter = detect_lora_adapter(item, id, model_path.as_deref());
         let qwen4 = [Some(id), model_path.as_deref(), item["architecture"].as_str(),
                 item.pointer("/meta/architecture").and_then(Value::as_str), item["name"].as_str()]
@@ -2728,11 +2756,20 @@ pub fn detect_lora_adapter(item: &Value, id: &str, model_path: Option<&str>) -> 
 }
 
 pub fn detect_model_vision(item: &Value, id: &str) -> bool {
-    if let Some(v) = item.pointer("/capabilities/vision").and_then(Value::as_bool) {
-        return v;
-    }
-    if let Some(v) = item.pointer("/capabilities/image").and_then(Value::as_bool) {
-        return v;
+    // Explicit boolean declarations from provider metadata take precedence.
+    for pointer in [
+        "/capabilities/vision",
+        "/capabilities/image",
+        "/capabilities/multimodal",
+        "/modalities/vision",
+        "/modalities/image",
+        "/meta/vision",
+        "/meta/has_mmproj",
+        "/architecture/vision",
+    ] {
+        if let Some(v) = item.pointer(pointer).and_then(Value::as_bool) {
+            return v;
+        }
     }
     if let Some(v) = item
         .get("vision")
@@ -2742,37 +2779,115 @@ pub fn detect_model_vision(item: &Value, id: &str) -> bool {
     {
         return v;
     }
-    if let Some(v) = item.pointer("/meta/has_mmproj").and_then(Value::as_bool) {
-        return v;
-    }
     if item
         .get("mmproj")
+        .or_else(|| item.pointer("/meta/mmproj"))
         .and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty())
     {
         return true;
     }
+    // llama.cpp router mode often reports `--mmproj` in `/status/args` or `/args`.
+    for pointer in ["/status/args", "/args"] {
+        if let Some(arr) = item.pointer(pointer).and_then(Value::as_array) {
+            if arr
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|s| s.to_ascii_lowercase().contains("mmproj"))
+            {
+                return true;
+            }
+        }
+    }
+    // OpenRouter / LM Studio string modality (e.g. "text+image->text").
+    for pointer in ["/modality", "/architecture/modality"] {
+        if let Some(s) = item.pointer(pointer).and_then(Value::as_str) {
+            let lower = s.to_ascii_lowercase();
+            if lower.contains("image") || lower.contains("vision") || lower.contains("multimodal") {
+                return true;
+            }
+        }
+    }
+    // Array-form capabilities/modalities/families: positive match returns true,
+    // while absence (e.g. llama.cpp `capabilities: ["completion"]`) falls through
+    // instead of falsely overriding vision-capable models.
     for pointer in [
         "/capabilities",
         "/modalities",
         "/input_modalities",
         "/architecture/input_modalities",
+        "/details/families",
+        "/families",
     ] {
         if let Some(arr) = item.pointer(pointer).and_then(Value::as_array) {
             let has_image = arr.iter().filter_map(Value::as_str).any(|s| {
                 let s = s.to_ascii_lowercase();
-                s.contains("image") || s.contains("vision") || s.contains("multimodal")
+                s.contains("image")
+                    || s.contains("vision")
+                    || s.contains("multimodal")
+                    || s == "clip"
+                    || s == "mllama"
             });
-            return has_image;
+            if has_image {
+                return true;
+            }
         }
     }
 
     let lower = id.to_ascii_lowercase();
     const VISION_HINTS: &[&str] = &[
-        "-vl", "_vl", "vl-", "vl_", "vision", "llava", "pixtral", "minicpm-v", "internvl",
-        "molmo", "idefics", "paligemma", "gemma-3", "gemma3", "gemma-4", "gemma4", "qwen3.5",
-        "qwen2.5-vl", "qwen3-vl", "qwen-vl", "llama-3.2-11b", "llama-3.2-90b", "llama-4",
-        "mistral-small-3.1", "gpt-4o", "gpt-4-vision", "claude-3", "gemini", "mmproj", "omni",
+        "-vl",
+        "_vl",
+        "vl-",
+        "vl_",
+        "vlm",
+        "vision",
+        "llava",
+        "pixtral",
+        "minicpm-v",
+        "internvl",
+        "molmo",
+        "idefics",
+        "paligemma",
+        "gemma-3",
+        "gemma3",
+        "gemma-4",
+        "gemma4",
+        "qwen3.5",
+        "qwen3.6",
+        "qwen4",
+        "qwen-4",
+        "qwen2-vl",
+        "qwen2.5-vl",
+        "qwen3-vl",
+        "qwen-vl",
+        "llama-3.2",
+        "llama-4",
+        "mistral-small-3",
+        "gpt-4o",
+        "gpt-4.1",
+        "gpt-4-vision",
+        "gpt-5",
+        "o3",
+        "o4",
+        "claude-3",
+        "claude-4",
+        "claude-sonnet",
+        "claude-opus",
+        "claude-haiku",
+        "gemini",
+        "glm-4v",
+        "glm-4.5v",
+        "glm-4.6v",
+        "kimi",
+        "phi-3.5-vision",
+        "phi-4-multimodal",
+        "smolvlm",
+        "cogvlm",
+        "aya-vision",
+        "granite-vision",
+        "mmproj",
+        "omni",
     ];
     VISION_HINTS.iter().any(|hint| lower.contains(hint))
 }
@@ -3190,7 +3305,21 @@ mod tests {
     fn detect_model_vision_respects_metadata_and_id_hints() {
         assert!(detect_model_vision(&json!({"capabilities": {"vision": true}}), "custom-model"));
         assert!(!detect_model_vision(&json!({"capabilities": {"vision": false}}), "qwen3-vl"));
+        assert!(detect_model_vision(&json!({"modalities": {"vision": true}}), "custom-model"));
+        assert!(detect_model_vision(
+            &json!({"capabilities": ["completion", "tools"]}),
+            "gemma-4-27b"
+        ));
+        assert!(detect_model_vision(
+            &json!({"status": {"args": ["--mmproj", "mmproj-f16.gguf"]}}),
+            "custom-local"
+        ));
+        assert!(detect_model_vision(
+            &json!({"architecture": {"modality": "text+image->text"}}),
+            "custom-router"
+        ));
         assert!(detect_model_vision(&json!({}), "gemma-4-27b"));
+        assert!(detect_model_vision(&json!({}), "qwen3.5-27b"));
         assert!(!detect_model_vision(&json!({}), "qwen2.5-coder-7b"));
     }
 

@@ -219,6 +219,10 @@ impl ButtonBoxClass {
 }
 
 impl WidgetClass for ButtonBoxClass {
+    fn can_draw_directly(&self) -> bool {
+        true
+    }
+
     fn draw_checked(&self, draw: &crate::widget::WidgetDraw) -> Result<bool, WidgetClassError> {
         draw_css_box(&draw.widget, &draw.context, draw.widget.allocation())?;
         crate::container::draw_container_children(draw)

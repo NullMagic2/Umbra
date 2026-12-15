@@ -89,7 +89,7 @@ const VK_STYPE_RENDER_PASS_CREATE_INFO: u32 = 38;
 const VK_STYPE_RENDER_PASS_BEGIN_INFO: u32 = 43;
 const VK_STYPE_MEMORY_ALLOCATE_INFO: u32 = 5;
 
-const GLYPH_ATLAS_DIM: u32 = 1024;
+const GLYPH_ATLAS_DIM: u32 = 2048;
 const IMAGE_ATLAS_DIM: u32 = 2048;
 
 #[repr(C)]
@@ -1260,6 +1260,14 @@ impl Vulkan2dState {
             .ok_or_else(|| GpuError("Vulkan 2D pipeline unavailable".into()))?;
         let res = (|| -> Result<(), GpuError> {
             state.ensure_framebuffer(win.device, win.rgba_image, w, h)?;
+
+            // Reset glyph atlas between frames (never mid-frame) if it is nearly full.
+            if state.glyph_cursor_y > GLYPH_ATLAS_DIM * 3 / 4 {
+                state.glyph_slots.clear();
+                state.glyph_cursor_x = 1;
+                state.glyph_cursor_y = 1;
+                state.glyph_row_h = 0;
+            }
 
             // Collect glyph uploads (only cache misses) and per-frame ImageQuad uploads.
             let mut staging_bytes: usize = 0;

@@ -142,6 +142,10 @@ impl AlignmentClass {
 }
 
 impl WidgetClass for AlignmentClass {
+    fn can_draw_directly(&self) -> bool {
+        true
+    }
+
     fn map<'a>(&'a self, widget: &'a WidgetState) -> crate::widget::WidgetNativeClassFuture<'a> {
         Box::pin(widget.map_container_default())
     }

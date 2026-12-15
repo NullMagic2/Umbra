@@ -99,10 +99,11 @@ struct Ui {
     caret: Option<(usize, usize)>,
     provider: Label,
     image_status: Label,
+    thumb_row: WidgetBox,
     attach: Button,
     remove_images: Button,
     autoscroll: tk::CheckButton,
-    _dividers: [tk::gesture::GestureDrag; 2],
+    _dividers: [tk::gesture::GestureDrag; 3],
     _gutter_scroll: tk::event_controller::EventControllerScroll,
     history: HashMap<u64, editor::Undo>,
     tab_cache: HashMap<u64, editor::CachedTab>,
@@ -491,12 +492,36 @@ impl Ui {
         transcript.set_cursor_visible(false)?;
         markdown::init(&transcript)?;
         transcript.get_buffer().set_text("Agent ready.")?;
-        add(&panel, scrolled(transcript.clone())?, true)?;
+        let transcript_scroll = scrolled(transcript.clone())?;
+        add(&panel, transcript_scroll.clone(), true)?;
+
+        // Horizontal drag divider to resize the AI transcript vs. user prompt area.
+        const HGRIP: i32 = 8;
+        const MIN_PROMPT_H: i32 = 34;
+        const MIN_TRANSCRIPT_H: i32 = 96;
+        let hgrip = Button::new("");
+        hgrip.set_focus_on_click(false)?;
+        hgrip.widget().set_name(Some("hdivider"))?;
+        hgrip.widget().set_size_request(-1, HGRIP)?;
+        hgrip
+            .widget()
+            .set_tooltip_text(Some("Drag to resize AI transcript and prompt"))?;
+        panel::resize_cursor_named(&hgrip, "row-resize", runtime.context())?;
+        add(&panel, hgrip.clone(), false)?;
+
         let image_status = label(&panel, "", false)?;
         image_status.widget().set_name(Some("images"))?;
+        image_status.set_ellipsize(tk::TextEllipsizeMode::End)?;
+        image_status.set_width_chars(1)?;
+
+        let thumb_row = WidgetBox::new(BoxOrientation::Horizontal, 6);
+        thumb_row.widget().set_no_show_all(true)?;
+        add(&panel, thumb_row.clone(), false)?;
+        thumb_row.widget().hide()?;
+
         let controls = WidgetBox::new(BoxOrientation::Horizontal, 4);
         let prompt_box = WidgetBox::new(BoxOrientation::Horizontal, 0);
-        prompt_box.widget().set_size_request(-1, 34)?;
+        prompt_box.widget().set_size_request(-1, MIN_PROMPT_H)?;
         prompt_box.widget().set_margin_right(2)?;
         panel::frame(&prompt_box.widget(), panel::Frame::Prompt)?;
         let prompt = text_view(&clipboard, false, true)?;
@@ -512,7 +537,44 @@ impl Ui {
             })?;
         prompt.set_left_margin(2)?;
         add(&prompt_box, prompt_scroll, true)?;
-        add(&controls, prompt_box, true)?;
+        add(&controls, prompt_box.clone(), true)?;
+
+        let hdivider = {
+            let drag = tk::gesture::GestureDrag::new(&hgrip.widget())?;
+            drag.controller()
+                .set_propagation_phase(tk::event_controller::PropagationPhase::Capture)?;
+            let gesture = drag.downgrade();
+            let pointer_y = move || {
+                let g = gesture.upgrade()?;
+                let event = g.get_last_event(g.get_current_sequence())?;
+                Some(event.get_root_coords()?.y.round() as i32)
+            };
+            let target = prompt_box.widget().downgrade();
+            let top_pane = transcript_scroll.widget().downgrade();
+            let start = Rc::new(Cell::new((0i32, MIN_PROMPT_H, 420i32)));
+            let begin = start.clone();
+            let initial = target.clone();
+            let press = pointer_y.clone();
+            drag.connect_drag_begin(move |_| {
+                if let (Some(y), Some(prompt_w), Some(top_w)) =
+                    (press(), initial.upgrade(), top_pane.upgrade())
+                {
+                    let h = prompt_w.allocation().height.max(MIN_PROMPT_H);
+                    let max_h = (h + top_w.allocation().height - MIN_TRANSCRIPT_H)
+                        .clamp(MIN_PROMPT_H, 480);
+                    begin.set((y, h, max_h));
+                }
+            });
+            drag.connect_drag_update(move |_| {
+                if let (Some(y), Some(prompt_w)) = (pointer_y(), target.upgrade()) {
+                    let (origin_y, height, max_h) = start.get();
+                    // Dragging upward (smaller y) grows the prompt; dragging downward shrinks it.
+                    let next = (height + (origin_y - y)).clamp(MIN_PROMPT_H, max_h);
+                    let _ = prompt_w.set_size_request(-1, next);
+                }
+            });
+            drag
+        };
         let attach = control(
             action(&controls, "▧", &tx, Ui::attach_image_action)?,
             "icon",
@@ -623,10 +685,11 @@ impl Ui {
             caret: None,
             provider,
             image_status,
+            thumb_row,
             attach,
             remove_images,
             autoscroll,
-            _dividers: [left, right],
+            _dividers: [left, right, hdivider],
             _gutter_scroll: gutter_scroll,
             sidebar,
             expanded: Default::default(),

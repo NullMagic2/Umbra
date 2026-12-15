@@ -448,6 +448,10 @@ impl PopoverWidgetClass {
 }
 
 impl WidgetClass for PopoverWidgetClass {
+    fn can_draw_directly(&self) -> bool {
+        true
+    }
+
     fn realize(&self, widget: &WidgetState) -> Result<(), crate::widget::WidgetNativeError> {
         crate::container::realize_own_window(widget, POPOVER_WINDOW_EVENTS).map(drop)
     }

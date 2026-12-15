@@ -1852,6 +1852,10 @@ impl AcceleratorLabelWidthClass {
 }
 
 impl WidgetClass for AcceleratorLabelWidthClass {
+    fn can_draw_directly(&self) -> bool {
+        self.parent.can_draw_directly()
+    }
+
     fn map<'a>(&'a self, widget: &'a WidgetState) -> crate::widget::WidgetNativeClassFuture<'a> {
         self.parent.map(widget)
     }

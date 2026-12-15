@@ -47,6 +47,10 @@ scrollbar.vertical slider { min-height: 20px; }
 scrollbar.horizontal slider { min-width: 20px; }
 scrollbar:hover slider { background-color: #687789; }
 #divider { background-color: #c7c7c7; border: 2px solid #edeef0; padding: 0; border-radius: 0; min-width: 4px; }
+#hdivider { background-color: #c7c7c7; border: 2px solid #edeef0; padding: 0; border-radius: 0; min-height: 4px; }
+#hdivider:hover { background-color: #82a6d8; }
+#thumb { background-color: #ffffff; border: 1px solid #c8c8c8; border-radius: 4px; padding: 2px; }
+#thumb:hover { border-color: #d83b01; background-color: #fff0ec; }
 #menuBar { background-color: #f6f6f7; border-bottom: 1px solid #dcdee2; padding: 0 6px; }
 #menuTitle { background-color: transparent; color: #2e3436; border: 0; border-radius: 6px; padding: 5px 10px; margin: 0 1px; }
 #menuTitle:hover { background-color: #e5f1fb; color: #1e2226; }

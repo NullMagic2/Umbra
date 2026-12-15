@@ -104,35 +104,71 @@ pub(super) fn frame(widget: &WidgetState, style: Frame) -> Result {
             }
             return false;
         }
+        let dark = draw
+            .widget
+            .get_style_context()
+            .ok()
+            .and_then(|ctx| ctx.capture().ok())
+            .is_some_and(|cap| {
+                let c = cap.computed().color.to_pixel();
+                (u16::from(c.red) + u16::from(c.green) + u16::from(c.blue)) > 384
+            });
         let border = if matches!(style, Frame::Prompt) {
             if state.contains(State::FOCUSED) {
                 Pixel::new(0, 120, 212, 255)
+            } else if dark {
+                Pixel::new(76, 83, 97, 255)
             } else {
                 Pixel::new(198, 198, 198, 255)
             }
         } else if state.contains(State::ACTIVE) {
-            Pixel::new(0, 90, 158, 255)
+            if dark {
+                Pixel::new(56, 168, 232, 255)
+            } else {
+                Pixel::new(0, 90, 158, 255)
+            }
         } else if state.contains(State::PRELIGHT) || state.contains(State::FOCUSED) {
-            Pixel::new(0, 120, 212, 255)
+            if dark {
+                Pixel::new(76, 194, 255, 255)
+            } else {
+                Pixel::new(0, 120, 212, 255)
+            }
+        } else if dark {
+            Pixel::new(76, 83, 97, 255)
         } else {
             Pixel::new(198, 198, 198, 255)
         };
         let face = if matches!(style, Frame::Prompt) {
             Pixel::new(32, 36, 42, 255)
         } else if state.contains(State::ACTIVE) {
-            Pixel::new(204, 228, 247, 255)
+            if dark {
+                Pixel::new(31, 54, 80, 255)
+            } else {
+                Pixel::new(204, 228, 247, 255)
+            }
         } else if state.contains(State::PRELIGHT) {
-            Pixel::new(229, 241, 251, 255)
+            if dark {
+                Pixel::new(41, 67, 96, 255)
+            } else {
+                Pixel::new(229, 241, 251, 255)
+            }
+        } else if dark {
+            Pixel::new(52, 57, 66, 255)
         } else {
             Pixel::new(255, 255, 255, 255)
         };
         rounded_framed(draw, a, 6, border, face);
         if matches!(style, Frame::Choice) {
+            let arrow = if dark {
+                Pixel::new(210, 216, 226, 255)
+            } else {
+                Pixel::new(66, 66, 66, 255)
+            };
             for dx in -4i32..=4 {
                 let x = a.x + a.width - 16 + dx;
                 let y = a.y + a.height / 2 + 2 - dx.abs();
                 if let Ok(p) = PixelRect::new(x.into(), y.into(), 1, 1) {
-                    let _ = draw.context.fill(p, Pixel::new(66, 66, 66, 255));
+                    let _ = draw.context.fill(p, arrow);
                 }
             }
         }
@@ -201,6 +237,14 @@ pub(super) fn choice(
 }
 
 pub(super) fn resize_cursor(grip: &Button, context: tk::context::MainContext) -> Result {
+    resize_cursor_named(grip, "col-resize", context)
+}
+
+pub(super) fn resize_cursor_named(
+    grip: &Button,
+    cursor_name: &'static str,
+    context: tk::context::MainContext,
+) -> Result {
     let button = grip.downgrade();
     grip.widget().connect_mapping_changed(move |state| {
         if !state.current {
@@ -212,7 +256,7 @@ pub(super) fn resize_cursor(grip: &Button, context: tk::context::MainContext) ->
         context.spawn_local(async move {
             if let Ok(cursor) = tk::gdk_desktop::GdkCursor::new_from_name(
                 &window.get_display(),
-                "col-resize",
+                cursor_name,
                 &Default::default(),
             ) {
                 let _ = window.set_cursor(Some(&cursor)).await;

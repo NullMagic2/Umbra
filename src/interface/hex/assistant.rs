@@ -68,8 +68,113 @@ fn decode_file_uri(raw: &str) -> Option<PathBuf> {
     Some(PathBuf::from(decoded))
 }
 
+fn image_from_raw_bytes(label: &str, bytes: &[u8]) -> Option<ImageAttachment> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let decoded = image::load_from_memory(bytes).ok()?;
+    let rgba = decoded.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if let Ok(fmt) = image::guess_format(bytes)
+        && matches!(
+            fmt,
+            image::ImageFormat::Png
+                | image::ImageFormat::Jpeg
+                | image::ImageFormat::WebP
+                | image::ImageFormat::Gif
+                | image::ImageFormat::Bmp
+        )
+        && bytes.len() <= 12 * 1024 * 1024
+        && w <= 1600
+    {
+        if let Ok(att) = ImageAttachment::from_bytes(label, fmt.to_mime_type(), bytes) {
+            return Some(att);
+        }
+    }
+    ImageAttachment::from_rgba(label, rgba.as_raw(), w, h).ok()
+}
+
+fn read_cli_clipboard_images() -> Vec<ImageAttachment> {
+    let mut images = Vec::new();
+    let mimes = [
+        ("image/png", "clipboard.png"),
+        ("image/jpeg", "clipboard.jpg"),
+        ("image/webp", "clipboard.webp"),
+        ("image/bmp", "clipboard.bmp"),
+        ("image/gif", "clipboard.gif"),
+    ];
+    if std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && let Ok(out) = std::process::Command::new("wl-paste")
+            .arg("--list-types")
+            .output()
+        && out.status.success()
+    {
+        let types = String::from_utf8_lossy(&out.stdout);
+        for (mime, label) in mimes {
+            if types.lines().any(|t| t.trim().eq_ignore_ascii_case(mime))
+                && let Ok(img) = std::process::Command::new("wl-paste")
+                    .args(["--no-newline", "--type", mime])
+                    .output()
+                && img.status.success()
+                && let Some(att) = image_from_raw_bytes(label, &img.stdout)
+            {
+                images.push(att);
+                return images;
+            }
+        }
+        if types.lines().any(|t| t.trim() == "text/uri-list")
+            && let Ok(uri_out) = std::process::Command::new("wl-paste")
+                .args(["--no-newline", "--type", "text/uri-list"])
+                .output()
+            && uri_out.status.success()
+        {
+            for line in String::from_utf8_lossy(&uri_out.stdout).lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let path = decode_file_uri(line).unwrap_or_else(|| PathBuf::from(line));
+                if path.is_file()
+                    && tools::is_image_path(&path)
+                    && let Ok(att) = ImageAttachment::from_file(&path)
+                {
+                    images.push(att);
+                }
+            }
+            if !images.is_empty() {
+                return images;
+            }
+        }
+    }
+    if std::env::var_os("DISPLAY").is_some()
+        && let Ok(out) = std::process::Command::new("xclip")
+            .args(["-selection", "clipboard", "-t", "TARGETS", "-o"])
+            .output()
+        && out.status.success()
+    {
+        let types = String::from_utf8_lossy(&out.stdout);
+        for (mime, label) in mimes {
+            if types.lines().any(|t| t.trim().eq_ignore_ascii_case(mime))
+                && let Ok(img) = std::process::Command::new("xclip")
+                    .args(["-selection", "clipboard", "-t", mime, "-o"])
+                    .output()
+                && img.status.success()
+                && let Some(att) = image_from_raw_bytes(label, &img.stdout)
+            {
+                images.push(att);
+                return images;
+            }
+        }
+    }
+    images
+}
+
 pub(super) fn read_clipboard_images(clipboard: &tk::Clipboard) -> Vec<ImageAttachment> {
     let mut images = Vec::new();
+    // 1. Native HexTk PNG clipboard image.
     if clipboard.wait_is_image_available().unwrap_or(false)
         && let Ok(Some(pixels)) = clipboard.wait_for_image()
     {
@@ -88,6 +193,48 @@ pub(super) fn read_clipboard_images(clipboard: &tk::Clipboard) -> Vec<ImageAttac
             }
         }
     }
+    // 2. Non-PNG / raw image MIME targets (JPEG, WebP, BMP, GIF, PNG) advertised on clipboard.
+    if let Ok(targets) = clipboard.wait_for_targets() {
+        for (mime, label) in [
+            ("image/png", "clipboard.png"),
+            ("image/jpeg", "clipboard.jpg"),
+            ("image/webp", "clipboard.webp"),
+            ("image/bmp", "clipboard.bmp"),
+            ("image/gif", "clipboard.gif"),
+        ] {
+            if targets.iter().any(|t| t.name().eq_ignore_ascii_case(mime))
+                && let Ok(target) = tk::selection_data::SelectionTarget::new(mime)
+                && let Ok(data) = clipboard.wait_for_contents(target)
+                && let Some(raw) = data.data()
+                && let Some(att) = image_from_raw_bytes(label, raw)
+            {
+                images.push(att);
+                return images;
+            }
+        }
+        // GNOME Files / Nautilus / Thunar copied files (`x-special/gnome-copied-files`).
+        if targets
+            .iter()
+            .any(|t| t.name() == "x-special/gnome-copied-files")
+            && let Ok(target) = tk::selection_data::SelectionTarget::new("x-special/gnome-copied-files")
+            && let Ok(data) = clipboard.wait_for_contents(target)
+            && let Some(raw) = data.data()
+        {
+            for line in String::from_utf8_lossy(raw).lines().skip(1) {
+                let path = decode_file_uri(line).unwrap_or_else(|| PathBuf::from(line.trim()));
+                if path.is_file()
+                    && tools::is_image_path(&path)
+                    && let Ok(att) = ImageAttachment::from_file(&path)
+                {
+                    images.push(att);
+                }
+            }
+            if !images.is_empty() {
+                return images;
+            }
+        }
+    }
+    // 3. Standard `text/uri-list` copied image files.
     if clipboard.wait_is_uris_available().unwrap_or(false)
         && let Ok(Some(uris)) = clipboard.wait_for_uris()
     {
@@ -104,6 +251,7 @@ pub(super) fn read_clipboard_images(clipboard: &tk::Clipboard) -> Vec<ImageAttac
             return images;
         }
     }
+    // 4. Plain-text single-line path or file:// URI to an image file.
     if let Ok(Some(text)) = clipboard.wait_for_text() {
         let trimmed = text.trim();
         if !trimmed.is_empty() && !trimmed.contains('\n') && trimmed.len() <= 2048 {
@@ -114,10 +262,35 @@ pub(super) fn read_clipboard_images(clipboard: &tk::Clipboard) -> Vec<ImageAttac
                 && let Ok(att) = ImageAttachment::from_file(&path)
             {
                 images.push(att);
+                return images;
             }
         }
     }
-    images
+    // 5. Wayland / X11 CLI clipboard fallback (bridges native Wayland screenshot/browser copies).
+    read_cli_clipboard_images()
+}
+
+fn thumbnail_image_pixels(data_url: &str, max_side: u32) -> Option<Arc<tk::image::ImagePixels>> {
+    use base64::prelude::{BASE64_STANDARD, Engine};
+    let (_, b64) = data_url.split_once(";base64,")?;
+    let bytes = BASE64_STANDARD.decode(b64).ok()?;
+    let img = image::load_from_memory(&bytes).ok()?;
+    let thumb = img.thumbnail(max_side.max(16), max_side.max(16)).to_rgba8();
+    let (w, h) = thumb.dimensions();
+    let dims = tk::geometry::PixelDimensions::new(w.max(1), h.max(1)).ok()?;
+    let mut surface =
+        tk::surface::CpuSurface::new(dims, tk::surface::RgbaPixel::TRANSPARENT).ok()?;
+    for (x, y, px) in thumb.enumerate_pixels() {
+        let _ = surface.set_pixel(
+            x,
+            y,
+            tk::surface::RgbaPixel::new(px[0], px[1], px[2], px[3]),
+        );
+    }
+    Some(Arc::new(tk::image::ImagePixels::new(
+        surface,
+        tk::color::RgbProfile::Srgb,
+    )))
 }
 
 impl Ui {
@@ -134,29 +307,66 @@ impl Ui {
         let key = self.model.settings.active_model_key()?;
         self.models.iter().find(|m| m.id == key)
     }
-    pub(super) fn attach_pasted_images(&mut self, images: Vec<ImageAttachment>) -> Result {
-        if images.is_empty() {
+    fn selected_model_supports_vision(&self) -> bool {
+        if let Some(m) = self.selected_model() {
+            return m.supports_vision;
+        }
+        self.model
+            .settings
+            .active_model_key()
+            .is_some_and(|key| agent::detect_model_vision(&json!({}), key))
+    }
+    fn rebuild_thumbnails(&self) -> Result {
+        editor::clear(&self.thumb_row)?;
+        if self.images.is_empty() {
+            self.thumb_row.widget().hide()?;
             return Ok(());
         }
-        let vision = self.selected_model().is_some_and(|m| m.supports_vision);
-        if !vision {
-            self.status("Select a vision-capable model to attach images.");
+        for (idx, att) in self.images.iter().enumerate() {
+            let b = Button::new("");
+            b.widget().set_name(Some("thumb"))?;
+            b.widget()
+                .set_tooltip_text(Some(&format!("Click to remove: {}", att.label)))?;
+            if let Some(pixels) = thumbnail_image_pixels(&att.data_url, 40) {
+                let dims = pixels.dimensions();
+                b.set_label_option(None)?;
+                b.set_always_show_image(true)?;
+                b.set_image(Some(&tk::image::Image::new_from_pixels(pixels)))?;
+                b.widget()
+                    .set_size_request((dims.width() as i32 + 6).max(32), (dims.height() as i32 + 6).max(32))?;
+            } else {
+                b.set_label(&editor::short(&att.label, 12))?;
+                b.widget().set_size_request(44, 32)?;
+            }
+            let tx = self.tx.clone();
+            b.connect_clicked(move |_| {
+                let _ = tx.send(Box::new(move |ui| {
+                    if idx < ui.images.len() {
+                        let removed = ui.images.remove(idx);
+                        ui.update_model()?;
+                        ui.status(&format!("Removed image: {}", removed.label));
+                    }
+                    Ok(())
+                }));
+            })?;
+            add(&self.thumb_row, b, false)?;
+        }
+        self.thumb_row.widget().show_all()?;
+        Ok(())
+    }
+    pub(super) fn attach_pasted_images(&mut self, images: Vec<ImageAttachment>) -> Result {
+        if images.is_empty() {
             return Ok(());
         }
         let labels: Vec<String> = images.iter().map(|img| img.label.clone()).collect();
         self.images.extend(images);
         self.update_model()?;
-        self.status(&format!("Pasted image: {}", labels.join(", ")));
+        self.status(&format!("Attached image: {}", labels.join(", ")));
         Ok(())
     }
     pub(super) fn attach_image_action(&mut self) -> Result {
-        let has_clip = self
-            .clipboard
-            .clipboard
-            .wait_is_image_available()
-            .unwrap_or(false)
-            || !read_clipboard_images(&self.clipboard.clipboard).is_empty();
-        if has_clip {
+        let clip_images = read_clipboard_images(&self.clipboard.clipboard);
+        if !clip_images.is_empty() {
             self.dropdown(
                 self.attach.clone(),
                 vec![
@@ -197,9 +407,12 @@ impl Ui {
                 label.set_width_chars(1)?;
             }
         }
-        let vision = self.selected_model().is_some_and(|m| m.supports_vision);
+        let vision = self.selected_model_supports_vision();
+        let has_model = s.active_model_key().is_some();
+        // Never lock out image attachments when a model is active; some providers
+        // omit vision metadata from `/v1/models` even for multimodal models.
         for (button, enabled) in [
-            (&self.attach, vision),
+            (&self.attach, has_model || !self.images.is_empty()),
             (&self.remove_images, !self.images.is_empty()),
         ] {
             button.widget().set_sensitive(enabled)?;
@@ -214,11 +427,12 @@ impl Ui {
             format!("Attached ({}): {}", self.images.len(), names.join(", "))
         } else if vision {
             "Images: ready (click image icon or Ctrl+V to paste)".to_owned()
-        } else if s.active_model_key().is_none() {
+        } else if !has_model {
             "Images: no model selected".to_owned()
         } else {
-            "Images: unavailable (model does not support vision)".to_owned()
+            "Images: click image icon or Ctrl+V to attach".to_owned()
         })?;
+        self.rebuild_thumbnails()?;
         Ok(())
     }
     pub(super) fn clear_conversation(&mut self) -> Result {
@@ -379,18 +593,20 @@ impl Ui {
     }
 
     pub(super) fn send(&mut self) -> Result {
-        let prompt = self.prompt.get_buffer().text();
-        if prompt.trim().is_empty() {
+        let raw_prompt = self.prompt.get_buffer().text();
+        if raw_prompt.trim().is_empty() && self.images.is_empty() {
             return Ok(());
         }
+        let prompt = if raw_prompt.trim().is_empty() {
+            "Please inspect the attached image(s).".to_owned()
+        } else {
+            raw_prompt
+        };
         if self.model.settings.active_model_key().is_none() {
             return self.settings();
         }
         let info = self.selected_model().cloned();
-        let vision = info.as_ref().is_some_and(|m| m.supports_vision);
-        if !vision && !self.images.is_empty() {
-            return Err("Select a vision model before sending images.".into());
-        }
+        let vision = self.selected_model_supports_vision() || !self.images.is_empty();
         if self.cancel.is_some() && self.queue.is_none() {
             return Err("Wait for the selection action to finish or cancel it first.".into());
         }

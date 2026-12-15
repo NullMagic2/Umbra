@@ -3206,6 +3206,10 @@ impl ImageWidgetClass {
 }
 
 impl WidgetClass for ImageWidgetClass {
+    fn can_draw_directly(&self) -> bool {
+        true
+    }
+
     fn get_preferred_width(&self, _widget: &WidgetState) -> crate::widget_layout::WidgetAxisSize {
         self.request(true)
     }

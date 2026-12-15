@@ -680,6 +680,10 @@ impl OverlayWidgetClass {
 }
 
 impl WidgetClass for OverlayWidgetClass {
+    fn can_draw_directly(&self) -> bool {
+        true
+    }
+
     fn raster_child_window_origin(
         &self,
         _widget: &WidgetState,

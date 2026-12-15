@@ -640,4 +640,129 @@ mod tests {
                 <= alloc_h
         );
     }
+
+    #[test]
+    fn button_with_image_and_custom_frame_renders_icon_and_label() {
+        use crate::image::{Image, ImagePixels};
+        use crate::surface::CpuSurface;
+        use std::sync::Arc;
+
+        let env = WindowEnvironment::new();
+        let provider = CssProvider::new();
+        provider
+            .load_from_data(
+                "window { background-color: #edeef0; color: #202329; font-size: 14px; }
+                 button { color: #202329; background-color: #ffffff; border: 1px solid #c8c8c8; border-radius: 6px; padding: 6px 10px; }
+                 #choice, #icon, #compact, #clear { background-color: transparent; border: 0; padding: 0; }
+                 #compact { padding: 0 1px; }
+                 #images { font-size: 13.25px; }",
+                600,
+            )
+            .unwrap();
+        let win = OffscreenWindow::with_environment(&env).unwrap();
+        let sheet = provider.stylesheet();
+        win.window().widget().get_style_context().unwrap().add_provider(sheet.clone());
+
+        let panel = WidgetBox::new(BoxOrientation::Vertical, 6);
+        let image_status = Label::new("");
+        image_status.set_xalign(0.0).unwrap();
+        image_status.widget().set_name(Some("images")).unwrap();
+        image_status.widget().get_style_context().unwrap().add_provider(sheet.clone());
+        panel.pack_start(OwnedWidget::new(image_status.clone()), false, true, 0).unwrap();
+
+        let row = WidgetBox::new(BoxOrientation::Horizontal, 4);
+        let btn_icon = Button::new("▧");
+        let btn_send = Button::new("Send");
+        let btn_cancel = Button::new("Cancel");
+        row.pack_start(OwnedWidget::new(btn_icon.clone()), false, true, 0).unwrap();
+        row.pack_start(OwnedWidget::new(btn_send.clone()), false, true, 0).unwrap();
+        row.pack_start(OwnedWidget::new(btn_cancel.clone()), false, true, 0).unwrap();
+        panel.pack_start(OwnedWidget::new(row), false, true, 0).unwrap();
+
+        let load_svg = |icon: &str| {
+            let path = format!("/usr/share/icons/Yaru/scalable/actions/{icon}-symbolic.svg");
+            let bytes = std::fs::read(&path);
+            let parsed = bytes.as_ref().ok().and_then(|b| crate::svg::SvgDocument::parse(b).ok());
+            let rendered = parsed.as_ref().and_then(|svg| {
+                svg.render(16, 16, Some(&crate::svg::SvgSymbolicPalette {
+                    foreground: [0.05, 0.52, 0.32, 1.0],
+                    success: [0.05, 0.52, 0.32, 1.0],
+                    warning: [0.05, 0.52, 0.32, 1.0],
+                    error: [0.05, 0.52, 0.32, 1.0],
+                })).ok()
+            });
+            rendered
+        };
+
+        for (b, name, width, icon) in [
+            (&btn_icon, "icon", 30, "insert-image"),
+            (&btn_send, "compact", 75, "mail-send"),
+            (&btn_cancel, "compact", 84, "process-stop"),
+        ] {
+            let w = b.widget();
+            w.set_name(Some(name)).unwrap();
+            w.get_style_context().unwrap().add_provider(sheet.clone());
+            w.set_alignment(crate::widget_layout::WidgetLayoutAxis::Vertical, crate::widget_layout::WidgetAlignment::Center).unwrap();
+            w.set_size_request(width, 26).unwrap();
+            w.connect_draw(|draw| {
+                let a = draw.widget.allocation();
+                if let Ok(rect) = PixelRect::new(a.x.into(), a.y.into(), a.width as u32, a.height as u32) {
+                    let _ = draw.context.fill_rounded_box(
+                        rect,
+                        6.0,
+                        RgbaPixel::new(255, 255, 255, 255),
+                        1,
+                        RgbaPixel::new(198, 198, 198, 255),
+                    );
+                }
+                false
+            }).unwrap();
+            if let Some(pixels) = load_svg(icon) {
+                if name == "icon" {
+                    b.set_label_option(None).unwrap();
+                } else {
+                    b.set_image_spacing(5).unwrap();
+                }
+                b.set_always_show_image(true).unwrap();
+                b.set_image(Some(&Image::new_from_pixels(Arc::new(pixels)))).unwrap();
+            } else {
+                let surf = CpuSurface::new(PixelDimensions::new(16, 16).unwrap(), RgbaPixel::new(12, 132, 82, 255)).unwrap();
+                b.set_always_show_image(true).unwrap();
+                b.set_image(Some(&Image::new_from_pixels(Arc::new(ImagePixels::new(surf, crate::color::RgbProfile::Srgb))))).unwrap();
+            }
+        }
+
+        image_status.set_text("Images: ready (click image icon or Ctrl+V to paste)").unwrap();
+        panel.widget().show_all().unwrap();
+        win.add_child(&OwnedWidget::new(panel)).unwrap();
+        let dims = PixelDimensions::new(500, 120).unwrap();
+        win.render_at_size(dims).unwrap();
+
+        let target = Rc::new(RefCell::new(
+            CpuSurface::new(dims, RgbaPixel::new(237, 238, 240, 255)).unwrap(),
+        ));
+        let list = Rc::new(RefCell::new(GpuDrawList::new(500, 120, dims.bounds())));
+        let ctx = WidgetDrawContext::new(target, dims.bounds())
+            .with_direct_surface(true)
+            .with_gpu_list(list.clone());
+        win.window().widget().draw(&ctx).unwrap();
+
+        let ops = &list.borrow().ops;
+        let rounded = ops.iter().filter(|op| matches!(op, GpuDrawOp::RoundedBox { .. })).count();
+        let glyphs = ops.iter().filter(|op| matches!(op, GpuDrawOp::GlyphQuad { .. })).count();
+        let images = ops.iter().filter(|op| matches!(op, GpuDrawOp::ImageQuad { .. })).count();
+        for op in ops {
+            if let GpuDrawOp::ImageQuad { src_w, src_h, pixels, .. } = op {
+                assert!(
+                    *src_w <= 16 && *src_h <= 16,
+                    "icon buttons must draw directly on GPU (16x16 icon only, not {src_w}x{src_h} CPU fallback)"
+                );
+                assert!(pixels.iter().any(|p| p.alpha > 0));
+            }
+        }
+        // image_status (~43 glyphs) + "Send" (4 glyphs) + "Cancel" (6 glyphs) = >= 50 GPU glyphs
+        assert!(rounded >= 3, "custom button frames must emit GPU RoundedBox ops, got {rounded}");
+        assert!(glyphs >= 50, "Send/Cancel/image_status must render direct GPU glyph ops, got {glyphs}");
+        assert_eq!(images, 3, "only the three 16x16 button icons should emit ImageQuad ops, got {images}");
+    }
 }
