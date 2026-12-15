@@ -817,11 +817,7 @@ pub fn run(model: AppModel) -> Result {
         return Err("HexTk requires a Wayland or X11 display".into());
     }
     let display = manager.get_default_display().ok_or("No default display")?;
-    // Use the same retained software renderer on X11 and Wayland. This also
-    // keeps Wayland child updates off the shared GPU swapchain during resize.
-    if std::env::var_os("HEXTK_GPU").is_none() {
-        tk::set_gpu_preference(tk::GpuPreference::Cpu);
-    }
+    // HexTk Auto prefers hardware Vulkan, then OpenGL. Respect HEXTK_GPU overrides.
     let provider = tk::css::CssProvider::new();
     let theme = crate::syntax::SyntaxEngine::theme_for(
         &model.settings,
@@ -853,6 +849,7 @@ pub fn run(model: AppModel) -> Result {
         provider,
     )?;
     let _keys = ui.keys()?;
+    let _toolbar_clicks = ui.toolbar_clicks()?;
     let ml = runtime.main_loop();
     let quit = ml.clone();
     ui.window

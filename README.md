@@ -4,7 +4,7 @@ Umbra is a native code editor written entirely in Rust, built as a lighter alter
 
 ## Linux desktop
 
-The Linux build uses the bundled HexTk library. It runs on native Wayland, X11 and XWayland and needs no separate HexTk, GTK or wxWidgets installation. Windows still uses wxDragon.
+On Linux, Umbra statically links the system HexTk SDK and runs on Wayland, X11 and XWayland. Windows uses wxDragon. See [Architecture and package approval](ARCHITECTURE.md) for the AI dependency policy and build layout.
 
 The HexTk interface has a project and symbol tree on the left, a tabbed editor in the center and Umbra Agent on the right. It includes closable tabs, line numbers, syntax highlighting, undo and redo, find and replace, folder navigation, session recovery and a streaming assistant. Use **Ctrl+,** for Preferences and **Ctrl+Enter** to send a message. Use **Ctrl++** and **Ctrl+−** to zoom text. In file dialogs, click the location or press **Ctrl+L** to edit or copy it. Use **Alt+Left** and **Alt+Right** to navigate folder history.
 
@@ -47,7 +47,7 @@ To build the package yourself, run `./build_deb.sh`. A package only installs on 
 
 ### Linux
 
-Install a current stable Rust toolchain with Cargo and a system linker. For Debian packaging, install `dpkg-dev`. HexTk builds from the included sources. Its audio adapter reads the system Rust source at `/usr/share/cargo/registry/serde_json-1.0.145`. Install `librust-serde-json-dev` on Ubuntu 26.04. For Debian 13 and Mint 22.3 the release build uses the same checksum-verified source package inside a clean build container (see `packaging/build-in-container.sh`). The installed editor does not require Rust packages.
+Install libhextk-dev 0.6.0-10 or later, the Rust compiler listed in `/usr/lib/x86_64-linux-gnu/hextk/rustc.txt`, Cargo and a linker. Debian packaging also requires `dpkg-dev`. Release containers prepare the system SDK for their own toolchain before building Umbra. Running the installed editor requires neither Rust nor the SDK.
 
 Then:
 
@@ -58,7 +58,7 @@ Then:
 ./umbra-code-editor
 ```
 
-The scripts share Cargo’s target directory (normally `target/`). Set `CARGO_TARGET_DIR` to place it on a native Linux filesystem. Debug and release profiles have separate artifacts. The first build compiles HexTk and takes a while.
+The scripts share Cargo’s target directory (normally `target/`). Set `CARGO_TARGET_DIR` to place it on a native Linux filesystem. Debug and release profiles have separate artifacts.
 
 ### Windows
 
@@ -112,4 +112,4 @@ The assistant tests use loopback servers and need no running model.
 
 Umbra Code Editor is released under the [MIT License](LICENSE).
 
-The Linux executable statically links [HexTk](HexTk/UMBRA.md), distributed under LGPL-2.0-or-later. See [COPYING](HexTk/COPYING) for the license and [the integration notes](HexTk/UMBRA.md) for rebuilding.
+The Linux executable statically links [HexTk](https://github.com/NullMagic2/HexTk), distributed under LGPL-2.0-or-later. See the [license](https://github.com/NullMagic2/HexTk/blob/main/LICENSE) and [relinking instructions](ARCHITECTURE.md#linux-build-and-relinking).

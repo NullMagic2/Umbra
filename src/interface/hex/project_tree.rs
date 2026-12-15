@@ -118,6 +118,7 @@ struct Rows<'a> {
     store: ColumnTreeStore,
     open: Vec<ColumnIter>,
     active: Option<ColumnIter>,
+    active_path: Option<PathBuf>,
 }
 impl Rows<'_> {
     fn add(
@@ -190,12 +191,7 @@ impl Rows<'_> {
         let tip = Some(path.display().to_string());
         let root = parent.is_none();
         if !path.is_dir() {
-            let active = self
-                .ui
-                .model
-                .active_document()
-                .and_then(|d| d.path.as_ref())
-                == Some(&path);
+            let active = self.active.is_none() && self.active_path.as_ref() == Some(&path);
             let row = self.add(parent, name, tip, Target::File(path))?;
             if active {
                 self.outline(row)?;
@@ -226,8 +222,18 @@ impl Rows<'_> {
         });
         const PAGE: usize = 200;
         let limit = self.ui.directory_rows.get(&path).copied().unwrap_or(PAGE);
-        let more = files.len() > limit;
-        for file in files.into_iter().take(limit) {
+        // Keep paging bounded even when a restored tab is far down the list.
+        let mut more = false;
+        for (index, file) in files.into_iter().enumerate() {
+            if index >= limit
+                && !self
+                    .active_path
+                    .as_ref()
+                    .is_some_and(|p| p.starts_with(&file))
+            {
+                more = true;
+                continue;
+            }
             self.entry(Some(&row), file)?;
         }
         if more {
@@ -242,8 +248,46 @@ impl Rows<'_> {
     }
 }
 
+// Resolve aliases once per root. Tree rows keep the spelling of the project
+// directory even when the file was opened via a relative path or a symlink.
+fn project_path(root: &Path, file: &Path) -> Option<PathBuf> {
+    if let Ok(relative) = file.strip_prefix(root)
+        && !relative
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Some(file.to_owned());
+    }
+    let file = crate::directory_access::normalize(file).ok()?;
+    let base = crate::directory_access::normalize(root).ok()?;
+    let relative = file.strip_prefix(base).ok()?;
+    Some(if relative.as_os_str().is_empty() {
+        root.to_owned()
+    } else {
+        root.join(relative)
+    })
+}
+
 impl Ui {
+    pub(super) fn reveal_active_file(&mut self) -> Result {
+        if let Some(file) = self.model.active_document().and_then(|d| d.path.as_deref()) {
+            for root in self.model.project_folders() {
+                if let Some(target) = project_path(&root, file) {
+                    self.toggled_dirs.remove(&root);
+                    for dir in target.ancestors().skip(1).take_while(|dir| *dir != root) {
+                        self.toggled_dirs.insert(dir.to_owned());
+                    }
+                }
+            }
+        }
+        self.rebuild_files(true)
+    }
+
     pub(super) fn refresh_files(&self) -> Result {
+        self.rebuild_files(false)
+    }
+
+    fn rebuild_files(&self, reveal: bool) -> Result {
         let mut rows = Rows {
             ui: self,
             store: ColumnTreeStore::new(&[
@@ -253,6 +297,7 @@ impl Ui {
             ])?,
             open: Vec::new(),
             active: None,
+            active_path: None,
         };
         let files = self
             .model
@@ -281,6 +326,11 @@ impl Ui {
             }
         }
         for path in paths {
+            rows.active_path = self
+                .model
+                .active_document()
+                .and_then(|doc| doc.path.as_deref())
+                .and_then(|file| project_path(&path, file));
             rows.entry(None, path)?;
         }
         let view = &self.sidebar.view;
@@ -291,11 +341,39 @@ impl Ui {
                 view.expand_row(&rows.store.model().get_path(&iter)?, false)?;
             }
             if let Some(row) = rows.active {
-                view.get_selection().select_iter(&row)?;
+                let path = rows.store.model().get_path(&row)?;
+                view.set_cursor(&path, None, false)?;
+                if reveal {
+                    view.scroll_to_cell(Some(&path), None, None)?;
+                }
             }
             Ok(())
         })();
         self.sidebar.restoring.set(false);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_row_uses_the_full_project_path() {
+        let root = std::env::current_dir().unwrap();
+        let file = Path::new("src/../src/interface/hex/mod.rs");
+        assert_eq!(
+            project_path(&root, file),
+            Some(root.join("src/interface/hex/mod.rs"))
+        );
+        assert_eq!(project_path(&root.join("src/other"), file), None);
+        assert_eq!(
+            project_path(&root, &root.join("src/../Cargo.toml")),
+            Some(root.join("Cargo.toml"))
+        );
+        assert_eq!(
+            project_path(Path::new("Cargo.toml"), &root.join("Cargo.toml")),
+            Some("Cargo.toml".into())
+        );
     }
 }

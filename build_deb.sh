@@ -97,11 +97,15 @@ install -m 0644 "$SCRIPT_DIR/README.md" \
     "$STAGE_DIR/usr/share/doc/${PKG_NAME}/README.md"
 
 install -m 0644 "$SCRIPT_DIR/LICENSE" "$STAGE_DIR/usr/share/doc/${PKG_NAME}/copyright"
-install -m 0644 "$SCRIPT_DIR/HexTk/LICENSE" "$STAGE_DIR/usr/share/doc/${PKG_NAME}/HexTk-LGPL"
-install -m 0644 "$SCRIPT_DIR/HarfRust/LICENSE" "$STAGE_DIR/usr/share/doc/${PKG_NAME}/HarfRust-LICENSE"
-# Ship the exact sources so a user can modify HexTk and relink the static binary.
-tar --exclude=target --exclude=.git --exclude=HexTk/src/bin -czf "$STAGE_DIR/usr/share/doc/${PKG_NAME}/source.tar.gz" \
-    .cargo/config.toml Cargo.toml Cargo.lock LICENSE src CodeGraph HexTk HarfRust bitflags build.sh build_deb.sh clean_build.sh resources README.md syntax_highlight_modules
+sdk_sources="${HEXTK_SDK_ROOT:-}/usr/share/hextk/rust-vendor"
+doc="$STAGE_DIR/usr/share/doc/$PKG_NAME"
+install -m 0644 "$sdk_sources/hex-toolkit-0.6.0/LICENSE" "$doc/HexTk-LGPL"
+install -m 0644 "$sdk_sources/harfrust-0.14.0+hex.1/LICENSE" "$doc/HarfRust-LICENSE"
+install -m 0644 ARCHITECTURE.md "$doc/"
+# Include the editor sources and instructions for relinking against the SDK.
+tar --exclude=target --exclude=.git -czf "$doc/source.tar.gz" \
+    Cargo.toml Cargo.lock LICENSE src CodeGraph build.rs build.sh build_deb.sh clean_build.sh \
+    resources README.md ARCHITECTURE.md syntax_highlight_modules
 
 # Detect exact Ubuntu/Debian runtime shared-library dependencies from the compiled ELF binary.
 DEPENDS=""
@@ -136,7 +140,7 @@ Suggests: cups-client, libvulkan1, libegl1, libgles2 | libgl1, libwayland-egl1, 
 Maintainer: Umbra Code Editor Maintainers <umbra@localhost>
 Description: Native Rust code editor with HexTk UI and CodeGraph AI context
  Umbra Code Editor is a native desktop code editor written in Rust using
- bundled HexTk (native Wayland and X11), CodeGraph structural indexing, Python-compatible
+ statically linked system HexTk (native Wayland and X11), CodeGraph structural indexing, Python-compatible
  syntax themes, and local AI coding assistant support for Unsloth Studio and
  Strata.
 EOF

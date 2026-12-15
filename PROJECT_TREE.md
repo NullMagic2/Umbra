@@ -15,9 +15,8 @@ Umbra/
 |-- Adapters/
 |   `-- Qwen4/                     Optional LoRA adapter for Qwen4-35B-A3B (GGUF).
 |
-|-- HexTk/                         Bundled Linux toolkit and relinking notes in UMBRA.md.
-|-- HarfRust/                      Patched text shaping library supplied with HexTk.
-|-- bitflags/                      Local version used by HarfRust.
+|-- ARCHITECTURE.md                Components, package approval and system SDK requirements.
+|-- build.rs                       Locates the prebuilt system HexTk SDK on Linux.
 |-- CodeGraph/                     Structural source indexer, an independent crate (MIT).
 |   |-- src/                       Parsers, outlines, symbols, dependency and project graph.
 |   |-- src/languages/             Rust, Python, C, C++ and Pascal front ends.

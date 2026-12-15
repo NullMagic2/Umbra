@@ -14,7 +14,7 @@ for arg in "$@"; do
             cat <<'EOF'
 Usage: ./build.sh [--skip-tests]
 
-Builds the Linux release binary of Umbra Code Editor (bundled HexTk)
+Builds the Linux release binary of Umbra Code Editor (static system HexTk)
 and publishes ./umbra-code-editor alongside syntax_highlight_modules/.
 
 Options:

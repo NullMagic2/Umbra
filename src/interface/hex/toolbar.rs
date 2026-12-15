@@ -1,6 +1,77 @@
 use super::*;
 use agent::FocusedEditAction;
 use std::time::Instant;
+use tk::event_controller::{
+    ControllerError, EventController, EventControllerClass, PropagationPhase,
+};
+use tk::gdk_event::{GdkEvent, GdkEventType};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hover {
+    Idle,
+    Waiting { point: (f64, f64), since: Instant },
+    Open { line: usize },
+}
+
+impl Hover {
+    fn motion(self, point: (f64, f64), now: Instant) -> Self {
+        match self {
+            Self::Open { .. } => self,
+            Self::Waiting {
+                point: previous, ..
+            } if previous == point => self,
+            _ => Self::Waiting { point, since: now },
+        }
+    }
+
+    fn leave(self) -> Self {
+        if matches!(self, Self::Open { .. }) {
+            self
+        } else {
+            Self::Idle
+        }
+    }
+
+    fn ready(self, now: Instant, delay_ms: u64) -> Option<(i32, i32)> {
+        let Self::Waiting { point, since } = self else {
+            return None;
+        };
+        let delay = Duration::from_millis(delay_ms.max(crate::settings::MIN_TOOLBAR_DELAY_MS));
+        (now.duration_since(since) >= delay).then_some((point.0 as i32, point.1 as i32))
+    }
+
+    fn keep_on_click(self, clicked: Option<usize>) -> bool {
+        matches!(self, Self::Open { line } if Some(line) == clicked)
+    }
+}
+
+fn line_at(view: &TextView, x: i32, y: i32) -> Result<usize> {
+    let (x, y) = view.window_to_buffer_coords(tk::text_view::TextViewWindowType::Widget, x, y)?;
+    let (iter, _) = view.get_iter_at_location(x, y)?;
+    Ok(iter.get_line(&view.get_buffer().snapshot())?)
+}
+
+// Observe presses before child widgets consume them, including widgets that
+// don't take keyboard focus. Never claim a gesture from the editor or panes.
+struct ToolbarClicks(Sender);
+impl EventControllerClass for ToolbarClicks {
+    fn handle_event(
+        &self,
+        controller: &EventController,
+        event: &GdkEvent,
+    ) -> std::result::Result<bool, ControllerError> {
+        if matches!(
+            event.get_event_type(),
+            GdkEventType::ButtonPress | GdkEventType::TouchBegin
+        ) && let Ok(p) = controller.event_point(event)
+        {
+            let _ = self
+                .0
+                .send(Box::new(move |ui| ui.toolbar_press(p.x as i32, p.y as i32)));
+        }
+        Ok(false)
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Action {
@@ -22,7 +93,7 @@ pub(super) struct SelectionActions {
     overlay: tk::overlay::Overlay,
     bar: tk::tool_item::Toolbar,
     buttons: Vec<tk::tool_item::ToolButton>,
-    pending: Rc<Cell<Option<Instant>>>,
+    hover: Rc<Cell<Hover>>,
     anchor: Rc<Cell<(i32, i32, i32)>>,
     busy: bool,
     selection: (usize, usize),
@@ -89,28 +160,24 @@ impl SelectionActions {
             Ok(tk::geometry::PixelRect::new(px, py, pw, ph).ok())
         });
         add(parent, overlay.clone(), true)?;
-        let pending = Rc::new(Cell::new(None));
+        let hover = Rc::new(Cell::new(Hover::Idle));
         let motion = tk::event_controller::EventControllerMotion::new(&editor.widget())?;
         motion
             .controller()
-            .set_propagation_phase(tk::event_controller::PropagationPhase::Capture)?;
-        let timer = pending.clone();
-        let point = anchor.clone();
-        let widget = bar.widget();
-        motion.connect_motion(move |p| {
-            let pos = (p.x as i32, p.y as i32, p.y as i32);
-            if !widget.is_visible() && (timer.get().is_none() || point.get() != pos) {
-                point.set(pos);
-                timer.set(Some(Instant::now()));
-            }
-        });
-        let timer = pending.clone();
-        motion.connect_leave(move |_| timer.set(None));
+            .set_propagation_phase(PropagationPhase::Capture)?;
+        let tracker = hover.clone();
+        let observe = move |p: &tk::gdk_event::GdkEventPoint| {
+            tracker.set(tracker.get().motion((p.x, p.y), Instant::now()));
+        };
+        motion.connect_enter(observe.clone());
+        motion.connect_motion(observe);
+        let tracker = hover.clone();
+        motion.connect_leave(move |_| tracker.set(tracker.get().leave()));
         Ok(Self {
             overlay,
             bar,
             buttons,
-            pending,
+            hover,
             anchor,
             busy: false,
             selection: (0, 0),
@@ -120,7 +187,7 @@ impl SelectionActions {
     }
 
     pub(super) fn hide(&self) -> Result {
-        self.pending.set(None);
+        self.hover.set(Hover::Idle);
         self.bar.widget().hide()?;
         Ok(())
     }
@@ -152,6 +219,44 @@ impl SelectionActions {
 }
 
 impl Ui {
+    pub(super) fn toolbar_clicks(&self) -> Result<EventController> {
+        let controller = EventController::with_class(
+            &self.window.widget(),
+            Rc::new(ToolbarClicks(self.tx.clone())),
+        )?;
+        controller.set_propagation_phase(PropagationPhase::Capture)?;
+        Ok(controller)
+    }
+
+    fn toolbar_press(&self, x: i32, y: i32) -> Result {
+        let bar = self.page.toolbar.borrow();
+        let hover = bar.hover.get();
+        if hover == Hover::Idle {
+            return Ok(());
+        }
+        let local = |widget: &tk::widget::WidgetState| -> Result<Option<(i32, i32)>> {
+            Ok(self
+                .window
+                .widget()
+                .translate_coordinates(widget, x, y)?
+                .filter(|&(x, y)| {
+                    (0..widget.allocated_width()).contains(&x)
+                        && (0..widget.allocated_height()).contains(&y)
+                }))
+        };
+        if bar.bar.widget().is_visible() && local(&bar.bar.widget())?.is_some() {
+            return Ok(());
+        }
+        let view = &self.page.editor;
+        let clicked = local(&view.widget())?
+            .map(|(x, y)| line_at(view, x, y))
+            .transpose()?;
+        if !hover.keep_on_click(clicked) {
+            bar.hide()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn update_toolbar(&mut self) -> Result {
         let mut bar = self.page.toolbar.borrow_mut();
         let view = &self.page.editor;
@@ -168,38 +273,43 @@ impl Ui {
         let busy = self.cancel.is_some();
         let busy_changed = busy != bar.busy;
         bar.busy = busy;
-        if !self.dialogs.is_empty()
-            || !view.widget().is_focus()
-            || !self.window.is_active()
-            || (buf.character_count() == 0 && !bar.bar.widget().is_visible())
-        {
+        let hover = bar.hover.get();
+        let open = matches!(hover, Hover::Open { .. });
+        if !self.dialogs.is_empty() {
             return bar.hide();
         }
-        let visible = bar.bar.widget().is_visible();
-        if !visible {
-            if busy {
-                return bar.hide();
+        if open {
+            // The anchor is fixed until an actual press elsewhere or a tab switch.
+            if !moved && !busy_changed {
+                return Ok(());
             }
-            // Only pointer motion in the editor can start a hover. Typing,
-            // scrolling and dragging can postpone one, never start one.
-            let Some(since) = bar.pending.get() else {
+        } else {
+            let Hover::Waiting { point, .. } = hover else {
                 return Ok(());
             };
+            if busy
+                || !view.widget().is_focus()
+                || !self.window.is_active()
+                || buf.character_count() == 0
+            {
+                return bar.hide();
+            }
+            let now = Instant::now();
             if moved || self.page.selection.gesture().is_active() {
-                bar.pending.set(Some(Instant::now()));
+                bar.hover.set(Hover::Waiting { point, since: now });
                 return Ok(());
             }
-            let delay = Duration::from_millis(self.model.settings.selection_toolbar_delay_ms);
-            if since.elapsed() < delay {
+            let Some((x, y)) = hover.ready(now, self.model.settings.selection_toolbar_delay_ms)
+            else {
                 return Ok(());
-            }
-        } else if !moved && !busy_changed {
-            return Ok(());
-        }
-        bar.pending.set(None);
-        if visible || sel.selected {
-            bar.anchor
-                .set(SelectionActions::selection_anchor(view, &buf, sel, range)?);
+            };
+            let line = line_at(view, x, y)?;
+            bar.anchor.set(if sel.selected {
+                SelectionActions::selection_anchor(view, &buf, sel, range)?
+            } else {
+                (x, y, y)
+            });
+            bar.hover.set(Hover::Open { line });
         }
         for (button, (key, choice)) in bar.buttons.iter().zip(ACTIONS) {
             button.set_label(Some(crate::i18n::tr(self.model.settings.ui_language, key)))?;
@@ -208,8 +318,38 @@ impl Ui {
                 .widget()
                 .set_sensitive(!busy && (sel.selected || matches!(choice, Action::Autocomplete)))?;
         }
-        bar.bar.widget().show()?;
-        bar.overlay.widget().queue_resize()?;
+        if !open {
+            bar.bar.widget().show()?;
+            bar.overlay.widget().queue_resize()?;
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hover_needs_a_full_second_after_last_real_motion() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let hover = Hover::Idle
+            .motion((1., 2.), start)
+            .motion((1.25, 2.), at(900))
+            .motion((1.25, 2.), at(1200));
+        assert_eq!(hover.ready(at(1899), 0), None);
+        assert_eq!(hover.ready(at(1900), 1000), Some((1, 2)));
+        assert_eq!(hover.ready(at(1900), 2000), None);
+        assert_eq!(hover.leave().ready(at(3000), 1000), None);
+    }
+
+    #[test]
+    fn open_panel_survives_movement_and_same_line_presses() {
+        let open = Hover::Open { line: 7 };
+        assert_eq!(open.motion((10., 80.), Instant::now()).leave(), open);
+        assert!(open.keep_on_click(Some(7)));
+        assert!(!open.keep_on_click(Some(8)));
+        assert!(!open.keep_on_click(None));
     }
 }

@@ -258,7 +258,7 @@ impl Ui {
             self.directory_rows.clear();
             self.refresh_recent()?;
             self.index();
-            self.refresh_files()?;
+            self.reveal_active_file()?;
         } else {
             if let Some(i) = self.model.open_index(path) {
                 return self.activate(i);
@@ -631,7 +631,7 @@ impl Ui {
             .gutter
             .widget()
             .set_visible(self.model.settings.show_line_numbers)?;
-        self.refresh_files()?;
+        self.reveal_active_file()?;
         self.page.changed.set(false);
         self.line_numbers()?;
         self.caret = None;

@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+extern crate hex_toolkit;
+
 mod agent;
 mod archive_tools;
 mod compaction;
