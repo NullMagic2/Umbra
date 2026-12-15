@@ -204,6 +204,7 @@ pub(super) struct ShmSurface {
     slots: [Option<ShmSlot>; 2],
     alpha: bool,
     backing: Vec<RgbaPixel>,
+    pending: bool,
     width: u32,
     height: u32,
 }
@@ -218,6 +219,8 @@ impl ShmSurface {
         win_h: u32,
         scale: i32,
         alpha: bool,
+        defer: bool,
+        composite_child: bool,
         src_pixels: &[RgbaPixel],
         src_w: u32,
         src_h: u32,
@@ -227,15 +230,20 @@ impl ShmSurface {
         let w = win_w.max(1);
         let h = win_h.max(1);
         if self.width != w || self.height != h || self.alpha != alpha {
-            self.backing.clear();
-            self.backing.resize(
-                (w as usize).saturating_mul(h as usize),
-                if alpha {
-                    RgbaPixel::TRANSPARENT
-                } else {
-                    RgbaPixel::BLACK
-                },
-            );
+            // A child or caret may be the first upload after a resize.
+            // Keep the overlapping part of the last frame until Expose repaints it.
+            let fill = if alpha { RgbaPixel::TRANSPARENT } else { RgbaPixel::BLACK };
+            let mut next = vec![fill; w as usize * h as usize];
+            if self.alpha == alpha && self.width != 0 {
+                let overlap = w.min(self.width) as usize;
+                for (old, new) in self.backing.chunks_exact(self.width as usize)
+                    .zip(next.chunks_exact_mut(w as usize))
+                {
+                    new[..overlap].copy_from_slice(&old[..overlap]);
+                }
+            }
+            self.backing = next;
+            self.pending = true;
             self.width = w;
             self.height = h;
             self.alpha = alpha;
@@ -256,18 +264,38 @@ impl ShmSurface {
                     continue;
                 }
                 if let Some(&px) = src_pixels.get(src_off + col as usize) {
-                    self.backing[dst_off + tx as usize] = px;
+                    let dst = &mut self.backing[dst_off + tx as usize];
+                    *dst = if composite_child && px.alpha < 255 {
+                        px.source_over(*dst)
+                    } else {
+                        px
+                    };
                 }
             }
         }
 
-        // Pick a free slot (not currently held by compositor).
-        let idx = if self.slots[0].as_ref().is_none_or(|s| !s.is_busy()) {
-            0
-        } else if self.slots[1].as_ref().is_none_or(|s| !s.is_busy()) {
-            1
-        } else {
-            0
+        if defer {
+            self.pending = true;
+            return Ok(());
+        }
+        self.submit(wl, shm, surface, scale, [dst_x, dst_y, src_w as i32, src_h as i32])
+    }
+
+    pub fn retry_pending(&mut self, wl: &WaylandClientLib, shm: *mut WlProxy,
+                         surface: *mut WlProxy, scale: i32) -> Result<(), String> {
+        if self.pending {
+            self.submit(wl, shm, surface, scale, [0; 4])?;
+        }
+        Ok(())
+    }
+
+    fn submit(&mut self, wl: &WaylandClientLib, shm: *mut WlProxy,
+              surface: *mut WlProxy, scale: i32, damage: [i32; 4]) -> Result<(), String> {
+        let (w, h, alpha) = (self.width, self.height, self.alpha);
+        // Coalesce in backing until wl_buffer.release. Never write a busy slot.
+        let Some(idx) = self.slots.iter().position(|s| s.as_ref().is_none_or(|s| !s.is_busy())) else {
+            self.pending = true;
+            return Ok(());
         };
         if self.slots[idx].is_none() {
             self.slots[idx] = Some(ShmSlot::create(wl, shm, w, h, alpha)?);
@@ -290,17 +318,15 @@ impl ShmSurface {
             ];
             wl.call(surface, 1, &mut attach_args);
             // wl_surface.damage_buffer (opcode 9 since v4) or damage (opcode 2)
-            let mut dmg_args = [
-                WlArgument::int(dst_x.max(0)),
-                WlArgument::int(dst_y.max(0)),
-                WlArgument::int(src_w.max(1) as i32),
-                WlArgument::int(src_h.max(1) as i32),
-            ];
-            if (wl.proxy_get_version)(surface) >= 4 {
-                wl.call(surface, 9, &mut dmg_args);
+            let buffer_coords = (wl.proxy_get_version)(surface) >= 4;
+            let rect = if self.pending || !buffer_coords {
+                [0, 0, w as i32, h as i32]
             } else {
-                wl.call(surface, 2, &mut dmg_args);
-            }
+                damage
+            };
+            let mut dmg_args = rect.map(WlArgument::int);
+            wl.call(surface, if buffer_coords { 9 } else { 2 }, &mut dmg_args);
+            self.pending = false;
             // wl_surface.commit (opcode 6)
             wl.call(surface, 6, &mut []);
         }

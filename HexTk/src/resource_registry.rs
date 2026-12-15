@@ -230,10 +230,19 @@ fn resource_children<'p>(
     found
 }
 
+const BUILTIN_GESTURE_DIRECTORY: &str = "/org/gtk/libgtk/icons/64x64/actions/";
+const BUILTIN_GESTURE_SUFFIX: &str = ".symbolic.png";
 fn builtin_paths() -> Vec<String> {
-    Vec::new()
+    crate::accelerator::builtin_gesture_artwork()
+        .map(|(name, _)| format!("{BUILTIN_GESTURE_DIRECTORY}{name}{BUILTIN_GESTURE_SUFFIX}"))
+        .collect()
 }
 
-fn builtin_resource(_path: &str) -> Option<&'static [u8]> {
-    None
+fn builtin_resource(path: &str) -> Option<&'static [u8]> {
+    let name = path
+        .strip_prefix(BUILTIN_GESTURE_DIRECTORY)?
+        .strip_suffix(BUILTIN_GESTURE_SUFFIX)?;
+    crate::accelerator::builtin_gesture_artwork()
+        .find(|(known, _)| *known == name)
+        .map(|(_, bytes)| bytes)
 }

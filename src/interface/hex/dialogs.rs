@@ -32,7 +32,12 @@ impl Ui {
         add(line, input.clone(), true)?;
         Ok(input)
     }
-    pub(super) fn dialog(&mut self, title: &str, w: i32, h: i32) -> Result<(Window, WidgetBox)> {
+    pub(super) fn dialog(
+        &mut self,
+        title: &str,
+        w: i32,
+        h: i32,
+    ) -> Result<(tk::dialog::DialogWindow, WidgetBox)> {
         let (dialog, root) = self.dialog_shell(title, w, h)?;
         pad(&root, 18)?;
         label(&root, title, false)?
@@ -40,21 +45,32 @@ impl Ui {
             .set_name(Some("heading"))?;
         Ok((dialog, root))
     }
-    fn dialog_shell(&mut self, title: &str, w: i32, h: i32) -> Result<(Window, WidgetBox)> {
-        let dialog = Window::with_environment(&self.runtime.window_environment())?;
-        dialog.set_title(Some(title))?;
-        dialog.set_transient_for(Some(&self.window))?;
-        dialog.set_destroy_with_parent(true);
-        dialog.set_modal(true)?;
-        dialog.set_default_size(w, h)?;
-        let root = column();
-        dialog.set_child(Some(&OwnedWidget::new(root.clone())))?;
+    fn dialog_shell(
+        &mut self,
+        title: &str,
+        w: i32,
+        h: i32,
+    ) -> Result<(tk::dialog::DialogWindow, WidgetBox)> {
+        let dialog = tk::dialog::DialogWindow::with_environment(
+            Some(title),
+            false,
+            &self.runtime.window_environment(),
+        )?;
+        let window = dialog.window();
+        window.set_transient_for(Some(&self.window))?;
+        window.set_destroy_with_parent(true);
+        window.set_modal(true)?;
+        window.set_default_size(w, h)?;
+        dialog.get_action_area().widget().set_margin_right(24)?;
+        dialog.get_action_area().widget().set_margin_bottom(10)?;
+        let root = dialog.get_content_area();
+        root.set_spacing(8)?;
         self.dialogs.push(dialog.clone());
         Ok((dialog, root))
     }
     fn footer(
         &self,
-        dialog: &Window,
+        dialog: &tk::dialog::DialogWindow,
         root: &WidgetBox,
         ok: &str,
         apply: impl Fn() -> Result<Job> + 'static,
@@ -63,57 +79,72 @@ impl Ui {
     }
     fn dialog_buttons(
         &self,
-        dialog: &Window,
+        dialog: &tk::dialog::DialogWindow,
         root: &WidgetBox,
         cancel: &str,
         ok: &str,
         apply: impl Fn() -> Result<Job> + 'static,
     ) -> Result {
-        let line = row();
-        let error = label(&line, "", true)?;
-        let close = dialog.downgrade();
-        let cancel = button(&line, cancel, move || {
-            if let Some(w) = close.upgrade() {
-                w.widget().destroy();
-            }
-        })?;
-        let close = dialog.downgrade();
+        use tk::dialog::ResponseId;
+        let error = label(root, "", false)?;
+        error.widget().set_no_show_all(true)?;
+        error.widget().hide()?;
+        dialog.add_button(cancel, ResponseId::CANCEL)?;
+        dialog
+            .add_button(ok, ResponseId::ACCEPT)?
+            .widget()
+            .set_name(Some("primary"))?;
+        dialog.set_default_response(ResponseId::ACCEPT)?;
         let tx = self.tx.clone();
-        let accept = button(&line, ok, move || match apply() {
-            Ok(job) => {
-                if let Some(w) = close.upgrade() {
-                    w.widget().destroy();
+        dialog.connect_response(move |(dialog, response)| {
+            if *response == ResponseId::ACCEPT {
+                match apply() {
+                    Ok(job) => {
+                        let _ = tx.send(job);
+                    }
+                    Err(e) => {
+                        let _ = error.set_text(e.to_string());
+                        let _ = error.widget().show();
+                        return;
+                    }
                 }
-                let _ = tx.send(job);
             }
-            Err(e) => {
-                let _ = error.set_text(e.to_string());
-            }
-        })?;
-        if root.widget().name().as_deref() == Some("preferences") {
-            line.set_spacing(8)?;
-            line.widget()
-                .set_margins(tk::widget_layout::WidgetMargins {
-                    left: 2,
-                    right: 2,
-                    ..Default::default()
-                })?;
-            for b in [accept, cancel] {
-                panel::control(b, "compact", 85, None)?
-                    .widget()
-                    .set_size_request(85, 34)?;
-            }
-            if let Some(ok) = line.snapshot().children.last() {
-                line.reorder_child(ok.id, 1)?;
-            }
-        } else {
-            accept.widget().set_name(Some("primary"))?;
-        }
-        add(root, line, false)?;
+            dialog.window().widget().destroy();
+        });
+        let dialog = dialog.window();
         dialog.widget().show_all()?;
-        dialog.widget().queue_draw()?;
         if let Some(e) = dialog.take_native_error() {
             return Err(Box::new(e));
+        }
+        Ok(())
+    }
+    pub(super) fn confirm_discard(
+        &mut self,
+        message: &str,
+        discard: &str,
+        yes: impl FnOnce(&mut Ui) -> Result + Send + 'static,
+    ) -> Result {
+        use tk::dialog::ResponseId;
+        let (dialog, root) = self.dialog("Unsaved changes", 620, 260)?;
+        add(&root, scrolled(self.message_view(message)?)?, true)?;
+        let cancel = dialog.add_button("Cancel", ResponseId::CANCEL)?;
+        dialog.add_button(discard, ResponseId::ACCEPT)?;
+        dialog.set_default_response(ResponseId::CANCEL)?;
+        let tx = self.tx.clone();
+        let action = std::cell::RefCell::new(Some(Box::new(yes) as Job));
+        dialog.connect_response(move |(dialog, response)| {
+            if *response == ResponseId::ACCEPT
+                && let Some(job) = action.take()
+            {
+                let _ = tx.send(job);
+            }
+            dialog.window().widget().destroy();
+        });
+        let window = dialog.window();
+        window.widget().show_all()?;
+        window.set_focus(Some(&OwnedWidget::new(cancel)))?;
+        if let Some(error) = window.take_native_error() {
+            return Err(Box::new(error));
         }
         Ok(())
     }
@@ -240,6 +271,7 @@ impl Ui {
     }
     fn save_as(&mut self, path: PathBuf) -> Result {
         self.model.save_active_as(path)?;
+        self.refresh_recent()?;
         self.clear_saved_marks()?;
         self.refresh_files()?;
         self.load_tab()
@@ -251,17 +283,17 @@ impl Ui {
         self.footer(&w, &root, "Go", move || {
             let number = input.get_text()?.trim().parse::<usize>()?;
             Ok(Box::new(move |ui| {
-                let buf = ui.editor.get_buffer();
+                let buf = ui.page.editor.get_buffer();
                 if number == 0 || number > buf.line_count() {
                     return Err("Line outside document".into());
                 }
                 let pos = buf.iter_at_line(number - 1);
                 buf.place_cursor(pos)?;
-                ui.editor.scroll_to_iter(pos, 0.05, true, 0., 0.4)?;
+                ui.page.editor.scroll_to_iter(pos, 0.05, true, 0., 0.4)?;
                 Ok(())
             }))
         })?;
-        w.set_focus(Some(&OwnedWidget::new(focus)))?;
+        w.window().set_focus(Some(&OwnedWidget::new(focus)))?;
         Ok(())
     }
     pub(super) fn find_dialog(&mut self) -> Result {
@@ -326,7 +358,7 @@ impl Ui {
             ("Add file", FileChooserAction::Open),
             ("Add folder", FileChooserAction::SelectFolder),
         ] {
-            let picker = Picker::new(self, &w);
+            let picker = Picker::new(self, &w.window());
             let dest = buf.clone();
             button(&actions, &format!("{title}…"), move || {
                 let dest = dest.clone();
@@ -392,7 +424,7 @@ impl Ui {
                 Ok(ui.model.save_settings()?)
             }))
         })?;
-        w.widget().show_all()?;
+        w.window().widget().show_all()?;
         Ok(())
     }
 }

@@ -316,6 +316,8 @@ pub(super) struct WidgetStyleClassInner {
     /// Set once an instance uses the class; GTK's later CSS renames reach only new instances,
     /// so a used class keeps its name (a subclass alone does not stop a rename).
     pub(super) instantiated: Cell<bool>,
+    pub(super) accessible_type: RefCell<crate::accessibility::AccessibleType>,
+    pub(super) accessible_role: Cell<crate::accessibility::AccessibleRole>,
 }
 
 impl WidgetStyleClass {
@@ -340,6 +342,24 @@ impl WidgetStyleClass {
                 BUTTON_IMAGE_SPACING_STYLE_PROPERTY,
                 DEFAULT_BUTTON_IMAGE_SPACING as f64,
             )],
+            "GtkToolButton" => &[(
+                crate::tool_item::TOOL_ICON_SPACING_PROPERTY,
+                crate::tool_item::DEFAULT_TOOL_ICON_SPACING as f64,
+            )],
+            "GtkToolbar" => &[(
+                crate::tool_item::TOOLBAR_MAX_CHILD_EXPAND_PROPERTY,
+                crate::tool_item::DEFAULT_TOOLBAR_MAX_CHILD_EXPAND as f64,
+            )],
+            "GtkToolItemGroup" => &[
+                (
+                    crate::tool_item::TOOL_GROUP_EXPANDER_SIZE_PROPERTY,
+                    crate::tool_item::DEFAULT_TOOL_GROUP_EXPANDER_SIZE as f64,
+                ),
+                (
+                    crate::tool_item::TOOL_GROUP_HEADER_SPACING_PROPERTY,
+                    crate::tool_item::DEFAULT_TOOL_GROUP_HEADER_SPACING as f64,
+                ),
+            ],
             "GtkMenuItem" => &[
                 (
                     crate::menu::MENU_ITEM_TOGGLE_SPACING_PROPERTY,
@@ -348,6 +368,30 @@ impl WidgetStyleClass {
                 (
                     crate::menu::MENU_ITEM_HORIZONTAL_PADDING_PROPERTY,
                     crate::menu::DEFAULT_MENU_ITEM_HORIZONTAL_PADDING as f64,
+                ),
+            ],
+            "GtkCalendar" => &[
+                (
+                    crate::calendar::CALENDAR_INNER_BORDER_PROPERTY,
+                    crate::calendar::DEFAULT_CALENDAR_INNER_BORDER as f64,
+                ),
+                (
+                    crate::calendar::CALENDAR_VERTICAL_SEPARATION_PROPERTY,
+                    crate::calendar::DEFAULT_CALENDAR_SEPARATION as f64,
+                ),
+                (
+                    crate::calendar::CALENDAR_HORIZONTAL_SEPARATION_PROPERTY,
+                    crate::calendar::DEFAULT_CALENDAR_SEPARATION as f64,
+                ),
+            ],
+            "GtkNotebook" => &[
+                (
+                    crate::notebook::NOTEBOOK_SCROLL_ARROW_HLENGTH_PROPERTY,
+                    crate::notebook::DEFAULT_NOTEBOOK_SCROLL_ARROW_LENGTH as f64,
+                ),
+                (
+                    crate::notebook::NOTEBOOK_SCROLL_ARROW_VLENGTH_PROPERTY,
+                    crate::notebook::DEFAULT_NOTEBOOK_SCROLL_ARROW_LENGTH as f64,
                 ),
             ],
             "GtkScrolledWindow" => &[(
@@ -372,6 +416,14 @@ impl WidgetStyleClass {
                 default: crate::style_values::StyleValue::Number(*value),
             })?;
         }
+        if name == "GtkNotebook" {
+            for (property, value) in crate::notebook::NOTEBOOK_STEPPER_PROPERTIES {
+                registry.register_property(crate::style_values::StylePropertySpec {
+                    name: property.to_owned(),
+                    default: crate::style_values::StyleValue::Bool(value),
+                })?;
+            }
+        }
         Ok(Self(Rc::new(WidgetStyleClassInner {
             parent: parent.cloned(),
             type_,
@@ -379,7 +431,39 @@ impl WidgetStyleClass {
             registry,
             frozen: Cell::new(false),
             instantiated: Cell::new(false),
+            accessible_type: RefCell::new(
+                parent
+                    .map(|parent| parent.0.accessible_type.borrow().clone())
+                    .unwrap_or_else(crate::accessibility::AccessibleType::base),
+            ),
+            accessible_role: Cell::new(
+                parent.map_or(crate::accessibility::AccessibleRole::INVALID, |parent| {
+                    parent.0.accessible_role.get()
+                }),
+            ),
         })))
+    }
+
+    pub fn accessible_type(&self) -> crate::accessibility::AccessibleType {
+        self.0.accessible_type.borrow().clone()
+    }
+
+    pub fn set_accessible_type(
+        &self,
+        type_: &crate::accessibility::AccessibleType,
+    ) -> Result<(), WidgetAccessibleError> {
+        if !type_.is_a(&self.0.accessible_type.borrow()) {
+            return Err(WidgetAccessibleError::InvalidSubtype);
+        }
+        self.0.accessible_type.replace(type_.clone());
+        self.0
+            .accessible_role
+            .set(crate::accessibility::AccessibleRole::INVALID);
+        Ok(())
+    }
+
+    pub fn set_accessible_role(&self, role: crate::accessibility::AccessibleRole) {
+        self.0.accessible_role.set(role);
     }
 
     pub fn get_type_name(&self) -> String {
@@ -495,6 +579,315 @@ fn gtk_widget_style_properties() -> Vec<crate::style_values::StylePropertySpec> 
         default,
     })
     .collect()
+}
+
+// Composite CSS order is independent of layout order. The owning class retires
+// this order on drop; style contexts keep weak references, never class cycles.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct WidgetCssChildId(pub(super) OwnerId);
+
+struct WidgetCssChild {
+    id: WidgetCssChildId,
+    widget: WeakWidgetState,
+}
+
+struct WidgetCssOrderInner {
+    root: WeakWidgetState,
+    active: Cell<bool>,
+    children: RefCell<Vec<WidgetCssChild>>,
+}
+
+impl WidgetCssOrderInner {
+    fn remove(&self, id: WidgetCssChildId) -> bool {
+        let mut children = self.children.borrow_mut();
+        let Some(index) = children.iter().position(|entry| entry.id == id) else {
+            return false;
+        };
+        children.remove(index);
+        true
+    }
+}
+
+pub(crate) struct WidgetCssChildrenOwner(Rc<WidgetCssOrderInner>);
+
+/// Removes its child from the order when retired or dropped.
+pub(crate) struct WidgetCssChildLease {
+    order: Weak<WidgetCssOrderInner>,
+    id: WidgetCssChildId,
+    armed: Cell<bool>,
+}
+
+impl WidgetCssChildLease {
+    pub(crate) fn id(&self) -> WidgetCssChildId {
+        self.id
+    }
+
+    pub(crate) fn retire(&self) {
+        if self.armed.replace(false) {
+            if let Some(order) = self.order.upgrade() {
+                order.remove(self.id);
+            }
+        }
+    }
+}
+
+impl Drop for WidgetCssChildLease {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct WidgetCssOrder(Rc<WidgetCssOrderInner>);
+
+#[derive(Clone)]
+pub(crate) struct WeakWidgetCssOrder(Weak<WidgetCssOrderInner>);
+
+/// Sibling nodes and position of one child among the visible ordered children.
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) struct WidgetCssOrderObservation {
+    pub(crate) target: Option<WidgetCssChildId>,
+    pub(crate) position: Option<crate::css::CssSiblingPosition>,
+    pub(crate) nodes: Vec<crate::css::CssNode>,
+}
+
+impl WeakWidgetCssOrder {
+    pub(crate) fn upgrade(&self) -> Option<WidgetCssOrder> {
+        self.0
+            .upgrade()
+            .filter(|order| order.active.get())
+            .map(WidgetCssOrder)
+    }
+}
+
+impl Drop for WidgetCssChildrenOwner {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+
+impl WidgetCssChildrenOwner {
+    pub(crate) fn retire(&self) {
+        self.0.active.set(false);
+        self.0.children.borrow_mut().clear();
+    }
+
+    fn live_root(&self) -> Result<WidgetState, WidgetError> {
+        if !self.0.active.get() {
+            return Err(WidgetError::HierarchyUnavailable);
+        }
+        let root = self
+            .0
+            .root
+            .upgrade()
+            .ok_or(WidgetError::HierarchyUnavailable)?;
+        root.ensure_live()?;
+        Ok(root)
+    }
+
+    fn position_after(&self, previous: Option<WidgetCssChildId>) -> Result<usize, WidgetError> {
+        match previous {
+            Some(previous) => self
+                .0
+                .children
+                .borrow()
+                .iter()
+                .position(|entry| entry.id == previous)
+                .map(|index| index + 1)
+                .ok_or(WidgetError::HierarchyUnavailable),
+            None => Ok(0),
+        }
+    }
+
+    fn insert_at(
+        &self,
+        child: &WidgetState,
+        position: usize,
+    ) -> Result<WidgetCssChildId, WidgetError> {
+        if self.live_root()?.shares_state_with(child) {
+            return Err(WidgetError::ParentCycle);
+        }
+        child.ensure_live()?;
+        let weak = child.downgrade();
+        let mut children = self.0.children.borrow_mut();
+        if children
+            .iter()
+            .any(|entry| Weak::ptr_eq(&entry.widget.inner, &weak.inner))
+        {
+            return Err(WidgetError::AlreadyParented);
+        }
+        let id = WidgetCssChildId(OwnerId::new());
+        children.insert(position, WidgetCssChild { id, widget: weak });
+        Ok(id)
+    }
+
+    pub(crate) fn insert_after(
+        &self,
+        child: &WidgetState,
+        previous: Option<WidgetCssChildId>,
+    ) -> Result<WidgetCssChildId, WidgetError> {
+        let position = self.position_after(previous)?;
+        self.insert_at(child, position)
+    }
+
+    pub(crate) fn append(&self, child: &WidgetState) -> Result<WidgetCssChildId, WidgetError> {
+        let position = self.0.children.borrow().len();
+        self.insert_at(child, position)
+    }
+
+    pub(crate) fn move_after(
+        &self,
+        id: WidgetCssChildId,
+        previous: Option<WidgetCssChildId>,
+    ) -> Result<(), WidgetError> {
+        self.live_root()?;
+        if previous == Some(id) {
+            return Ok(());
+        }
+        let target = self.position_after(previous)?;
+        let mut children = self.0.children.borrow_mut();
+        let source = children
+            .iter()
+            .position(|entry| entry.id == id)
+            .ok_or(WidgetError::HierarchyUnavailable)?;
+        let target = if target > source { target - 1 } else { target };
+        let entry = children.remove(source);
+        children.insert(target, entry);
+        Ok(())
+    }
+
+    pub(crate) fn remove(&self, id: WidgetCssChildId) -> bool {
+        self.0.remove(id)
+    }
+
+    fn lease(&self, id: WidgetCssChildId) -> WidgetCssChildLease {
+        WidgetCssChildLease {
+            order: Rc::downgrade(&self.0),
+            id,
+            armed: Cell::new(true),
+        }
+    }
+
+    pub(crate) fn admit_after(
+        &self,
+        child: &WidgetState,
+        previous: Option<WidgetCssChildId>,
+    ) -> Result<WidgetCssChildLease, WidgetError> {
+        Ok(self.lease(self.insert_after(child, previous)?))
+    }
+
+    pub(crate) fn admit_append(
+        &self,
+        child: &WidgetState,
+    ) -> Result<WidgetCssChildLease, WidgetError> {
+        Ok(self.lease(self.append(child)?))
+    }
+}
+
+impl WidgetCssOrder {
+    pub(crate) fn observe(
+        &self,
+        child: Option<&WidgetState>,
+    ) -> Result<WidgetCssOrderObservation, WidgetError> {
+        let target = match child {
+            Some(child) => {
+                let weak = child.downgrade();
+                let id = self
+                    .0
+                    .children
+                    .borrow()
+                    .iter()
+                    .find(|entry| Weak::ptr_eq(&entry.widget.inner, &weak.inner))
+                    .map(|entry| entry.id)
+                    .ok_or(WidgetError::HierarchyUnavailable)?;
+                Some(id)
+            }
+            None => None,
+        };
+        self.observe_target(target)
+    }
+
+    // Counts visible children plus the target itself when it is live but hidden.
+    pub(crate) fn observe_target(
+        &self,
+        target: Option<WidgetCssChildId>,
+    ) -> Result<WidgetCssOrderObservation, WidgetError> {
+        let root = self
+            .0
+            .root
+            .upgrade()
+            .ok_or(WidgetError::HierarchyUnavailable)?;
+        root.ensure_live()?;
+        if !self.0.active.get() {
+            return Err(WidgetError::HierarchyUnavailable);
+        }
+        let Some(target) = target else {
+            return Ok(WidgetCssOrderObservation {
+                target: None,
+                position: None,
+                nodes: Vec::new(),
+            });
+        };
+        let children: Vec<_> = self
+            .0
+            .children
+            .borrow()
+            .iter()
+            .map(|entry| (entry.id, entry.widget.upgrade()))
+            .collect();
+        let mut index = None;
+        let mut nodes = Vec::new();
+        for (id, widget) in children {
+            let Some(widget) = widget.filter(|widget| !widget.is_destroyed()) else {
+                continue;
+            };
+            if widget.is_visible() || id == target {
+                if id == target {
+                    index = Some(nodes.len());
+                }
+                nodes.push(widget.css_sibling_node()?);
+            }
+        }
+        let index = index.ok_or(WidgetError::HierarchyUnavailable)?;
+        let position = crate::css::CssSiblingPosition::new(
+            u32::try_from(index).map_err(|_| WidgetError::HierarchyUnavailable)?,
+            u32::try_from(nodes.len()).map_err(|_| WidgetError::HierarchyUnavailable)?,
+        )
+        .map_err(|_| WidgetError::HierarchyUnavailable)?;
+        Ok(WidgetCssOrderObservation {
+            target: Some(target),
+            position: Some(position),
+            nodes,
+        })
+    }
+}
+
+impl WidgetState {
+    pub(crate) fn own_css_children(&self) -> Result<WidgetCssChildrenOwner, WidgetError> {
+        self.ensure_live()?;
+        if self.css_order_owner().is_some() {
+            return Err(WidgetError::HierarchyUnavailable);
+        }
+        let order = Rc::new(WidgetCssOrderInner {
+            root: self.downgrade(),
+            active: Cell::new(true),
+            children: RefCell::new(Vec::new()),
+        });
+        self.inner
+            .styling
+            .css_children
+            .replace(Some(WeakWidgetCssOrder(Rc::downgrade(&order))));
+        Ok(WidgetCssChildrenOwner(order))
+    }
+
+    pub(crate) fn css_order_owner(&self) -> Option<WidgetCssOrder> {
+        self.inner
+            .styling
+            .css_children
+            .borrow()
+            .as_ref()
+            .and_then(WeakWidgetCssOrder::upgrade)
+    }
 }
 
 /// A retained Rust text context owns font/style inputs independently of the widget; the cached
@@ -1142,6 +1535,8 @@ pub(super) struct WidgetStyling {
     pub(super) font_map: RefCell<Option<crate::font_chooser::FontMap>>,
     label_render_services: RefCell<Option<Rc<LabelRenderServices>>>,
     raster_services: RefCell<Option<RasterServices>>,
+    pub(super) accessible: RefCell<Option<crate::accessibility::Accessible>>,
+    pub(super) creating_accessible: Cell<bool>,
     pub(super) class: RefCell<Option<WidgetStyleClass>>,
     pub(super) builtin_class: Cell<bool>,
     pub(super) context: RefCell<Option<crate::style_context::StyleContext>>,
@@ -1150,6 +1545,7 @@ pub(super) struct WidgetStyling {
     css_node_name: RefCell<Option<String>>,
     paned: RefCell<Option<crate::paned::WeakPaned>>,
     widget_box: RefCell<Option<crate::widget_box::WeakWidgetBox>>,
+    css_children: RefCell<Option<WeakWidgetCssOrder>>,
     creating: Cell<bool>,
     style_parent: RefCell<Option<WeakWidgetState>>,
     pub(super) pending_update: Cell<Option<OwnerId>>,

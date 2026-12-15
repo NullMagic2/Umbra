@@ -695,20 +695,17 @@ impl UiController {
                 .model
                 .lock()
                 .map(|m| m.settings.selection_toolbar_delay_ms)
-                .unwrap_or(700);
+                .unwrap_or(crate::settings::MIN_TOOLBAR_DELAY_MS);
             if self.last_ui_activity.elapsed() >= Duration::from_millis(idle_ms) {
                 self.toolbar_armed = false;
                 if let Some(stc) = self.active_editor() {
                     let sel = editor::selection(&stc);
                     let has_selection = sel.end > sel.start;
                     let has_content = stc.get_length() > 0;
-                    // Offer actions while the user is working in this editor: either it holds
-                    // keyboard focus in the active main window, or the pointer rests over it
-                    // (no click needed). Never while Preferences is open.
+                    // Keyboard selection alone does not start a pointer hover.
                     let preferences_open = self.preferences_window.as_ref().is_some_and(|d| d.is_valid() && d.is_shown());
                     let hovering = self.last_pointer_client;
-                    let focused = self.frame_active && stc.has_focus();
-                    if !preferences_open && (focused || hovering.is_some()) && (has_selection || has_content) {
+                    if !preferences_open && self.frame_active && hovering.is_some() && (has_selection || has_content) {
                         let editor_bg = self
                             .model
                             .lock()
@@ -4443,7 +4440,7 @@ fn bind_editor_events(stc: StyledTextCtrl) {
     });
     // Floating bar rules: any editor activity (typing, caret/selection/scroll change, clicks,
     // wheel, pointer movement) hides it and restarts the idle timer; it reappears only once the
-    // editor has been idle for `selection_toolbar_delay_ms` (default 700 ms).
+    // editor has been idle for `selection_toolbar_delay_ms` (default 1 second).
     stc.on_stc_update_ui(move |_| {
         with_ui(|ui| {
             ui.note_editor_activity();

@@ -3,12 +3,15 @@ mod assistant;
 mod changes;
 mod dialogs;
 mod editor;
-mod menu;
-mod markdown;
 mod interaction;
+mod markdown;
+mod menu;
 mod panel;
-mod transcript;
+mod project_tree;
+mod selector;
 mod toolbar;
+mod transcript;
+use selector::Selector;
 
 use crate::{
     agent::{self, ModelInfo},
@@ -82,19 +85,20 @@ struct Ui {
     runtime: ApplicationRuntime,
     window: Window,
     styles: tk::css::CssProvider,
-    dialogs: Vec<Window>,
+    dialogs: Vec<tk::dialog::DialogWindow>,
     model: AppModel,
     tx: Sender,
     clipboard: tk::text_view::TextViewClipboardServices,
-    editor: TextView,
-    tints: Rc<changes::Tints>,
+    page: Rc<editor::Page>,
+    pages: Vec<Rc<editor::Page>>,
+    key_editor: Rc<std::cell::RefCell<TextView>>,
     review: Button,
-    changed: Rc<Cell<bool>>,
     surface: tk::surface::RgbaPixel,
     indent: Rc<std::cell::RefCell<crate::settings::IndentMode>>,
     language: Rc<std::cell::RefCell<String>>,
-    tabs: WidgetBox,
-    status: Label,
+    tabs: tk::notebook::Notebook,
+    syncing_tabs: Rc<Cell<bool>>,
+    status: tk::statusbar::Statusbar,
     position: Label,
     caret: Option<(usize, usize)>,
     provider: Label,
@@ -104,11 +108,9 @@ struct Ui {
     attach: Button,
     remove_images: Button,
     autoscroll: tk::CheckButton,
-    _dividers: [tk::gesture::GestureDrag; 3],
-    _gutter_scroll: tk::event_controller::EventControllerScroll,
     history: HashMap<u64, editor::Undo>,
-    tab_cache: HashMap<u64, editor::CachedTab>,
-    sidebar: WidgetBox,
+    sidebar: project_tree::ProjectTree,
+    recent: menu::RecentMenus,
     expanded: std::collections::HashSet<String>,
     toggled_dirs: std::collections::HashSet<PathBuf>,
     directory_rows: HashMap<PathBuf, usize>,
@@ -117,9 +119,9 @@ struct Ui {
     transcript: TextView,
     prompt: TextView,
     assistant: WidgetBox,
-    model_button: Button,
+    model_selector: Selector,
     popup: Option<tk::menu::Menu>,
-    tools: Button,
+    tools: Selector,
     models: Vec<ModelInfo>,
     model_refresh: u64,
     cancel: Option<Arc<AtomicBool>>,
@@ -129,9 +131,7 @@ struct Ui {
     images: Vec<ImageAttachment>,
     grants: Vec<PathBuf>,
     log: transcript::Transcript,
-    selection: Vec<tk::gesture::GestureDrag>,
-    toolbar: toolbar::Toolbar,
-    gutter: TextView,
+    _chat_selection: Vec<tk::gesture::GestureDrag>,
 }
 fn row() -> WidgetBox {
     WidgetBox::new(BoxOrientation::Horizontal, 6)
@@ -201,7 +201,12 @@ fn text_view(
     code: bool,
     editable: bool,
 ) -> Result<TextView> {
-    configure_view(Rc::new(changes::Tints::default()), clipboard, code, editable)
+    configure_view(
+        Rc::new(changes::Tints::default()),
+        clipboard,
+        code,
+        editable,
+    )
 }
 fn configure_view(
     tints: Rc<changes::Tints>,
@@ -229,7 +234,9 @@ fn configure_view(
 fn scrolled(child: impl WidgetObject) -> Result<tk::ScrolledWindow> {
     let child = OwnedWidget::new(child);
     let scroll = tk::ScrolledWindow::new()?;
-    scroll.widget().set_name(child.widget_state().name().as_deref())?;
+    scroll
+        .widget()
+        .set_name(child.widget_state().name().as_deref())?;
     scroll.set_overlay_scrolling(false)?;
     for bar in [scroll.hscrollbar(), scroll.vscrollbar()] {
         bar.set_steppers(tk::scrollbar::ScrollbarSteppers {
@@ -251,8 +258,11 @@ fn toggle(widget: &WidgetBox) -> Result {
 }
 impl Ui {
     fn status(&self, text: impl AsRef<str>) {
-        let _ = self.status.set_text(
-            text.as_ref()
+        let _ = self.status.remove_all(0);
+        let _ = self.status.push(
+            0,
+            &text
+                .as_ref()
                 .lines()
                 .next()
                 .unwrap_or("")
@@ -298,16 +308,17 @@ impl Ui {
             .unwrap_or_else(|| (width / 4 - 10).clamp(345, 520))
             .clamp(MIN_AGENT, available - tree_width);
         let root = WidgetBox::new(BoxOrientation::Vertical, 0);
-        let bar = menu::bar(&runtime, &tx, model.settings.ui_language)?;
+        let (bar, recent) = menu::bar(&runtime, &tx, model.settings.ui_language)?;
         let chrome = tk::surface::RgbaPixel::new(250, 250, 250, 255);
-        background(&bar, chrome)?;
+
         bar.widget().set_size_request(-1, 26)?;
         add(&root, bar, false)?;
 
-        let body = WidgetBox::new(BoxOrientation::Horizontal, 0);
+        let body = tk::paned::Paned::horizontal();
+        let right = tk::paned::Paned::horizontal();
         let project = WidgetBox::new(BoxOrientation::Vertical, 0);
         project.widget().set_name(Some("project"))?;
-        let sidebar = WidgetBox::new(BoxOrientation::Vertical, 0);
+        let sidebar = project_tree::ProjectTree::new(&tx)?;
         let heading = label(&project, "  PROJECT", false)?;
         heading.widget().set_name(Some("section"))?;
         heading.widget().set_size_request(-1, 32)?;
@@ -320,74 +331,26 @@ impl Ui {
                 top: 0,
                 bottom: 4,
             })?;
-        scroll.set_child(Some(OwnedWidget::new(sidebar.clone())))?;
+        scroll.set_child(Some(OwnedWidget::new(sidebar.view.clone())))?;
         add(&project, scroll, true)?;
-        project.widget().set_size_request(tree_width, -1)?;
-        add(&body, project.clone(), false)?;
+        project.widget().set_size_request(MIN_TREE, -1)?;
         let center = WidgetBox::new(BoxOrientation::Vertical, 0);
-        let tabs = WidgetBox::new(BoxOrientation::Horizontal, 2);
-        background(&tabs, tk::surface::RgbaPixel::new(228, 230, 233, 255))?;
-        tabs.widget().set_size_request(-1, 39)?;
-        add(&center, tabs.clone(), false)?;
-        let code = WidgetBox::new(BoxOrientation::Horizontal, 0);
-        let tints = Rc::new(changes::Tints::default());
-        let editor = configure_view(tints.clone(), &clipboard, true, true)?;
-        editor.set_left_margin(10)?;
-        let gutter = text_view(&clipboard, true, false)?;
-        gutter.widget().set_name(Some("gutter"))?;
-        gutter.set_cursor_visible(false)?;
-        add(&code, gutter.clone(), false)?;
-        editor.widget().set_name(Some("source"))?;
-        let toolbar = toolbar::Toolbar::new(&code, &editor, &tx)?;
-        gutter.set_vadjustment(Some(editor.get_vadjustment()))?;
-        add(&center, code, true)?;
+        let tabs = tk::notebook::Notebook::new();
+        tabs.set_scrollable(true)?;
+        let syncing_tabs = Rc::new(Cell::new(false));
+        let blocked = syncing_tabs.clone();
+        let switch = tx.clone();
+        tabs.connect_switch_page(move |request| {
+            if !blocked.get() {
+                let index = request.index;
+                let _ = switch.send(Box::new(move |ui| ui.activate(index)));
+            }
+        });
+        add(&center, tabs.clone(), true)?;
+
         let assistant = WidgetBox::new(BoxOrientation::Vertical, 6);
-        let divider =
-            |pane: &WidgetBox, direction: i32, min: i32| -> Result<tk::gesture::GestureDrag> {
-                let grip = Button::new("");
-                grip.set_focus_on_click(false)?;
-                grip.widget().set_name(Some("divider"))?;
-                grip.widget().set_size_request(GRIP, -1)?;
-                panel::resize_cursor(&grip, runtime.context())?;
-                add(&body, grip.clone(), false)?;
-                let drag = tk::gesture::GestureDrag::new(&grip.widget())?;
-                drag.controller()
-                    .set_propagation_phase(tk::event_controller::PropagationPhase::Capture)?;
-                // The handle moves during the drag, so measure motion in screen coordinates.
-                let gesture = drag.downgrade();
-                let pointer = move || {
-                    let g = gesture.upgrade()?;
-                    let event = g.get_last_event(g.get_current_sequence())?;
-                    Some(event.get_root_coords()?.x.round() as i32)
-                };
-                let pane = pane.widget().downgrade();
-                let middle = center.widget().downgrade();
-                let start = Rc::new(Cell::new((0, 0, 0)));
-                let begin = start.clone();
-                let initial = pane.clone();
-                let press = pointer.clone();
-                drag.connect_drag_begin(move |_| {
-                    if let (Some(x), Some(pane), Some(editor)) =
-                        (press(), initial.upgrade(), middle.upgrade())
-                    {
-                        let width = pane.allocation().width;
-                        begin.set((x, width, width + editor.allocation().width - MIN_EDITOR));
-                    }
-                });
-                drag.connect_drag_update(move |_| {
-                    if let (Some(x), Some(pane)) = (pointer(), pane.upgrade()) {
-                        let (origin, width, max) = start.get();
-                        let next = (width + direction * (x - origin)).clamp(min, max.max(min));
-                        let _ = pane.set_size_request(next, -1);
-                    }
-                });
-                Ok(drag)
-            };
-        let left = divider(&project, 1, MIN_TREE)?;
-        add(&body, center.clone(), true)?;
-        let right = divider(&assistant, -1, MIN_AGENT)?;
         assistant.widget().set_name(Some("agent"))?;
-        assistant.widget().set_size_request(agent_width, -1)?;
+        assistant.widget().set_size_request(MIN_AGENT, -1)?;
         let panel = WidgetBox::new(BoxOrientation::Vertical, 6);
         pad(&panel, 6)?;
         panel.widget().set_margin_top(7)?;
@@ -401,9 +364,23 @@ impl Ui {
         let provider = label(&models, model.settings.ai_provider.api_label(), false)?;
         provider.widget().set_name(Some("provider"))?;
         provider.widget().set_size_request(CAPTION_WIDTH, 34)?;
-        let model_button = panel::choice(&models, &tx, Self::model_dialog)?;
+        let model_selector = Selector::new(&models, 80)?;
+        let choose = tx.clone();
+        model_selector.changed(move |i| {
+            let _ = choose.send(Box::new(move |ui| {
+                let Some(model) = ui.models.get(i) else {
+                    return ui.refresh_models();
+                };
+                ui.model
+                    .settings
+                    .set_active_model_key(Some(model.id.clone()));
+                ui.model.save_settings()?;
+                ui.update_model()
+            }));
+        });
         let buttons = WidgetBox::new(BoxOrientation::Horizontal, 3);
         buttons.widget().set_size_request(ACTIONS_WIDTH, -1)?;
+        buttons.set_homogeneous(true)?;
         for (icon, fallback, tip, run) in [
             (
                 "view-refresh",
@@ -421,7 +398,7 @@ impl Ui {
             let b = control(
                 action(&buttons, fallback, &tx, run)?,
                 "icon",
-                20,
+                30,
                 Some(icon),
             )?;
             b.widget().set_tooltip_text(Some(tip))?;
@@ -432,7 +409,15 @@ impl Ui {
         label(&modes, "Tools:", false)?
             .widget()
             .set_size_request(CAPTION_WIDTH, 34)?;
-        let tools = panel::choice(&modes, &tx, Self::tools_dialog)?;
+        let tools = Selector::new(&modes, 80)?;
+        let choose = tx.clone();
+        tools.changed(move |i| {
+            let _ = choose.send(Box::new(move |ui| {
+                ui.model.settings.tool_execution_mode = ToolExecutionMode::from_index(i);
+                ui.model.save_settings()?;
+                ui.update_model()
+            }));
+        });
         let buttons = WidgetBox::new(BoxOrientation::Horizontal, 3);
         buttons.widget().set_size_request(ACTIONS_WIDTH, -1)?;
         let remove_images = control(
@@ -496,24 +481,11 @@ impl Ui {
         markdown::init(&transcript)?;
         transcript.get_buffer().set_text("Agent ready.")?;
         let transcript_scroll = scrolled(transcript.clone())?;
-        add(&panel, transcript_scroll.clone(), true)?;
-
-        // Horizontal drag divider to resize the AI transcript vs. user prompt area.
-        const HGRIP: i32 = 6;
         const MIN_PROMPT_H: i32 = 34;
-        const MIN_TRANSCRIPT_H: i32 = 96;
-        let hgrip = Button::new("");
-        hgrip.set_label_option(None)?;
-        hgrip.set_focus_on_click(false)?;
-        hgrip.widget().set_name(Some("hdivider"))?;
-        hgrip.widget().set_size_request(-1, HGRIP)?;
-        hgrip
-            .widget()
-            .set_tooltip_text(Some("Drag to resize AI transcript and prompt"))?;
-        panel::resize_cursor_named(&hgrip, "row-resize", runtime.context())?;
-        add(&panel, hgrip.clone(), false)?;
-
-        let image_status = label(&panel, "", false)?;
+        transcript_scroll.widget().set_size_request(-1, 96)?;
+        let split = tk::paned::Paned::vertical();
+        let compose = WidgetBox::new(BoxOrientation::Vertical, 6);
+        let image_status = label(&compose, "", false)?;
         image_status.widget().set_name(Some("images"))?;
         image_status.set_ellipsize(tk::TextEllipsizeMode::End)?;
         image_status.set_width_chars(1)?;
@@ -527,7 +499,7 @@ impl Ui {
         })?;
         thumb_scroll.set_propagate_natural_height(true)?;
         thumb_scroll.widget().set_no_show_all(true)?;
-        add(&panel, thumb_scroll.clone(), false)?;
+        add(&compose, thumb_scroll.clone(), false)?;
         thumb_scroll.widget().hide()?;
 
         let controls = WidgetBox::new(BoxOrientation::Horizontal, 4);
@@ -550,42 +522,6 @@ impl Ui {
         add(&prompt_box, prompt_scroll, true)?;
         add(&controls, prompt_box.clone(), true)?;
 
-        let hdivider = {
-            let drag = tk::gesture::GestureDrag::new(&hgrip.widget())?;
-            drag.controller()
-                .set_propagation_phase(tk::event_controller::PropagationPhase::Capture)?;
-            let gesture = drag.downgrade();
-            let pointer_y = move || {
-                let g = gesture.upgrade()?;
-                let event = g.get_last_event(g.get_current_sequence())?;
-                Some(event.get_root_coords()?.y.round() as i32)
-            };
-            let target = prompt_box.widget().downgrade();
-            let top_pane = transcript_scroll.widget().downgrade();
-            let start = Rc::new(Cell::new((0i32, MIN_PROMPT_H, 420i32)));
-            let begin = start.clone();
-            let initial = target.clone();
-            let press = pointer_y.clone();
-            drag.connect_drag_begin(move |_| {
-                if let (Some(y), Some(prompt_w), Some(top_w)) =
-                    (press(), initial.upgrade(), top_pane.upgrade())
-                {
-                    let h = prompt_w.allocation().height.max(MIN_PROMPT_H);
-                    let max_h = (h + top_w.allocation().height - MIN_TRANSCRIPT_H)
-                        .clamp(MIN_PROMPT_H, 480);
-                    begin.set((y, h, max_h));
-                }
-            });
-            drag.connect_drag_update(move |_| {
-                if let (Some(y), Some(prompt_w)) = (pointer_y(), target.upgrade()) {
-                    let (origin_y, height, max_h) = start.get();
-                    // Dragging upward (smaller y) grows the prompt; dragging downward shrinks it.
-                    let next = (height + (origin_y - y)).clamp(MIN_PROMPT_H, max_h);
-                    let _ = prompt_w.set_size_request(-1, next);
-                }
-            });
-            drag
-        };
         let attach = control(
             action(&controls, "▧", &tx, Ui::attach_image_action)?,
             "icon",
@@ -650,40 +586,49 @@ impl Ui {
             84,
             Some("process-stop"),
         )?;
-        add(&panel, controls, false)?;
-        add(&body, assistant.clone(), false)?;
+        add(&compose, controls, true)?;
+        split.pack_first(OwnedWidget::new(transcript_scroll), true, false)?;
+        split.pack_second(OwnedWidget::new(compose), false, false)?;
+        add(&panel, split, true)?;
+        center.widget().set_size_request(MIN_EDITOR, -1)?;
+        right.pack_first(OwnedWidget::new(center), true, false)?;
+        right.pack_second(OwnedWidget::new(assistant.clone()), false, false)?;
+        right.set_position(width - tree_width - agent_width - 2 * GRIP)?;
+        body.pack_first(OwnedWidget::new(project.clone()), false, false)?;
+        body.pack_second(OwnedWidget::new(right), true, false)?;
+        body.set_position(tree_width)?;
         add(&root, body, true)?;
-        let footer = row();
+        let status = tk::statusbar::Statusbar::new()?;
+        let footer = status.get_message_area();
         background(&footer, chrome)?;
         footer.widget().set_size_request(-1, 24)?;
-        let status = label(&footer, "", true)?;
-        status.set_ellipsize(tk::TextEllipsizeMode::End)?;
-        status.set_width_chars(1)?;
+        status.label().set_ellipsize(tk::TextEllipsizeMode::End)?;
+        status.label().set_width_chars(1)?;
         let review = action(&footer, "Model changes", &tx, Self::review_changes)?;
         review.widget().set_no_show_all(true)?;
         review.widget().set_name(Some("review"))?;
         let position = label(&footer, "", false)?;
-        for l in [&position, &status] {
+        for l in [&position, &status.label()] {
             l.widget().set_name(Some("status"))?;
         }
         position
             .widget()
             .set_size_request((width / 3).clamp(300, 475), -1)?;
-        add(&root, footer, false)?;
+        add(&root, status.clone(), false)?;
         window.set_child(Some(&OwnedWidget::new(root)))?;
-        use tk::event_controller::{ControllerScrollFlags, EventControllerScroll};
-        let gutter_scroll =
-            EventControllerScroll::new(&gutter.widget(), ControllerScrollFlags::VERTICAL)?;
-        let vertical = editor.get_vadjustment();
-        gutter_scroll.connect_scroll(move |d| {
-            let _ = vertical.set_value(vertical.get_value() + d.y * 54.);
-        });
-        let changed = Rc::new(Cell::new(false));
         let folder = model
             .tool_working_directory()
             .unwrap_or(std::env::current_dir()?);
-        menu::text_menus(&runtime, &editor, &prompt, &transcript)?;
-        let selection = interaction::setup(&editor, &prompt, &transcript, &tx)?;
+        menu::text_menus(&runtime, &[&prompt, &transcript], &prompt)?;
+        let chat_selection = interaction::setup(&[(&prompt, false), (&transcript, true)], &tx)?;
+        let page = editor::Page::new(
+            model.active_document().unwrap().id,
+            &runtime,
+            &clipboard,
+            &tx,
+            &prompt,
+        )?;
+        let key_editor = Rc::new(std::cell::RefCell::new(page.editor.clone()));
         let mut ui = Self {
             runtime,
             window,
@@ -697,12 +642,14 @@ impl Ui {
             model,
             tx,
             clipboard,
-            editor,
-            tints,
+            page,
+            pages: Vec::new(),
+            key_editor,
             review,
-            changed,
+
             language: Default::default(),
             tabs,
+            syncing_tabs,
             status,
             position,
             caret: None,
@@ -713,9 +660,8 @@ impl Ui {
             attach,
             remove_images,
             autoscroll,
-            _dividers: [left, right, hdivider],
-            _gutter_scroll: gutter_scroll,
             sidebar,
+            recent,
             expanded: Default::default(),
             toggled_dirs: Default::default(),
             directory_rows: Default::default(),
@@ -723,9 +669,8 @@ impl Ui {
             folder,
             dialogs: vec![],
             history: HashMap::new(),
-            tab_cache: HashMap::new(),
             assistant,
-            model_button,
+            model_selector,
             popup: None,
             tools,
             transcript,
@@ -739,13 +684,11 @@ impl Ui {
             images: vec![],
             grants: vec![],
             log: transcript::Transcript::default(),
-            selection,
-            toolbar,
-            gutter,
+            _chat_selection: chat_selection,
         };
+        ui.refresh_recent()?;
         ui.update_model()?;
-        ui.load_tab()?;
-        ui.refresh_files()?;
+        ui.load_tab_inner(true)?;
         ui.index();
         Ok(ui)
     }
@@ -755,7 +698,7 @@ impl Ui {
         key.controller()
             .set_propagation_phase(PropagationPhase::Capture)?;
         let tx = self.tx.clone();
-        let editor = self.editor.downgrade();
+        let editor = self.key_editor.clone();
         let indent = self.indent.clone();
         let language = self.language.clone();
         key.connect_key_pressed(move |e| {
@@ -764,9 +707,7 @@ impl Ui {
                 && matches!(e.keyval, 0xff0d | 0xff09)
                 && !matches!(*indent, crate::settings::IndentMode::Disabled)
             {
-                let Some(view) = editor.upgrade() else {
-                    return false;
-                };
+                let view = editor.borrow().clone();
                 if !view.widget().is_focus() {
                     return false;
                 }
@@ -871,9 +812,14 @@ pub fn run(model: AppModel) -> Result {
         init.init_check(&mut vec!["umbra-code-editor".into()]),
         Duration::from_secs(20),
     )? {
-        return Err("HexTk requires an X11 or XWayland display".into());
+        return Err("HexTk requires a Wayland or X11 display".into());
     }
     let display = manager.get_default_display().ok_or("No default display")?;
+    // Use the same retained software renderer on X11 and Wayland. This also
+    // keeps Wayland child updates off the shared GPU swapchain during resize.
+    if std::env::var_os("HEXTK_GPU").is_none() {
+        tk::set_gpu_preference(tk::GpuPreference::Cpu);
+    }
     let provider = tk::css::CssProvider::new();
     let theme = crate::syntax::SyntaxEngine::theme_for(
         &model.settings,
@@ -919,11 +865,12 @@ pub fn run(model: AppModel) -> Result {
         }
     })?;
     ui.window.widget().show_all()?;
-    ui.gutter
+    ui.page
+        .gutter
         .widget()
         .set_visible(ui.model.settings.show_line_numbers)?;
     ui.window
-        .set_focus(Some(&OwnedWidget::new(ui.editor.clone())))?;
+        .set_focus(Some(&OwnedWidget::new(ui.page.editor.clone())))?;
     if let Some(error) = ui.window.take_native_error() {
         return Err(Box::new(error));
     }
@@ -931,15 +878,18 @@ pub fn run(model: AppModel) -> Result {
         ui.status(e.to_string());
     }
     let step = move |transcript: bool| {
-        for window in std::iter::once(&ui.window).chain(&ui.dialogs) {
+        for window in
+            std::iter::once(ui.window.clone()).chain(ui.dialogs.iter().map(|d| d.window()))
+        {
             if let Some(e) = window.widget().take_native_draw_error() {
                 eprintln!("Umbra window drawing failed: {e:?}");
             }
         }
-        if let Some(e) = ui.editor.take_error() {
+        if let Some(e) = ui.page.editor.take_error() {
             eprintln!("editor error: {e}");
         }
-        if let Err(e) = ui.sync()
+        if let Err(e) = ui
+            .sync()
             .and_then(|_| ui.update_position())
             .and_then(|_| ui.update_toolbar())
         {
@@ -954,7 +904,7 @@ pub fn run(model: AppModel) -> Result {
                 return false;
             }
         }
-        ui.dialogs.retain(|w| !w.widget().is_destroyed());
+        ui.dialogs.retain(|w| !w.window().widget().is_destroyed());
         if ui.log.dirty && transcript {
             let buf = ui.transcript.get_buffer();
             let title = crate::i18n::tr(ui.model.settings.ui_language, "agent.thinking");
@@ -965,10 +915,18 @@ pub fn run(model: AppModel) -> Result {
             let result = match text.strip_prefix(&ui.log.displayed) {
                 Some(tail) if !ui.log.displayed.is_empty() => {
                     let spans = &ui.log.format.spans;
-                    if spans.starts_with(&previous) && spans[previous.len()..].iter().all(|(r,_)| r.start >= ui.log.displayed.len()) {
+                    if spans.starts_with(&previous)
+                        && spans[previous.len()..]
+                            .iter()
+                            .all(|(r, _)| r.start >= ui.log.displayed.len())
+                    {
                         styled = ui.log.displayed.len();
                     }
-                    if tail.is_empty() { Ok(()) } else { buf.insert(buf.end_iter(), tail).map(|_| ()) }
+                    if tail.is_empty() {
+                        Ok(())
+                    } else {
+                        buf.insert(buf.end_iter(), tail).map(|_| ())
+                    }
                 }
                 _ => buf.set_text(&text),
             };
@@ -977,10 +935,14 @@ pub fn run(model: AppModel) -> Result {
                     if styled == 0 {
                         let _ = buf.remove_all_tags(buf.start_iter(), buf.end_iter());
                     }
-                    if let Err(e)=ui.log.format.apply(&ui.transcript, styled) {ui.status(e.to_string());}
+                    if let Err(e) = ui.log.format.apply(&ui.transcript, styled) {
+                        ui.status(e.to_string());
+                    }
                     ui.log.displayed = text;
                     if ui.model.settings.autoscroll {
-                        let _ = ui.transcript.scroll_to_iter(buf.end_iter(), 0., true, 0., 1.);
+                        let _ = ui
+                            .transcript
+                            .scroll_to_iter(buf.end_iter(), 0., true, 0., 1.);
                     }
                 }
                 Err(error) => ui.status(error.to_string()),

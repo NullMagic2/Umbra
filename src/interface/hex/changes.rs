@@ -134,14 +134,14 @@ impl TextViewClass for Tints {
 impl Ui {
     pub(super) fn refresh_changes(&self) -> Result {
         let doc = self.model.active_document().unwrap();
-        if Arc::ptr_eq(&self.tints.changes.borrow(), &doc.model_changes) {
-            return Ok(());
-        }
-        self.tints.changes.replace(doc.model_changes.clone());
         self.review
             .widget()
             .set_visible(!doc.model_changes.is_empty())?;
-        self.editor.widget().queue_draw()?;
+        if Arc::ptr_eq(&self.page.tints.changes.borrow(), &doc.model_changes) {
+            return Ok(());
+        }
+        self.page.tints.changes.replace(doc.model_changes.clone());
+        self.page.editor.widget().queue_draw()?;
         Ok(())
     }
 
@@ -152,13 +152,13 @@ impl Ui {
         let (w, root) = self.dialog("Model changes", 790, 520)?;
         let view = self.diff_view(&text)?;
         add(&root, scrolled(view)?, true)?;
-        let close = w.downgrade();
+        let close = w.window().downgrade();
         button(&root, "Close", move || {
             if let Some(w) = close.upgrade() {
                 w.widget().destroy();
             }
         })?;
-        w.widget().show_all()?;
+        w.window().widget().show_all()?;
         Ok(())
     }
 

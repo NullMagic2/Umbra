@@ -73,7 +73,7 @@ fn rounded_framed(draw: &WidgetDraw, a: tk::GdkRectangle, radius: i32, border: P
 
 pub(super) enum Frame {
     Button,
-    Choice,
+
     Check,
     Radio,
     Prompt,
@@ -171,20 +171,6 @@ pub(super) fn frame(widget: &WidgetState, style: Frame) -> Result {
             Pixel::new(255, 255, 255, 255)
         };
         rounded_framed(draw, a, 6, border, face);
-        if matches!(style, Frame::Choice) {
-            let arrow = if dark {
-                Pixel::new(210, 216, 226, 255)
-            } else {
-                Pixel::new(66, 66, 66, 255)
-            };
-            for dx in -4i32..=4 {
-                let x = a.x + a.width - 16 + dx;
-                let y = a.y + a.height / 2 + 2 - dx.abs();
-                if let Ok(p) = PixelRect::new(x.into(), y.into(), 1, 1) {
-                    let _ = draw.context.fill(p, arrow);
-                }
-            }
-        }
         false
     })?;
     Ok(())
@@ -207,8 +193,8 @@ pub(super) fn control(b: Button, name: &str, width: i32, icon: Option<&str>) -> 
                 _ => [0.24, 0.24, 0.24, 1.],
             };
             svg.render(
-                16,
-                16,
+                32,
+                32,
                 Some(&tk::svg::SvgSymbolicPalette {
                     foreground: ink,
                     success: ink,
@@ -225,56 +211,12 @@ pub(super) fn control(b: Button, name: &str, width: i32, icon: Option<&str>) -> 
                 b.set_image_spacing(5)?;
             }
             b.set_always_show_image(true)?;
-            b.set_image(Some(&tk::image::Image::new_from_pixels(Arc::new(pixels))))?;
+            let image = tk::image::Image::new_from_scaled_pixels(
+                Arc::new(pixels),
+                tk::geometry::PixelDimensions::new(16, 16)?,
+            )?;
+            b.set_image(Some(&image))?;
         }
     }
     Ok(b)
-}
-
-pub(super) fn choice(
-    parent: &WidgetBox,
-    tx: &Sender,
-    open: fn(&mut Ui) -> Result,
-) -> Result<Button> {
-    let b = Button::new("");
-    b.widget().set_name(Some("choice"))?;
-    b.widget().set_size_request(90, 34)?;
-    b.set_xalign(0.)?;
-    frame(&b.widget(), Frame::Choice)?;
-    let tx = tx.clone();
-    b.connect_clicked(move |_| {
-        let _ = tx.send(Box::new(open));
-    })?;
-    add(parent, b.clone(), true)?;
-    Ok(b)
-}
-
-pub(super) fn resize_cursor(grip: &Button, context: tk::context::MainContext) -> Result {
-    resize_cursor_named(grip, "col-resize", context)
-}
-
-pub(super) fn resize_cursor_named(
-    grip: &Button,
-    cursor_name: &'static str,
-    context: tk::context::MainContext,
-) -> Result {
-    let button = grip.downgrade();
-    grip.widget().connect_mapping_changed(move |state| {
-        if !state.current {
-            return;
-        }
-        let Some(window) = button.upgrade().and_then(|b| b.get_event_window()) else {
-            return;
-        };
-        context.spawn_local(async move {
-            if let Ok(cursor) = tk::gdk_desktop::GdkCursor::new_from_name(
-                &window.get_display(),
-                cursor_name,
-                &Default::default(),
-            ) {
-                let _ = window.set_cursor(Some(&cursor)).await;
-            }
-        });
-    })?;
-    Ok(())
 }

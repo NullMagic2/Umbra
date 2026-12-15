@@ -1298,6 +1298,13 @@ impl StyleContext {
         let Some(parent) = widget.checked_container_parent()? else {
             return Ok(None);
         };
+        if let Some(owner) = parent.css_order_owner() {
+            let observation = owner.observe(Some(&widget))?;
+            return Ok(observation.position.map(|position| match mode {
+                CssSiblingsMode::Full => CssSiblingData::Full(observation.nodes, position),
+                _ => CssSiblingData::PositionOnly(position),
+            }));
+        }
         if mode == CssSiblingsMode::PositionOnly
             && let Some(owner) = parent.box_style_owner()
         {
@@ -2464,6 +2471,86 @@ impl Drop for StyleWatch {
     }
 }
 
+/// Private named CSS child node under one context; it follows the parent widget's state flags
+/// and notifies when any context on the parent path changes.
+pub(crate) struct StyleChild(Rc<StyleChildInner>);
+
+struct StyleChildInner {
+    parent: StyleContext,
+    name: String,
+    classes: Vec<String>,
+    flags: Cell<WidgetPathState>,
+    watch: RefCell<Option<StyleWatch>>,
+    changed: Signal<()>,
+}
+
+impl StyleContext {
+    pub(crate) fn named_child(
+        &self,
+        name: &str,
+        classes: &[&str],
+        flags: WidgetPathState,
+    ) -> Result<StyleChild, StyleContextError> {
+        CssNode::new(name, None, classes, flags.css_state())?;
+        let child = StyleChild(Rc::new(StyleChildInner {
+            parent: self.clone(),
+            name: name.to_owned(),
+            classes: classes.iter().map(|class| (*class).to_owned()).collect(),
+            flags: Cell::new(flags),
+            watch: RefCell::new(None),
+            changed: Signal::new(),
+        }));
+        let weak = Rc::downgrade(&child.0);
+        let watch = self.watch_path(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                StyleChild(inner).parent_changed();
+            }
+        });
+        *child.0.watch.borrow_mut() = Some(watch);
+        Ok(child)
+    }
+}
+
+impl StyleChild {
+    // Follows the parent widget's current state flags.
+    fn synchronize_flags(&self) {
+        let flags =
+            self.0.parent.widget().and_then(|widget| {
+                WidgetPathState::from_bits(widget.get_state_flags().bits()).ok()
+            });
+        if let Some(flags) = flags {
+            self.0.flags.set(flags);
+        }
+    }
+
+    fn parent_changed(&self) {
+        self.synchronize_flags();
+        self.0.changed.emit(&());
+    }
+
+    pub(crate) fn connect_changed(&self, callback: impl Fn(&()) + 'static) -> HandlerId {
+        self.0.changed.connect(callback)
+    }
+
+    pub(crate) fn disconnect_changed(&self, handler: HandlerId) {
+        self.0.changed.disconnect(handler);
+    }
+
+    /// Stops following the parent path.
+    pub(crate) fn detach(&self) {
+        drop(self.0.watch.borrow_mut().take());
+    }
+
+    pub(crate) fn capture(&self) -> Result<StyleCapture, StyleContextError> {
+        self.synchronize_flags();
+        let classes: Vec<&str> = self.0.classes.iter().map(String::as_str).collect();
+        self.0
+            .parent
+            .capture()?
+            .child(&self.0.name, &classes, self.0.flags.get())
+    }
+}
+
 #[derive(Clone)]
 struct StyleModifierSource {
     provider: StyleProviderId,
@@ -2833,6 +2920,10 @@ const CONTROL_DEFAULTS: &str = "
     menubar { background-color: #f6f6f7; color: #202329; border-bottom: 1px solid #dcdee2; padding: 0 6px; }
     menubar > menuitem { border-radius: 6px; padding: 5px 10px; margin: 0 1px; }
     menubar > menuitem:hover, menubar > menuitem:selected { background-color: #d8e5f8; color: #202329; }
+    notebook > header { background-color: #e6e8eb; padding: 4px 2px 0 2px; }
+    notebook tab { background-color: #cdd1d6; border-radius: 7px 7px 0 0; margin: 0 2px; padding: 3px 6px; border-bottom: 2px solid transparent; }
+    notebook tab:hover { background-color: #d5e5fa; }
+    notebook tab:checked { background-color: #ffffff; border-bottom-color: #346bcf; }
     button, entry, combobox { border-radius: 8px; }
     button, entry { background-color: #ffffff; color: #202329; border: 1px solid #abb2be; padding: 5px 9px; }
     button:hover { background-color: #d8e5f8; border-color: #3869bb; }

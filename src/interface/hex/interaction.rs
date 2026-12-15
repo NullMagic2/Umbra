@@ -2,14 +2,9 @@ use super::*;
 use crate::interface::reference::{CodeTarget, resolve_code_reference};
 use tk::gesture::GestureDrag;
 
-pub(super) fn setup(
-    editor: &TextView,
-    prompt: &TextView,
-    transcript: &TextView,
-    tx: &Sender,
-) -> Result<Vec<GestureDrag>> {
+pub(super) fn setup(views: &[(&TextView, bool)], tx: &Sender) -> Result<Vec<GestureDrag>> {
     let mut gestures = Vec::new();
-    for (view, chat) in [(editor, false), (prompt, false), (transcript, true)] {
+    for &(view, chat) in views {
         let drag = GestureDrag::new(&view.widget())?;
         drag.set_button(1);
         drag.controller()
@@ -77,7 +72,7 @@ impl Ui {
         } else if self.prompt.widget().is_focus() {
             &self.prompt
         } else {
-            &self.editor
+            &self.page.editor
         }
     }
 
@@ -125,8 +120,8 @@ impl Ui {
             return Ok(());
         }
         self.open(&path)?;
-        self.editor.widget().grab_focus()?;
-        let buf = self.editor.get_buffer();
+        self.page.editor.widget().grab_focus()?;
+        let buf = self.page.editor.get_buffer();
         if line == 0 || line > buf.line_count() {
             return Err("Referenced line outside document".into());
         }
@@ -137,7 +132,7 @@ impl Ui {
             buf.end_iter()
         };
         buf.select_range(pos, end)?;
-        self.editor.scroll_to_iter(pos, 0.05, true, 0., 0.4)?;
+        self.page.editor.scroll_to_iter(pos, 0.05, true, 0., 0.4)?;
         self.status(format!("{}:{line}", path.display()));
         Ok(())
     }

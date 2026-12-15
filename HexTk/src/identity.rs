@@ -18,6 +18,9 @@ impl OwnerId {
         Self(previous + 1)
     }
 
+    pub(crate) fn opaque_bytes(self) -> [u8; 8] {
+        self.0.to_le_bytes()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]

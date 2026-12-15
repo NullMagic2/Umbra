@@ -142,12 +142,7 @@ pub(super) struct WlCursorTheme {
     _private: [u8; 0],
 }
 
-#[repr(C)]
-pub(super) struct PollFd {
-    pub fd: c_int,
-    pub events: i16,
-    pub revents: i16,
-}
+pub(super) use crate::linux_poll::{PollFd, poll};
 
 pub(super) const POLLIN: i16 = 0x0001;
 pub(super) const MFD_CLOEXEC: c_uint = 0x0001;
@@ -162,7 +157,6 @@ pub(super) const F_GETFL: c_int = 3;
 pub(super) const F_SETFL: c_int = 4;
 
 unsafe extern "C" {
-    pub(super) fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
     pub(super) fn memfd_create(name: *const c_char, flags: c_uint) -> c_int;
     pub(super) fn ftruncate(fd: c_int, length: i64) -> c_int;
     pub(super) fn mmap(

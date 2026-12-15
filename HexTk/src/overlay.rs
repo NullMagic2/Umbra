@@ -942,6 +942,13 @@ impl Overlay {
                     }
                 } else if window.is_logically_mapped() {
                     crate::container::wait_window(window, window.hide())?;
+                    // Virtual Wayland children share the parent's pixels.
+                    // Unmapping one does not generate an X11 expose below it.
+                    if window.native_display().worker().is_wayland() {
+                        if let Some(main) = snapshot.main() {
+                            main.widget.queue_draw()?;
+                        }
+                    }
                 }
             }
             if !child.widget.is_visible() {

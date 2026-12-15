@@ -14,13 +14,16 @@ use crate::gdk_event::GdkEvent;
 use crate::gdk_keymap::GdkKeymap;
 use crate::identity::OwnerId;
 use crate::keysym::{KEYVAL_VOID_SYMBOL, keyval_from_name, keyval_name, lower_keyval};
+use crate::localization::TranslationContext;
 use crate::signal::{HandledSignal, HandlerId, Signal};
+use crate::size_group::SizeGroup;
 use crate::widget::{
-    Label, WeakWidgetState, WidgetChange, WidgetClass, WidgetError, WidgetState,
+    Button, Label, WeakWidgetState, WidgetChange, WidgetClass, WidgetError, WidgetState,
 };
-use crate::widget_box::{WidgetBox, WidgetBoxError};
+use crate::widget_box::{WidgetBox, WidgetBoxChildId, WidgetBoxError};
 use crate::widget_layout::{
-    WidgetAxisAllocation, WidgetAxisSize, WidgetBaselines, WidgetLayoutAxis, WidgetLayoutError,
+    WidgetAxisAllocation, WidgetAxisSize, WidgetBaselines, WidgetLayoutAxis, WidgetLayoutDirection,
+    WidgetLayoutError,
 };
 use crate::widget_object::{OwnedWidget, WidgetObject};
 use std::any::Any;
@@ -848,6 +851,10 @@ impl AcceleratorGroup {
         closure.is_some_and(|closure| self.disconnect_internal(Some(closure), false, true))
     }
 
+    /// Removes every entry (a socket ending its embedding drops all grabbed keys).
+    pub(crate) fn disconnect_all(&self) -> bool {
+        self.disconnect_internal(None, false, true)
+    }
 
     // keep_path retains the closure's path binding during map-driven reconnection.
     fn disconnect_internal(
@@ -1852,10 +1859,6 @@ impl AcceleratorLabelWidthClass {
 }
 
 impl WidgetClass for AcceleratorLabelWidthClass {
-    fn can_draw_directly(&self) -> bool {
-        self.parent.can_draw_directly()
-    }
-
     fn map<'a>(&'a self, widget: &'a WidgetState) -> crate::widget::WidgetNativeClassFuture<'a> {
         self.parent.map(widget)
     }
@@ -2934,3 +2937,2023 @@ impl BindingParser {
     }
 }
 
+pub const SHORTCUT_LABEL_SPACING: i16 = 6;
+pub const SHORTCUT_MODIFIER_MINIMUM_WIDTH: i32 = 50;
+const SHORTCUT_KEYBOARD_LABEL_CONTEXT: &str = "keyboard label";
+const SHORTCUT_KEYCAP_CLASS: &str = "keycap";
+const SHORTCUT_DIM_LABEL_CLASS: &str = "dim-label";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShortcutLabelRole {
+    Keycap,
+    Separator,
+    Disabled,
+}
+
+#[derive(Clone)]
+pub struct ShortcutLabelPart {
+    pub role: ShortcutLabelRole,
+    pub text: String,
+    pub label: Label,
+}
+
+#[derive(Debug)]
+pub enum ShortcutLabelError {
+    Widget(WidgetError),
+    Layout(WidgetBoxError),
+    WrongProperty,
+    Image(crate::image::ImageError),
+    Translation(crate::localization::LocaleError),
+    SectionService(String),
+}
+
+impl std::fmt::Display for ShortcutLabelError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "shortcut label: {self:?}")
+    }
+}
+
+impl std::error::Error for ShortcutLabelError {}
+
+impl From<WidgetError> for ShortcutLabelError {
+    fn from(error: WidgetError) -> Self {
+        Self::Widget(error)
+    }
+}
+
+impl From<WidgetBoxError> for ShortcutLabelError {
+    fn from(error: WidgetBoxError) -> Self {
+        Self::Layout(error)
+    }
+}
+
+impl From<crate::image::ImageError> for ShortcutLabelError {
+    fn from(error: crate::image::ImageError) -> Self {
+        Self::Image(error)
+    }
+}
+
+#[derive(Default)]
+struct ShortcutLabelState {
+    accelerator: Option<String>,
+    disabled: Option<String>,
+    parts: Vec<ShortcutLabelPart>,
+    parse_error: Option<AcceleratorError>,
+}
+
+struct ShortcutLabelInner {
+    body: WidgetBox,
+    state: RefCell<ShortcutLabelState>,
+    translations: RefCell<TranslationContext>,
+    policy: AcceleratorPolicy,
+    notify: Signal<&'static str>,
+}
+
+// Malformed syntax keeps GTK's rendered prefix with an inspectable error; each change destroys and
+// repacks the keycap (keycap class, markup) and dim-label separator Labels into the body.
+#[derive(Clone)]
+pub struct ShortcutLabel(Rc<ShortcutLabelInner>);
+
+impl WidgetObject for ShortcutLabel {
+    fn widget_state(&self) -> WidgetState {
+        self.widget()
+    }
+
+    fn show_all_children(&self) -> Result<Vec<OwnedWidget>, WidgetError> {
+        WidgetObject::show_all_children(&self.0.body)
+    }
+}
+
+fn left_to_right_box(orientation: BoxOrientation) -> Result<WidgetBox, ShortcutLabelError> {
+    let body = WidgetBox::new(orientation, SHORTCUT_LABEL_SPACING);
+    body.widget()
+        .set_direction(Some(WidgetLayoutDirection::LeftToRight))?;
+    Ok(body)
+}
+
+impl ShortcutLabel {
+    pub fn new(
+        accelerator: Option<&str>,
+        policy: AcceleratorPolicy,
+    ) -> Result<Self, ShortcutLabelError> {
+        let body = left_to_right_box(BoxOrientation::Horizontal)?;
+        body.widget()
+            .set_constructed_type("GtkShortcutLabel", "box");
+        let label = Self(Rc::new(ShortcutLabelInner {
+            body,
+            policy,
+            notify: Signal::new(),
+            state: RefCell::new(ShortcutLabelState::default()),
+            translations: RefCell::new(TranslationContext::new()),
+        }));
+        label.rebuild()?;
+        label.set_accelerator(accelerator)?;
+        Ok(label)
+    }
+
+    pub fn body(&self) -> WidgetBox {
+        self.0.body.clone()
+    }
+
+    pub fn widget(&self) -> WidgetState {
+        self.0.body.widget()
+    }
+
+    pub fn parts(&self) -> Vec<ShortcutLabelPart> {
+        self.0.state.borrow().parts.clone()
+    }
+
+    pub fn get_accelerator(&self) -> Option<String> {
+        self.0.state.borrow().accelerator.clone()
+    }
+
+    pub fn get_disabled_text(&self) -> Option<String> {
+        self.0.state.borrow().disabled.clone()
+    }
+
+    pub fn parse_error(&self) -> Option<AcceleratorError> {
+        self.0.state.borrow().parse_error
+    }
+
+    pub fn property(&self, name: &str) -> Result<Option<String>, ShortcutLabelError> {
+        match name {
+            "accelerator" => Ok(self.get_accelerator()),
+            "disabled-text" => Ok(self.get_disabled_text()),
+            _ => Err(ShortcutLabelError::WrongProperty),
+        }
+    }
+
+    pub fn set_property(&self, name: &str, value: Option<&str>) -> Result<(), ShortcutLabelError> {
+        match name {
+            "accelerator" => self.set_accelerator(value),
+            "disabled-text" => self.set_disabled_text(value),
+            _ => Err(ShortcutLabelError::WrongProperty),
+        }
+    }
+
+    pub fn set_accelerator(&self, value: Option<&str>) -> Result<(), ShortcutLabelError> {
+        self.update("accelerator", value)
+    }
+
+    /// Catalogs for the gtk30 keyboard label context; the current labels are rebuilt.
+    pub fn set_translation_context(
+        &self,
+        translations: &TranslationContext,
+    ) -> Result<(), ShortcutLabelError> {
+        self.0.translations.replace(translations.clone());
+        self.rebuild()
+    }
+
+    pub fn set_disabled_text(&self, value: Option<&str>) -> Result<(), ShortcutLabelError> {
+        self.update("disabled-text", value)
+    }
+
+    fn update(
+        &self,
+        property: &'static str,
+        value: Option<&str>,
+    ) -> Result<(), ShortcutLabelError> {
+        // Terminal destroy: a destroyed label keeps its value and notifies nothing.
+        self.0.body.widget().ensure_live()?;
+        {
+            let mut state = self.0.state.borrow_mut();
+            let slot = if property == "accelerator" {
+                &mut state.accelerator
+            } else {
+                &mut state.disabled
+            };
+            if slot.as_deref() == value {
+                return Ok(());
+            }
+            *slot = value.map(str::to_owned);
+        }
+        self.rebuild()?;
+        self.0.notify.emit(&property);
+        Ok(())
+    }
+
+    fn rebuild(&self) -> Result<(), ShortcutLabelError> {
+        let (tokens, parse_error) = {
+            let state = self.0.state.borrow();
+            let translations = self.0.translations.borrow();
+            let translate = |message: &str| {
+                translations.translate_with_context(
+                    Some(crate::localization::GTK_COMPAT_TRANSLATION_DOMAIN),
+                    SHORTCUT_KEYBOARD_LABEL_CONTEXT,
+                    message,
+                )
+            };
+            shortcut_label_tokens(
+                state.accelerator.as_deref(),
+                state.disabled.as_deref(),
+                &self.0.policy,
+                &translate,
+            )
+            .map_err(ShortcutLabelError::Translation)?
+        };
+        for child in self.0.body.snapshot().children.into_iter().rev() {
+            self.0.body.remove(child.id)?;
+            child.widget.destroy();
+        }
+        let mut parts = Vec::new();
+        for (role, text, modifier) in tokens {
+            let label = Label::new(&text);
+            let context = label
+                .widget()
+                .get_style_context()
+                .map_err(section_service)?;
+            if role == ShortcutLabelRole::Keycap {
+                context
+                    .add_class(SHORTCUT_KEYCAP_CLASS)
+                    .map_err(section_service)?;
+                label.set_use_markup(true)?;
+            } else {
+                context
+                    .add_class(SHORTCUT_DIM_LABEL_CLASS)
+                    .map_err(section_service)?;
+            }
+            label.widget().show()?;
+            if modifier {
+                label
+                    .widget()
+                    .set_size_request(SHORTCUT_MODIFIER_MINIMUM_WIDTH, -1)
+                    .map_err(section_service)?;
+            }
+            self.0
+                .body
+                .pack_start(OwnedWidget::new(label.clone()), false, true, 0)?;
+            parts.push(ShortcutLabelPart { role, text, label });
+        }
+        let mut state = self.0.state.borrow_mut();
+        state.parse_error = parse_error;
+        state.parts = parts;
+        Ok(())
+    }
+
+    pub fn connect_property_notify(&self, callback: impl Fn(&&'static str) + 'static) -> HandlerId {
+        self.0.notify.connect(callback)
+    }
+
+    pub fn disconnect_property_notify(&self, handler: HandlerId) -> bool {
+        self.0.notify.disconnect(handler)
+    }
+}
+
+type ShortcutLabelTokens = Vec<(ShortcutLabelRole, String, bool)>;
+
+// Space separates alternatives ("/"), "..." ranges ("⋯"), "+" sequences and "&" chords; each
+// chord renders its modifiers then its key. A parse error keeps the tokens produced before it.
+fn shortcut_label_tokens(
+    accelerator: Option<&str>,
+    disabled: Option<&str>,
+    policy: &AcceleratorPolicy,
+    translate: &dyn Fn(&str) -> Result<String, crate::localization::LocaleError>,
+) -> Result<(ShortcutLabelTokens, Option<AcceleratorError>), crate::localization::LocaleError> {
+    let mut tokens = Vec::new();
+    let Some(accelerator) = accelerator.filter(|value| !value.is_empty()) else {
+        push_token(
+            &mut tokens,
+            ShortcutLabelRole::Disabled,
+            disabled.unwrap_or(""),
+            false,
+        );
+        return Ok((tokens, None));
+    };
+    for (alternative_index, alternative) in accelerator.split(' ').enumerate() {
+        if alternative_index != 0 {
+            push_token(&mut tokens, ShortcutLabelRole::Separator, "/", false);
+        }
+        let (first, last) = alternative
+            .split_once("...")
+            .map_or((alternative, None), |(first, last)| (first, Some(last)));
+        for (range_index, endpoint) in std::iter::once(first).chain(last).enumerate() {
+            if range_index != 0 {
+                push_token(&mut tokens, ShortcutLabelRole::Separator, "⋯", false);
+            }
+            for sequence in endpoint.split('+') {
+                for (combination_index, chord) in sequence.split('&').enumerate() {
+                    let key = match policy.parse(chord) {
+                        Ok(key) if key != NO_KEY => key,
+                        Ok(_) => return Ok((tokens, Some(AcceleratorError::InvalidSyntax))),
+                        Err(error) => return Ok((tokens, Some(error))),
+                    };
+                    if combination_index != 0 {
+                        push_token(&mut tokens, ShortcutLabelRole::Separator, "+", false);
+                    }
+                    let mut captions = Vec::new();
+                    for (bit, name, translated) in [
+                        (ACCEL_SHIFT, "Shift", true),
+                        (ACCEL_CONTROL, "Ctrl", true),
+                        (ACCEL_ALT, "Alt", true),
+                        (ACCEL_MOD2, "Mod2", false),
+                        (ACCEL_MOD3, "Mod3", false),
+                        (ACCEL_MOD4, "Mod4", false),
+                        (ACCEL_MOD5, "Mod5", false),
+                        (ACCEL_SUPER, "Super", true),
+                        (ACCEL_HYPER, "Hyper", true),
+                        (ACCEL_META, "Meta", true),
+                    ] {
+                        if key.modifiers & bit != 0 {
+                            let caption = if translated {
+                                translate(name)?
+                            } else {
+                                name.to_owned()
+                            };
+                            captions.push((caption, true));
+                        }
+                    }
+                    if key.keyval != 0 {
+                        captions.push((shortcut_key_caption(key.keyval, translate)?, false));
+                    }
+                    for (index, (caption, modifier)) in captions.into_iter().enumerate() {
+                        if index != 0 {
+                            push_token(&mut tokens, ShortcutLabelRole::Separator, "+", false);
+                        }
+                        push_token(&mut tokens, ShortcutLabelRole::Keycap, &caption, modifier);
+                    }
+                }
+            }
+        }
+    }
+    Ok((tokens, None))
+}
+
+fn push_token(
+    tokens: &mut ShortcutLabelTokens,
+    role: ShortcutLabelRole,
+    text: &str,
+    modifier: bool,
+) {
+    tokens.push((role, text.to_owned(), modifier));
+}
+
+// GTK get_labels: graphic ASCII keys show upper case (backslash by name), arrows/space/return
+// symbols; other lower-case keyval names show upper case when one character long, else translated.
+fn shortcut_key_caption(
+    key: u32,
+    translate: &dyn Fn(&str) -> Result<String, crate::localization::LocaleError>,
+) -> Result<String, crate::localization::LocaleError> {
+    if let Some(character) =
+        crate::keysym::keyval_to_unicode(key).filter(|character| character.is_ascii_graphic())
+    {
+        if character == '\\' {
+            return translate("Backslash");
+        }
+        return Ok(character.to_ascii_uppercase().to_string());
+    }
+    let name = keyval_name(crate::keysym::lower_keyval(key)).unwrap_or_default();
+    Ok(match name.as_str() {
+        "Left" => "←".to_owned(),
+        "Right" => "→".to_owned(),
+        "Up" => "↑".to_owned(),
+        "Down" => "↓".to_owned(),
+        "space" => "␣".to_owned(),
+        "Return" => "⏎".to_owned(),
+        "" => String::new(),
+        single if single.chars().nth(1).is_none() => single.to_uppercase(),
+        name => translate(name)?,
+    })
+}
+
+#[derive(Clone)]
+pub enum ShortcutsShortcutValue {
+    Subtitle(Option<String>),
+    Boolean(bool),
+    Direction(ShortcutDirection),
+    Kind(ShortcutType),
+    Icon(Option<std::sync::Arc<crate::image::ImageGicon>>),
+    SizeGroup(Option<SizeGroup>),
+    ActionName(Option<String>),
+    Accelerator(Option<String>),
+    Title(String),
+}
+
+#[derive(Default)]
+struct ShortcutsShortcutState {
+    subtitle_set: bool,
+    icon_set: bool,
+    direction: ShortcutDirection,
+    kind: ShortcutType,
+    filter: Option<WidgetLayoutDirection>,
+    action_name: Option<String>,
+}
+
+struct ShortcutSizeBinding {
+    group: SizeGroup,
+    members: Vec<crate::size_group::SizeGroupWidgetId>,
+}
+
+impl Drop for ShortcutSizeBinding {
+    fn drop(&mut self) {
+        for member in self.members.drain(..) {
+            let _ = self.group.remove_widget(member);
+        }
+    }
+}
+
+struct ShortcutsShortcutInner {
+    body: WidgetBox,
+    shortcut: ShortcutLabel,
+    title: Label,
+    text_body: WidgetBox,
+    subtitle: Label,
+    image: crate::image::Image,
+    state: RefCell<ShortcutsShortcutState>,
+    accelerator_group: RefCell<Option<ShortcutSizeBinding>>,
+    title_group: RefCell<Option<ShortcutSizeBinding>>,
+    translations: RefCell<TranslationContext>,
+    notify: Signal<&'static str>,
+    direction_handler: Cell<Option<HandlerId>>,
+}
+
+impl Drop for ShortcutsShortcutInner {
+    fn drop(&mut self) {
+        if let Some(handler) = self.direction_handler.take() {
+            self.body.widget().disconnect_direction_changed(handler);
+        }
+    }
+}
+
+// A shortcuts row: keycaps or gesture image, title and subtitle. Gesture types supply default
+// subtitles and icons until set explicitly; rows join their owner's size groups.
+#[derive(Clone)]
+pub struct ShortcutsShortcut(Rc<ShortcutsShortcutInner>);
+
+impl WidgetObject for ShortcutsShortcut {
+    fn widget_state(&self) -> WidgetState {
+        self.widget()
+    }
+
+    fn show_all_children(&self) -> Result<Vec<OwnedWidget>, WidgetError> {
+        WidgetObject::show_all_children(&self.0.body)
+    }
+}
+
+fn pack_start(
+    parent: &WidgetBox,
+    child: impl WidgetObject + 'static,
+    expand: bool,
+) -> Result<(), ShortcutLabelError> {
+    let child = OwnedWidget::new(child);
+    parent.pack_start(child, expand, true, 0)?;
+    Ok(())
+}
+
+impl ShortcutsShortcut {
+    pub fn new(
+        accelerator: Option<&str>,
+        title: &str,
+        policy: AcceleratorPolicy,
+    ) -> Result<Self, ShortcutLabelError> {
+        let body = WidgetBox::new(BoxOrientation::Horizontal, SHORTCUT_LABEL_SPACING);
+        body.widget()
+            .set_constructed_type("GtkShortcutsShortcut", "shortcut");
+        let shortcut = ShortcutLabel::new(accelerator, policy)?;
+        let title = Label::new(title);
+        shortcut.widget().show()?;
+        title.widget().show()?;
+        pack_start(&body, shortcut.clone(), false)?;
+        let text_body = WidgetBox::new(BoxOrientation::Vertical, 0);
+        let subtitle = Label::new("");
+        let image = crate::image::Image::new();
+        title.set_xalign(0.0).map_err(section_service)?;
+        subtitle.set_xalign(0.0).map_err(section_service)?;
+        subtitle
+            .widget()
+            .get_style_context()
+            .map_err(section_service)?
+            .add_class("dim-label")
+            .map_err(section_service)?;
+        shortcut.widget().set_no_show_all(true)?;
+        subtitle.widget().set_no_show_all(true)?;
+        image.widget().set_no_show_all(true)?;
+        image.set_icon_provider(Some(Rc::new(ShortcutGestureIconProvider {
+            widget: image.widget().downgrade(),
+        })))?;
+        text_body.widget().show()?;
+        pack_start(&text_body, title.clone(), false)?;
+        pack_start(&text_body, subtitle.clone(), false)?;
+        pack_start(&body, image.clone(), false)?;
+        pack_start(&body, text_body.clone(), true)?;
+        let owner = Self(Rc::new(ShortcutsShortcutInner {
+            body,
+            shortcut,
+            title,
+            text_body,
+            subtitle,
+            image,
+            state: RefCell::new(ShortcutsShortcutState::default()),
+            accelerator_group: RefCell::new(None),
+            title_group: RefCell::new(None),
+            translations: RefCell::new(TranslationContext::new()),
+            notify: Signal::new(),
+            direction_handler: Cell::new(None),
+        }));
+        let weak = Rc::downgrade(&owner.0);
+        let handler = owner.widget().connect_direction_changed(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                let _ = ShortcutsShortcut(inner).apply_direction_filter();
+            }
+        })?;
+        owner.0.direction_handler.set(Some(handler));
+        Ok(owner)
+    }
+
+    pub fn widget(&self) -> WidgetState {
+        self.0.body.widget()
+    }
+
+    pub fn body(&self) -> WidgetBox {
+        self.0.body.clone()
+    }
+
+    pub fn shortcut_label(&self) -> ShortcutLabel {
+        self.0.shortcut.clone()
+    }
+
+    pub fn title_label(&self) -> Label {
+        self.0.title.clone()
+    }
+
+    pub fn subtitle_label(&self) -> Label {
+        self.0.subtitle.clone()
+    }
+
+    pub fn icon_image(&self) -> crate::image::Image {
+        self.0.image.clone()
+    }
+
+    pub fn property(&self, name: &str) -> Result<ShortcutsShortcutValue, ShortcutLabelError> {
+        use ShortcutsShortcutValue as V;
+        let state = self.0.state.borrow();
+        let size_group = |binding: &RefCell<Option<ShortcutSizeBinding>>| {
+            V::SizeGroup(
+                binding
+                    .borrow()
+                    .as_ref()
+                    .map(|binding| binding.group.clone()),
+            )
+        };
+        Ok(match name {
+            "accelerator" => V::Accelerator(self.0.shortcut.get_accelerator()),
+            "title" => V::Title(self.0.title.label()),
+            // gtk_label_get_label of the subtitle label, shown or not ("" until set).
+            "subtitle" => V::Subtitle(Some(self.0.subtitle.label())),
+            "subtitle-set" => V::Boolean(state.subtitle_set),
+            "icon-set" => V::Boolean(state.icon_set),
+            "icon" => V::Icon(self.0.image.get_gicon().0),
+            "direction" => V::Direction(state.direction),
+            "shortcut-type" => V::Kind(state.kind),
+            "action-name" => V::ActionName(state.action_name.clone()),
+            "accel-size-group" => size_group(&self.0.accelerator_group),
+            "title-size-group" => size_group(&self.0.title_group),
+            _ => return Err(ShortcutLabelError::WrongProperty),
+        })
+    }
+
+    /// Dependent properties (subtitle-set, icon-set, default subtitle) notify with the assigned
+    /// one; notifications are delivered newest first, like GTK's frozen queue.
+    pub fn set_property(
+        &self,
+        name: &str,
+        value: ShortcutsShortcutValue,
+    ) -> Result<(), ShortcutLabelError> {
+        use ShortcutsShortcutValue as V;
+        // Terminal destroy: a destroyed shortcut refuses every property write.
+        self.widget().ensure_live()?;
+        let mut pending = Vec::new();
+        let property = match (name, value) {
+            ("accelerator", V::Accelerator(text)) => {
+                self.0.shortcut.set_accelerator(text.as_deref())?;
+                "accelerator"
+            }
+            ("title", V::Title(text)) => {
+                self.0.title.set_text(text)?;
+                "title"
+            }
+            ("subtitle", V::Subtitle(text)) => {
+                let explicit = text.as_ref().is_some_and(|text| !text.is_empty());
+                self.0.subtitle.set_text(text.unwrap_or_default())?;
+                self.0.subtitle.widget().set_visible(explicit)?;
+                self.set_subtitle_override(explicit, &mut pending)?;
+                "subtitle"
+            }
+            ("subtitle-set", V::Boolean(value)) => {
+                self.set_subtitle_override(value, &mut pending)?;
+                "subtitle-set"
+            }
+            ("icon-set", V::Boolean(value)) => {
+                self.set_icon_override(value, &mut pending)?;
+                "icon-set"
+            }
+            ("icon", V::Icon(icon)) => {
+                let explicit = icon.is_some();
+                self.0
+                    .image
+                    .set_from_gicon(icon, crate::icon_set::IconSize::DIALOG)?;
+                self.set_icon_override(explicit, &mut pending)?;
+                "icon"
+            }
+            // direction and shortcut-type notify only on a change (explicit-notify in GTK).
+            ("direction", V::Direction(direction)) => {
+                if self.0.state.borrow().direction == direction {
+                    return Ok(());
+                }
+                self.0.state.borrow_mut().direction = direction;
+                self.apply_direction_filter()?;
+                "direction"
+            }
+            ("shortcut-type", V::Kind(kind)) => {
+                if self.0.state.borrow().kind == kind {
+                    return Ok(());
+                }
+                self.0.state.borrow_mut().kind = kind;
+                self.update_default_subtitle(&mut pending)?;
+                self.update_default_icon()?;
+                let accelerator = kind == ShortcutType::Accelerator;
+                self.0.shortcut.widget().set_visible(accelerator)?;
+                self.0.image.widget().set_visible(!accelerator)?;
+                "shortcut-type"
+            }
+            ("action-name", V::ActionName(name)) => {
+                self.0.state.borrow_mut().action_name = name;
+                "action-name"
+            }
+            ("accel-size-group", V::SizeGroup(group)) => {
+                self.set_shortcut_size_group(true, group)?;
+                "accel-size-group"
+            }
+            ("title-size-group", V::SizeGroup(group)) => {
+                self.set_shortcut_size_group(false, group)?;
+                "title-size-group"
+            }
+            _ => return Err(ShortcutLabelError::WrongProperty),
+        };
+        push_unique(&mut pending, property);
+        for property in pending.into_iter().rev() {
+            self.body().widget().notify_property(property);
+            self.0.notify.emit(&property);
+        }
+        Ok(())
+    }
+
+    pub fn connect_property_notify(&self, callback: impl Fn(&&'static str) + 'static) -> HandlerId {
+        self.0.notify.connect(callback)
+    }
+
+    pub fn disconnect_property_notify(&self, handler: HandlerId) -> bool {
+        self.0.notify.disconnect(handler)
+    }
+
+    fn set_subtitle_override(
+        &self,
+        explicit: bool,
+        pending: &mut Vec<&'static str>,
+    ) -> Result<(), ShortcutLabelError> {
+        if self.0.state.borrow().subtitle_set != explicit {
+            self.0.state.borrow_mut().subtitle_set = explicit;
+            push_unique(pending, "subtitle-set");
+        }
+        self.update_default_subtitle(pending)
+    }
+
+    // Without an explicit subtitle, gesture types show their translated default description.
+    fn update_default_subtitle(
+        &self,
+        pending: &mut Vec<&'static str>,
+    ) -> Result<(), ShortcutLabelError> {
+        let state = self.0.state.borrow();
+        if state.subtitle_set {
+            return Ok(());
+        }
+        let message = state.kind.artwork().map(|asset| asset.subtitle);
+        drop(state);
+        let translations = self.0.translations.borrow().clone();
+        let text = message
+            .map(|message| {
+                translations.translate(
+                    Some(crate::localization::GTK_COMPAT_TRANSLATION_DOMAIN),
+                    message,
+                )
+            })
+            .transpose()
+            .map_err(ShortcutLabelError::Translation)?;
+        let visible = text.is_some();
+        self.0.subtitle.set_text(text.unwrap_or_default())?;
+        self.0.subtitle.widget().set_visible(visible)?;
+        push_unique(pending, "subtitle");
+        Ok(())
+    }
+
+    fn set_icon_override(
+        &self,
+        explicit: bool,
+        pending: &mut Vec<&'static str>,
+    ) -> Result<(), ShortcutLabelError> {
+        if self.0.state.borrow().icon_set != explicit {
+            self.0.state.borrow_mut().icon_set = explicit;
+            push_unique(pending, "icon-set");
+        }
+        self.update_default_icon()
+    }
+
+    fn update_default_icon(&self) -> Result<(), ShortcutLabelError> {
+        let state = self.0.state.borrow();
+        if state.icon_set {
+            return Ok(());
+        }
+        let name = state.kind.artwork().map(|asset| asset.name);
+        drop(state);
+        if let Some(name) = name {
+            let names: std::sync::Arc<[std::sync::Arc<str>]> =
+                std::sync::Arc::from([std::sync::Arc::from(name)]);
+            let icon = crate::image::ImageGicon::Themed(names);
+            self.0.image.set_from_gicon(
+                Some(std::sync::Arc::new(icon)),
+                crate::icon_set::IconSize::DIALOG,
+            )?;
+            self.0.image.set_pixel_size(SHORTCUT_GESTURE_PIXELS)?;
+        }
+        Ok(())
+    }
+
+    /// Replaces the catalog for default subtitles and refreshes the current one.
+    pub fn set_translation_context(
+        &self,
+        context: &TranslationContext,
+    ) -> Result<(), ShortcutLabelError> {
+        self.0.translations.replace(context.clone());
+        let explicit = self.0.state.borrow().subtitle_set;
+        self.set_property("subtitle-set", ShortcutsShortcutValue::Boolean(explicit))
+    }
+
+    pub fn translation_context(&self) -> TranslationContext {
+        self.0.translations.borrow().clone()
+    }
+
+    /// The window's search filter overrides the widget direction when choosing visible rows.
+    pub fn set_filter_direction(
+        &self,
+        direction: Option<WidgetLayoutDirection>,
+    ) -> Result<(), ShortcutLabelError> {
+        self.0.state.borrow_mut().filter = direction;
+        self.apply_direction_filter()
+    }
+
+    fn apply_direction_filter(&self) -> Result<(), ShortcutLabelError> {
+        use WidgetLayoutDirection as D;
+        let (direction, filter) = {
+            let state = self.0.state.borrow();
+            (state.direction, state.filter)
+        };
+        let visible = matches!(
+            (direction, filter.unwrap_or(self.widget().direction())),
+            (ShortcutDirection::Both, _)
+                | (ShortcutDirection::LeftToRight, D::LeftToRight)
+                | (ShortcutDirection::RightToLeft, D::RightToLeft)
+        );
+        self.widget().set_visible(visible)?;
+        self.widget().set_no_show_all(!visible)?;
+        Ok(())
+    }
+
+    fn set_shortcut_size_group(
+        &self,
+        accelerator: bool,
+        group: Option<SizeGroup>,
+    ) -> Result<(), ShortcutLabelError> {
+        // GTK sizes the gesture image and the accelerator label together, the title box alone.
+        let (widgets, target) = if accelerator {
+            (
+                vec![self.0.image.widget(), self.0.shortcut.widget()],
+                &self.0.accelerator_group,
+            )
+        } else {
+            (vec![self.0.text_body.widget()], &self.0.title_group)
+        };
+        let current = target.borrow().as_ref().map(|binding| binding.group.id());
+        if current == group.as_ref().map(|group| group.id()) {
+            return Ok(());
+        }
+        let replacement = match group {
+            Some(group) => {
+                let mut binding = ShortcutSizeBinding {
+                    group,
+                    members: Vec::new(),
+                };
+                for widget in &widgets {
+                    let member = binding.group.add_widget(widget).map_err(section_service)?;
+                    binding.members.push(member);
+                }
+                Some(binding)
+            }
+            None => None,
+        };
+        target.replace(replacement);
+        self.widget().queue_resize()?;
+        Ok(())
+    }
+
+    /// Shows the application's accelerators for the row's action-name, space separated.
+    pub fn synchronize_action(
+        &self,
+        application: &crate::application::Application,
+    ) -> Result<(), ShortcutLabelError> {
+        let name = self.0.state.borrow().action_name.clone();
+        let Some(name) = name else {
+            return Ok(());
+        };
+        let text = application.get_accels_for_action(&name).join(" ");
+        if self.0.shortcut.get_accelerator().as_deref() == Some(text.as_str()) {
+            return Ok(());
+        }
+        self.set_property(
+            "accelerator",
+            ShortcutsShortcutValue::Accelerator(Some(text)),
+        )
+    }
+}
+
+fn push_unique(pending: &mut Vec<&'static str>, property: &'static str) {
+    if !pending.contains(&property) {
+        pending.push(property);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ShortcutDirection {
+    #[default]
+    Both,
+    LeftToRight,
+    RightToLeft,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ShortcutType {
+    #[default]
+    Accelerator,
+    GesturePinch,
+    GestureStretch,
+    GestureRotateClockwise,
+    GestureRotateCounterclockwise,
+    GestureTwoFingerSwipeLeft,
+    GestureTwoFingerSwipeRight,
+    Gesture,
+    GestureSwipeLeft,
+    GestureSwipeRight,
+}
+
+const SHORTCUT_GESTURE_PIXELS: i32 = 64;
+
+struct ShortcutGestureArtwork {
+    kind: ShortcutType,
+    subtitle: &'static str,
+    name: &'static str,
+    png: &'static [u8],
+}
+
+static SHORTCUT_GESTURE_ARTWORK: &[ShortcutGestureArtwork] = &[
+    ShortcutGestureArtwork {
+        kind: ShortcutType::GesturePinch,
+        subtitle: "Two finger pinch",
+        name: "gesture-pinch-symbolic",
+        png: include_bytes!("resources/gestures/gesture-pinch-symbolic.symbolic.png"),
+    },
+    ShortcutGestureArtwork {
+        kind: ShortcutType::GestureStretch,
+        subtitle: "Two finger stretch",
+        name: "gesture-stretch-symbolic",
+        png: include_bytes!("resources/gestures/gesture-stretch-symbolic.symbolic.png"),
+    },
+    ShortcutGestureArtwork {
+        kind: ShortcutType::GestureRotateClockwise,
+        subtitle: "Rotate clockwise",
+        name: "gesture-rotate-clockwise-symbolic",
+        png: include_bytes!("resources/gestures/gesture-rotate-clockwise-symbolic.symbolic.png"),
+    },
+    ShortcutGestureArtwork {
+        kind: ShortcutType::GestureRotateCounterclockwise,
+        subtitle: "Rotate counterclockwise",
+        name: "gesture-rotate-anticlockwise-symbolic",
+        png: include_bytes!(
+            "resources/gestures/gesture-rotate-anticlockwise-symbolic.symbolic.png"
+        ),
+    },
+    ShortcutGestureArtwork {
+        kind: ShortcutType::GestureTwoFingerSwipeLeft,
+        subtitle: "Two finger swipe left",
+        name: "gesture-two-finger-swipe-left-symbolic",
+        png: include_bytes!(
+            "resources/gestures/gesture-two-finger-swipe-left-symbolic.symbolic.png"
+        ),
+    },
+    ShortcutGestureArtwork {
+        kind: ShortcutType::GestureTwoFingerSwipeRight,
+        subtitle: "Two finger swipe right",
+        name: "gesture-two-finger-swipe-right-symbolic",
+        png: include_bytes!(
+            "resources/gestures/gesture-two-finger-swipe-right-symbolic.symbolic.png"
+        ),
+    },
+];
+
+impl ShortcutType {
+    fn artwork(self) -> Option<&'static ShortcutGestureArtwork> {
+        SHORTCUT_GESTURE_ARTWORK
+            .iter()
+            .find(|asset| asset.kind == self)
+    }
+}
+
+// Serves the bundled gesture PNGs, recolored with the image's current foreground color.
+struct ShortcutGestureIconProvider {
+    widget: WeakWidgetState,
+}
+
+fn shortcut_gesture_artwork(name: &str) -> Option<&'static [u8]> {
+    SHORTCUT_GESTURE_ARTWORK
+        .iter()
+        .find(|asset| asset.name == name)
+        .map(|asset| asset.png)
+}
+
+/// Icon names and PNG bytes of the bundled gesture images, part of the libgtk resources.
+pub(crate) fn builtin_gesture_artwork() -> impl Iterator<Item = (&'static str, &'static [u8])> {
+    SHORTCUT_GESTURE_ARTWORK
+        .iter()
+        .map(|asset| (asset.name, asset.png))
+}
+
+impl crate::image::ImageIconProvider for ShortcutGestureIconProvider {
+    fn load(
+        &self,
+        request: &crate::image::ImageIconRequest,
+    ) -> Result<Option<std::sync::Arc<crate::image::ImagePixels>>, crate::image::ImageError> {
+        use crate::image::{ImageError, ImageGicon, ImageIcon, ImagePixels};
+        let data = match &request.icon {
+            ImageIcon::Name(name) => shortcut_gesture_artwork(name),
+            ImageIcon::Gicon(icon) => match icon.as_ref() {
+                ImageGicon::Themed(names) => {
+                    names.iter().find_map(|name| shortcut_gesture_artwork(name))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(data) = data else {
+            return Ok(None);
+        };
+        let widget = self.widget.upgrade().ok_or(ImageError::OwnerDropped)?;
+        let context = widget
+            .get_style_context()
+            .map_err(|_| ImageError::InvalidSource)?;
+        let foreground = context
+            .get_color(context.get_state())
+            .map_err(|_| ImageError::InvalidSource)?;
+        let pixels = ImagePixels::from_png(data, crate::png::PngDecodeOptions::default())?;
+        let colors = crate::icon_theme::IconSymbolicColors {
+            foreground,
+            success: None,
+            warning: None,
+            error: None,
+        };
+        crate::icon_theme::recolor_symbolic_pixels(&pixels, &colors)
+            .map(std::sync::Arc::new)
+            .map(Some)
+    }
+}
+
+const DEFAULT_SHORTCUTS_MAX_HEIGHT: usize = 15;
+
+#[derive(Clone)]
+pub enum ShortcutsGroupValue {
+    Title(String),
+    View(Option<String>),
+    Height(usize),
+    SizeGroup(Option<SizeGroup>),
+}
+
+// View name, row height and visibility; a change of any of them requires a section reflow.
+type GroupSignature = (Option<String>, usize, bool);
+
+struct ShortcutsGroupInner {
+    body: WidgetBox,
+    title: Label,
+    rows: RefCell<Vec<ShortcutsShortcut>>,
+    view: RefCell<Option<String>>,
+    accelerator_group: RefCell<Option<SizeGroup>>,
+    title_group: RefCell<Option<SizeGroup>>,
+    changed: Signal<ShortcutsGroup>,
+}
+
+/// A titled column of shortcut rows; its size groups pass to every row.
+#[derive(Clone)]
+pub struct ShortcutsGroup(Rc<ShortcutsGroupInner>);
+
+impl WidgetObject for ShortcutsGroup {
+    fn widget_state(&self) -> WidgetState {
+        self.widget()
+    }
+
+    fn show_all_children(&self) -> Result<Vec<OwnedWidget>, WidgetError> {
+        WidgetObject::show_all_children(&self.0.body)
+    }
+}
+
+impl ShortcutsGroup {
+    pub fn new(title: &str) -> Result<Self, ShortcutLabelError> {
+        let body = WidgetBox::new(BoxOrientation::Vertical, SHORTCUT_LABEL_SPACING);
+        body.widget()
+            .set_constructed_type("GtkShortcutsGroup", "box");
+        let title = Label::new(title);
+        title.widget().show()?;
+        pack_start(&body, title.clone(), false)?;
+        Ok(Self(Rc::new(ShortcutsGroupInner {
+            body,
+            title,
+            rows: RefCell::new(Vec::new()),
+            view: RefCell::new(None),
+            accelerator_group: RefCell::new(None),
+            title_group: RefCell::new(None),
+            changed: Signal::new(),
+        })))
+    }
+
+    pub fn widget(&self) -> WidgetState {
+        self.0.body.widget()
+    }
+
+    /// Rows still packed in the group; destroyed or removed rows are forgotten.
+    pub fn rows(&self) -> Vec<ShortcutsShortcut> {
+        let children = self.0.body.snapshot().children;
+        self.0.rows.borrow_mut().retain(|row| {
+            !row.widget().is_destroyed()
+                && children
+                    .iter()
+                    .any(|child| child.widget.shares_state_with(&row.widget()))
+        });
+        self.0.rows.borrow().clone()
+    }
+
+    fn height(&self) -> usize {
+        1 + self
+            .rows()
+            .iter()
+            .filter(|row| row.widget().is_visible())
+            .count()
+    }
+
+    fn signature(&self) -> GroupSignature {
+        let widget = self.widget();
+        let visible = widget.is_visible() && widget.is_child_visible();
+        (self.0.view.borrow().clone(), self.height(), visible)
+    }
+
+    pub fn property(&self, name: &str) -> Result<ShortcutsGroupValue, ShortcutLabelError> {
+        match name {
+            "title" => Ok(ShortcutsGroupValue::Title(self.0.title.label())),
+            "view" => Ok(ShortcutsGroupValue::View(self.0.view.borrow().clone())),
+            "height" => Ok(ShortcutsGroupValue::Height(self.height())),
+            "accel-size-group" => Ok(ShortcutsGroupValue::SizeGroup(
+                self.0.accelerator_group.borrow().clone(),
+            )),
+            "title-size-group" => Ok(ShortcutsGroupValue::SizeGroup(
+                self.0.title_group.borrow().clone(),
+            )),
+            _ => Err(ShortcutLabelError::WrongProperty),
+        }
+    }
+
+    pub fn set_property(
+        &self,
+        name: &str,
+        value: ShortcutsGroupValue,
+    ) -> Result<(), ShortcutLabelError> {
+        // Terminal destroy: a destroyed group refuses every write and notifies nothing.
+        self.widget().ensure_live()?;
+        match (name, value) {
+            ("title", ShortcutsGroupValue::Title(title)) => {
+                self.0.title.set_text(title)?;
+            }
+            ("view", ShortcutsGroupValue::View(view)) => {
+                self.0.view.replace(view);
+            }
+            ("accel-size-group" | "title-size-group", ShortcutsGroupValue::SizeGroup(group)) => {
+                let slot = if name == "accel-size-group" {
+                    &self.0.accelerator_group
+                } else {
+                    &self.0.title_group
+                };
+                slot.replace(group.clone());
+                for row in self.rows() {
+                    row.set_property(name, ShortcutsShortcutValue::SizeGroup(group.clone()))?;
+                }
+            }
+            _ => return Err(ShortcutLabelError::WrongProperty),
+        }
+        self.widget().queue_resize()?;
+        // GObject notifies the readable title and view on every write; the size groups are
+        // write-only and notify nothing.
+        match name {
+            "title" => self.widget().notify_property("title"),
+            "view" => self.widget().notify_property("view"),
+            _ => {}
+        }
+        self.0.changed.emit(self);
+        Ok(())
+    }
+
+    pub fn add(&self, row: &ShortcutsShortcut) -> Result<(), ShortcutLabelError> {
+        if row.widget().has_container_parent() {
+            return Err(WidgetError::AlreadyParented.into());
+        }
+        for (name, group) in [
+            (
+                "accel-size-group",
+                self.0.accelerator_group.borrow().clone(),
+            ),
+            ("title-size-group", self.0.title_group.borrow().clone()),
+        ] {
+            row.set_property(name, ShortcutsShortcutValue::SizeGroup(group))?;
+        }
+        row.widget().show()?;
+        pack_start(&self.0.body, row.clone(), false)?;
+        self.0.rows.borrow_mut().push(row.clone());
+        self.0.changed.emit(self);
+        Ok(())
+    }
+
+    /// Groups with their own view stay visible only for that view or for all views.
+    pub fn set_view_filter(&self, view: Option<&str>) -> Result<(), ShortcutLabelError> {
+        let own = self.0.view.borrow().clone();
+        let visible = own
+            .as_deref()
+            .is_none_or(|own| view.is_none_or(|view| view == own));
+        self.widget().set_child_visible(visible)?;
+        Ok(())
+    }
+
+    pub fn connect_changed(&self, callback: impl Fn(&ShortcutsGroup) + 'static) -> HandlerId {
+        self.0.changed.connect(callback)
+    }
+
+    pub fn disconnect(&self, id: HandlerId) -> bool {
+        self.0.changed.disconnect(id)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ShortcutsSectionValue {
+    Title(String),
+    SectionName(Option<String>),
+    ViewName(Option<String>),
+    MaxHeight(usize),
+}
+
+const SHORTCUT_SECTION_SPACING: i16 = 22;
+const SHORTCUT_SECTION_FOOTER_SPACING: i16 = 20;
+const SHORTCUT_SECTION_PAN_THRESHOLD: f64 = 50.0;
+const SHORTCUT_SECTION_COLUMNS: usize = 2;
+
+struct ShortcutGroupBinding {
+    token: OwnerId,
+    group: ShortcutsGroup,
+    handler: HandlerId,
+    terminal: HandlerId,
+    signature: RefCell<GroupSignature>,
+}
+
+impl Drop for ShortcutGroupBinding {
+    fn drop(&mut self) {
+        self.group.disconnect(self.handler);
+        self.group.widget().disconnect_changed(self.terminal);
+    }
+}
+
+struct ShortcutSectionColumn {
+    body: WidgetBox,
+    accelerator: SizeGroup,
+    title: SizeGroup,
+}
+
+struct ShortcutSectionPage {
+    id: crate::stack::StackChildId,
+    columns: [ShortcutSectionColumn; SHORTCUT_SECTION_COLUMNS],
+}
+
+/// Input of change-current-page; a handler may stop the remaining delivery.
+pub struct ShortcutsSectionPageRequest {
+    pub section: ShortcutsSection,
+    pub offset: i32,
+    stopped: Cell<bool>,
+}
+
+impl ShortcutsSectionPageRequest {
+    pub fn stop_emission(&self) {
+        self.stopped.set(true);
+    }
+}
+
+/// Class handler of change-current-page; the default moves one page or rings the error bell.
+pub trait ShortcutsSectionClass {
+    fn change_current_page(
+        &self,
+        section: &ShortcutsSection,
+        offset: i32,
+    ) -> Result<bool, ShortcutLabelError> {
+        section.change_current_page_default(offset)
+    }
+}
+
+struct DefaultShortcutsSectionClass;
+
+impl ShortcutsSectionClass for DefaultShortcutsSectionClass {}
+
+struct ShortcutsSectionInner {
+    body: WidgetBox,
+    heading: Label,
+    stack: crate::stack::Stack,
+    switcher: crate::stack_switcher::StackSwitcher,
+    footer: WidgetBox,
+    show_all: Button,
+    groups: RefCell<Vec<Rc<ShortcutGroupBinding>>>,
+    pages: RefCell<Vec<Rc<ShortcutSectionPage>>>,
+    registry: crate::size_group::SizeGroupRegistry,
+    name: RefCell<Option<String>>,
+    view: RefCell<Option<String>>,
+    max_height: Cell<usize>,
+    need_reflow: Cell<bool>,
+    reflowing: Cell<bool>,
+    changed: Signal<ShortcutsSection>,
+    notify: Signal<&'static str>,
+    page: Signal<ShortcutsSectionPageRequest, bool>,
+    page_after: Signal<ShortcutsSectionPageRequest, bool>,
+    class: Rc<dyn ShortcutsSectionClass>,
+    mapped: Cell<Option<HandlerId>>,
+    map_before: Cell<Option<HandlerId>>,
+    unmapped: Cell<Option<HandlerId>>,
+    direction: Cell<Option<HandlerId>>,
+    show_all_handler: Cell<Option<HandlerId>>,
+    controllers: RefCell<Vec<crate::event_controller::EventController>>,
+    pan: RefCell<Option<crate::gesture::GesturePan>>,
+}
+
+impl Drop for ShortcutsSectionInner {
+    fn drop(&mut self) {
+        use crate::widget::WidgetNativeLifecycleKind as K;
+        for (kind, handler) in [
+            (K::Map, self.mapped.take()),
+            (K::Map, self.map_before.take()),
+            (K::Unmap, self.unmapped.take()),
+        ] {
+            if let Some(handler) = handler {
+                self.body
+                    .widget()
+                    .disconnect_native_lifecycle(kind, handler);
+            }
+        }
+        if let Some(handler) = self.direction.take() {
+            self.body.widget().disconnect_direction_changed(handler);
+        }
+        if let Some(handler) = self.show_all_handler.take() {
+            self.show_all.disconnect_clicked(handler);
+        }
+        for controller in self.controllers.get_mut().drain(..) {
+            let _ = controller.detach();
+        }
+        if let Some(pan) = self.pan.get_mut().take() {
+            let _ = pan.controller().detach();
+        }
+    }
+}
+
+/// Pages of two-column group layouts balanced by max-height, with a page switcher and a
+/// Show All button when a view filter hides groups. Reflow is deferred until mapped.
+#[derive(Clone)]
+pub struct ShortcutsSection(Rc<ShortcutsSectionInner>);
+
+#[derive(Clone)]
+pub struct WeakShortcutsSection(Weak<ShortcutsSectionInner>);
+
+impl WeakShortcutsSection {
+    pub fn upgrade(&self) -> Option<ShortcutsSection> {
+        self.0.upgrade().map(ShortcutsSection)
+    }
+}
+
+impl WidgetObject for ShortcutsSection {
+    fn widget_state(&self) -> WidgetState {
+        self.widget()
+    }
+
+    fn show_all_children(&self) -> Result<Vec<OwnedWidget>, WidgetError> {
+        WidgetObject::show_all_children(&self.0.body)
+    }
+
+    fn forall_children(&self) -> Result<Vec<OwnedWidget>, WidgetError> {
+        WidgetObject::forall_children(&self.0.body)
+    }
+}
+
+impl ShortcutsSection {
+    pub fn new(name: Option<&str>, title: &str) -> Result<Self, ShortcutLabelError> {
+        Self::with_class(name, title, Rc::new(DefaultShortcutsSectionClass))
+    }
+
+    pub fn with_class(
+        name: Option<&str>,
+        title: &str,
+        class: Rc<dyn ShortcutsSectionClass>,
+    ) -> Result<Self, ShortcutLabelError> {
+        use BoxOrientation as O;
+        use OwnedWidget;
+        let body = WidgetBox::new(O::Vertical, SHORTCUT_SECTION_SPACING);
+        body.widget()
+            .set_constructed_type("GtkShortcutsSection", "box");
+        let heading = Label::new(title);
+        let stack = crate::stack::Stack::new();
+        stack.set_homogeneous(true).map_err(section_service)?;
+        stack
+            .set_transition_type(crate::stack::StackTransitionType::SlideLeftRight)
+            .map_err(section_service)?;
+        stack.widget().show()?;
+        let switcher = crate::stack_switcher::StackSwitcher::new().map_err(section_service)?;
+        switcher.set_stack(Some(&stack)).map_err(section_service)?;
+        switcher.widget().set_no_show_all(true)?;
+        switcher
+            .widget()
+            .get_style_context()
+            .map_err(section_service)?
+            .remove_class("linked");
+        let show_all = Button::new("_Show All");
+        show_all.set_use_underline(true)?;
+        show_all.widget().set_no_show_all(true)?;
+        show_all
+            .widget()
+            .set_alignment(
+                WidgetLayoutAxis::Horizontal,
+                crate::widget_layout::WidgetAlignment::End,
+            )
+            .map_err(section_service)?;
+        let footer = WidgetBox::new(O::Horizontal, SHORTCUT_SECTION_FOOTER_SPACING);
+        footer.widget().set_no_show_all(true)?;
+        footer.set_center_widget(Some(&OwnedWidget::new(switcher.clone())))?;
+        footer.pack_end(OwnedWidget::new(show_all.clone()), true, true, 0)?;
+        body.pack_start(OwnedWidget::new(stack.clone()), true, true, 0)?;
+        body.pack_start(OwnedWidget::new(footer.clone()), false, true, 0)?;
+        let owner = Self(Rc::new(ShortcutsSectionInner {
+            body,
+            heading,
+            stack,
+            switcher,
+            footer,
+            show_all,
+            groups: RefCell::new(Vec::new()),
+            pages: RefCell::new(Vec::new()),
+            registry: crate::size_group::SizeGroupRegistry::new(),
+            name: RefCell::new(name.map(str::to_owned)),
+            view: RefCell::new(None),
+            max_height: Cell::new(DEFAULT_SHORTCUTS_MAX_HEIGHT),
+            need_reflow: Cell::new(false),
+            reflowing: Cell::new(false),
+            changed: Signal::new(),
+            notify: Signal::new(),
+            page: Signal::new(),
+            page_after: Signal::new(),
+            class,
+            mapped: Cell::new(None),
+            map_before: Cell::new(None),
+            unmapped: Cell::new(None),
+            direction: Cell::new(None),
+            show_all_handler: Cell::new(None),
+            controllers: RefCell::new(Vec::new()),
+            pan: RefCell::new(None),
+        }));
+        let weak = owner.downgrade();
+        owner
+            .widget()
+            .set_owned_body_capture(move || weak.upgrade().map(OwnedWidget::new))?;
+        owner.install_section_inputs()?;
+        Ok(owner)
+    }
+
+    // Map reflows pending layouts and maps the stack; direction follows the section; Page_Up and
+    // Page_Down (optionally with Control) and horizontal pans change pages.
+    fn install_section_inputs(&self) -> Result<(), ShortcutLabelError> {
+        use crate::widget::WidgetNativeLifecycleKind as K;
+        let weak = self.downgrade();
+        let id = self
+            .widget()
+            .connect_native_lifecycle(K::Map, false, move |_| {
+                if let Some(owner) = weak.upgrade() {
+                    if owner.0.need_reflow.get() {
+                        let _ = owner.reflow_now();
+                    }
+                }
+            })?;
+        self.0.map_before.set(Some(id));
+        let weak = self.downgrade();
+        let id = self
+            .widget()
+            .connect_native_lifecycle(K::Map, true, move |_| {
+                if let Some(owner) = weak.upgrade() {
+                    if owner.0.stack.set_mapped(true).is_ok() {
+                        let _ = owner.maybe_reflow();
+                    }
+                }
+            })?;
+        self.0.mapped.set(Some(id));
+        let weak = self.downgrade();
+        let id = self
+            .widget()
+            .connect_native_lifecycle(K::Unmap, true, move |_| {
+                if let Some(owner) = weak.upgrade() {
+                    let _ = owner.0.stack.set_mapped(false);
+                }
+            })?;
+        self.0.unmapped.set(Some(id));
+        let weak = self.downgrade();
+        let id = self.widget().connect_direction_changed(move |_| {
+            if let Some(owner) = weak.upgrade() {
+                let _ = owner.0.stack.set_direction(owner.widget().direction());
+            }
+        })?;
+        self.0.direction.set(Some(id));
+        let weak = self.downgrade();
+        let id = self.0.show_all.connect_clicked(move |_| {
+            if let Some(owner) = weak.upgrade() {
+                let _ = owner.set_property("view-name", ShortcutsSectionValue::ViewName(None));
+            }
+        })?;
+        self.0.show_all_handler.set(Some(id));
+        for phase in [
+            crate::event_controller::PropagationPhase::Target,
+            crate::event_controller::PropagationPhase::Bubble,
+        ] {
+            let key = crate::event_controller::EventController::with_class(
+                &self.widget(),
+                Rc::new(ShortcutSectionKeys(self.downgrade())),
+            )
+            .map_err(section_service)?;
+            key.set_propagation_phase(phase).map_err(section_service)?;
+            key.set_event_mask(crate::gdk_event::GdkEventMask::KEY_PRESS);
+            self.0.controllers.borrow_mut().push(key);
+        }
+        let pan = crate::gesture::GesturePan::new_with_orientation(
+            &self.0.stack.widget(),
+            BoxOrientation::Horizontal,
+        )
+        .map_err(section_service)?;
+        let weak = self.downgrade();
+        let gesture = pan.downgrade();
+        pan.connect_pan(move |event| {
+            if event.offset < SHORTCUT_SECTION_PAN_THRESHOLD {
+                return;
+            }
+            let offset = match event.direction {
+                crate::gesture::GesturePanDirection::Left => 1,
+                crate::gesture::GesturePanDirection::Right => -1,
+                _ => return,
+            };
+            if let Some(owner) = weak.upgrade() {
+                let _ = owner.change_current_page_default(offset);
+                if let Some(gesture) = gesture.upgrade() {
+                    let _ = gesture.set_state(crate::gesture::EventSequenceState::Denied);
+                }
+            }
+        });
+        self.0.pan.replace(Some(pan));
+        Ok(())
+    }
+
+    pub fn widget(&self) -> WidgetState {
+        self.0.body.widget()
+    }
+
+    pub fn downgrade(&self) -> WeakShortcutsSection {
+        WeakShortcutsSection(Rc::downgrade(&self.0))
+    }
+
+    pub fn groups(&self) -> Vec<ShortcutsGroup> {
+        self.0
+            .groups
+            .borrow()
+            .iter()
+            .map(|binding| binding.group.clone())
+            .collect()
+    }
+
+    /// The page stack; one child per page.
+    pub fn stack(&self) -> crate::stack::Stack {
+        self.0.stack.clone()
+    }
+
+    pub fn property(&self, name: &str) -> Result<ShortcutsSectionValue, ShortcutLabelError> {
+        match name {
+            "title" => Ok(ShortcutsSectionValue::Title(self.0.heading.label())),
+            "section-name" => Ok(ShortcutsSectionValue::SectionName(
+                self.0.name.borrow().clone(),
+            )),
+            "view-name" => Ok(ShortcutsSectionValue::ViewName(
+                self.0.view.borrow().clone(),
+            )),
+            "max-height" => Ok(ShortcutsSectionValue::MaxHeight(self.0.max_height.get())),
+            _ => Err(ShortcutLabelError::WrongProperty),
+        }
+    }
+
+    /// Unchanged view-name and max-height values do nothing; changes notify, then emit changed.
+    pub fn set_property(
+        &self,
+        name: &str,
+        value: ShortcutsSectionValue,
+    ) -> Result<(), ShortcutLabelError> {
+        use ShortcutsSectionValue as V;
+        // Terminal destroy: a destroyed section refuses every write and notifies nothing.
+        self.widget().ensure_live()?;
+        let property = match (name, value) {
+            ("title", V::Title(title)) => {
+                self.0.heading.set_text(title)?;
+                "title"
+            }
+            ("section-name", V::SectionName(name)) => {
+                self.0.name.replace(name);
+                "section-name"
+            }
+            ("view-name", V::ViewName(view)) => {
+                if *self.0.view.borrow() == view {
+                    return Ok(());
+                }
+                self.0.view.replace(view);
+                self.0.need_reflow.set(true);
+                self.refresh_filter()?;
+                self.reflow_now()?;
+                "view-name"
+            }
+            ("max-height", V::MaxHeight(height)) => {
+                if self.0.max_height.get() == height {
+                    return Ok(());
+                }
+                self.0.max_height.set(height);
+                self.0.need_reflow.set(true);
+                self.maybe_reflow()?;
+                "max-height"
+            }
+            _ => return Err(ShortcutLabelError::WrongProperty),
+        };
+        self.widget().queue_resize()?;
+        self.0.notify.emit(&property);
+        self.0.changed.emit(self);
+        Ok(())
+    }
+
+    fn refresh_filter(&self) -> Result<(), ShortcutLabelError> {
+        let view = self.0.view.borrow().clone();
+        let groups = self.0.groups.borrow().clone();
+        let mut filtered = false;
+        for binding in groups {
+            binding.group.set_view_filter(view.as_deref())?;
+            filtered |= !binding.group.widget().is_child_visible();
+            *binding.signature.borrow_mut() = binding.group.signature();
+        }
+        self.0.show_all.widget().set_visible(filtered)?;
+        self.update_footer()
+    }
+
+    fn update_footer(&self) -> Result<(), ShortcutLabelError> {
+        let multiple = self.0.pages.borrow().len() > 1;
+        self.0.switcher.widget().set_visible(multiple)?;
+        let footer = multiple || self.0.show_all.widget().is_visible();
+        self.0.footer.widget().set_visible(footer)?;
+        Ok(())
+    }
+
+    /// Packs the group into the last column; its changes and destruction trigger reflows.
+    pub fn add(&self, group: &ShortcutsGroup) -> Result<(), ShortcutLabelError> {
+        if group.widget().has_container_parent() {
+            return Err(WidgetError::AlreadyParented.into());
+        }
+        group.widget().show()?;
+        self.ensure_pages(1)?;
+        let column = {
+            let pages = self.0.pages.borrow();
+            let page = pages.last().expect("section has a page");
+            page.columns[SHORTCUT_SECTION_COLUMNS - 1].body.clone()
+        };
+        let token = OwnerId::new();
+        let weak = self.downgrade();
+        let handler = group.connect_changed(move |_| {
+            if let Some(owner) = weak.upgrade() {
+                let _ = owner.group_changed(token);
+            }
+        });
+        let weak = self.downgrade();
+        let terminal = group.widget().connect_changed(move |change| {
+            if matches!(change, WidgetChange::Destroyed) {
+                if let Some(owner) = weak.upgrade() {
+                    owner.retire_group(token);
+                }
+            }
+        });
+        let terminal = match terminal {
+            Ok(id) => id,
+            Err(error) => {
+                group.disconnect(handler);
+                return Err(error.into());
+            }
+        };
+        self.0
+            .groups
+            .borrow_mut()
+            .push(Rc::new(ShortcutGroupBinding {
+                token,
+                group: group.clone(),
+                handler,
+                terminal,
+                signature: RefCell::new(group.signature()),
+            }));
+        if let Err(error) = pack_start(&column, group.clone(), false) {
+            let retired = self.take_group(token);
+            drop(retired);
+            return Err(error);
+        }
+        self.0.need_reflow.set(true);
+        self.refresh_filter()?;
+        self.maybe_reflow()?;
+        self.0.changed.emit(self);
+        Ok(())
+    }
+
+    fn take_group(&self, token: OwnerId) -> Vec<Rc<ShortcutGroupBinding>> {
+        let mut groups = self.0.groups.borrow_mut();
+        let (retired, kept) = std::mem::take(&mut *groups)
+            .into_iter()
+            .partition(|binding| binding.token == token);
+        *groups = kept;
+        retired
+    }
+
+    fn retire_group(&self, token: OwnerId) {
+        let retired = self.take_group(token);
+        drop(retired);
+        self.0.need_reflow.set(true);
+        if self.widget().is_destroyed() {
+            return;
+        }
+        let _ = self.maybe_reflow();
+        self.0.changed.emit(self);
+    }
+
+    // Layout-relevant changes reflow, except during a reflow, which repeats its pass instead.
+    fn group_changed(&self, token: OwnerId) -> Result<(), ShortcutLabelError> {
+        let binding = self
+            .0
+            .groups
+            .borrow()
+            .iter()
+            .find(|binding| binding.token == token)
+            .cloned();
+        let Some(binding) = binding else {
+            return Ok(());
+        };
+        let signature = binding.group.signature();
+        let layout = *binding.signature.borrow() != signature;
+        if self.0.reflowing.get() && !layout {
+            return Ok(());
+        }
+        *binding.signature.borrow_mut() = signature;
+        if layout {
+            self.0.need_reflow.set(true);
+            if self.0.reflowing.get() {
+                return Ok(());
+            }
+            self.refresh_filter()?;
+            self.maybe_reflow()?;
+        }
+        self.0.changed.emit(self);
+        Ok(())
+    }
+
+    fn make_column(&self) -> Result<ShortcutSectionColumn, ShortcutLabelError> {
+        let body = WidgetBox::new(BoxOrientation::Vertical, SHORTCUT_SECTION_SPACING);
+        let properties = crate::size_group::SizeGroupProperties {
+            mode: crate::size_group::SizeGroupMode::Horizontal,
+            ignore_hidden: true,
+        };
+        let registry = &self.0.registry;
+        let accelerator = registry
+            .create_group_with_properties(properties)
+            .map_err(section_service)?;
+        let title = registry
+            .create_group_with_properties(properties)
+            .map_err(section_service)?;
+        body.widget().show()?;
+        Ok(ShortcutSectionColumn {
+            body,
+            accelerator,
+            title,
+        })
+    }
+
+    fn ensure_pages(&self, count: usize) -> Result<(), ShortcutLabelError> {
+        while self.0.pages.borrow().len() < count {
+            let body = WidgetBox::new(BoxOrientation::Horizontal, SHORTCUT_SECTION_SPACING);
+            let columns = [self.make_column()?, self.make_column()?];
+            for column in &columns {
+                pack_start(&body, column.body.clone(), false)?;
+            }
+            body.widget().show()?;
+            let title = format!("_{}", self.0.pages.borrow().len() + 1);
+            let page = OwnedWidget::new(body);
+            let id = self
+                .0
+                .stack
+                .add_titled(page, title.clone(), title)
+                .map_err(section_service)?;
+            self.0
+                .pages
+                .borrow_mut()
+                .push(Rc::new(ShortcutSectionPage { id, columns }));
+        }
+        Ok(())
+    }
+
+    fn maybe_reflow(&self) -> Result<(), ShortcutLabelError> {
+        if self.widget().get_mapped() && self.0.need_reflow.get() {
+            self.reflow_now()?;
+        }
+        Ok(())
+    }
+
+    /// Reuses private page and column widgets while moving groups and their size-group
+    /// memberships; each reflow selects the first page. Changes during a pass repeat it.
+    pub fn reflow_now(&self) -> Result<(), ShortcutLabelError> {
+        self.0.need_reflow.set(true);
+        if self.0.reflowing.replace(true) {
+            return Ok(());
+        }
+        let mut result = Ok(());
+        while result.is_ok() && self.0.need_reflow.replace(false) {
+            result = self.reflow_pass();
+        }
+        self.0.reflowing.set(false);
+        if result.is_err() {
+            self.0.need_reflow.set(true);
+        }
+        result
+    }
+
+    fn reflow_pass(&self) -> Result<(), ShortcutLabelError> {
+        let groups = self.0.groups.borrow().clone();
+        let heights: Vec<usize> = groups
+            .iter()
+            .map(|binding| match binding.group.signature() {
+                (_, height, true) => height,
+                _ => 0,
+            })
+            .collect();
+        let plan = section_columns(&heights, self.0.max_height.get());
+        let count = plan.len() / SHORTCUT_SECTION_COLUMNS;
+        self.ensure_pages(count)?;
+        let pages = self.0.pages.borrow().clone();
+        for (index, members) in plan.iter().enumerate() {
+            let target =
+                &pages[index / SHORTCUT_SECTION_COLUMNS].columns[index % SHORTCUT_SECTION_COLUMNS];
+            for (position, member) in members.iter().enumerate() {
+                let group = &groups[*member].group;
+                let id = place_group(&pages, target, group)?;
+                target.body.reorder_child(id, position as i32)?;
+                group.set_property(
+                    "accel-size-group",
+                    ShortcutsGroupValue::SizeGroup(Some(target.accelerator.clone())),
+                )?;
+                group.set_property(
+                    "title-size-group",
+                    ShortcutsGroupValue::SizeGroup(Some(target.title.clone())),
+                )?;
+            }
+        }
+        for page in pages.iter().skip(count).rev() {
+            self.0.stack.remove(page.id).map_err(section_service)?;
+            self.0
+                .pages
+                .borrow_mut()
+                .retain(|current| current.id != page.id);
+        }
+        let ids: Vec<_> = self.0.pages.borrow().iter().map(|page| page.id).collect();
+        if let Some(first) = ids.first() {
+            self.0
+                .stack
+                .set_visible_child(*first)
+                .map_err(section_service)?;
+        }
+        for id in ids {
+            if let Some(button) = self.0.switcher.button(id) {
+                button.button().set_use_underline(true)?;
+                button
+                    .widget()
+                    .get_style_context()
+                    .map_err(section_service)?
+                    .add_class("circular")
+                    .map_err(section_service)?;
+            }
+        }
+        self.update_footer()?;
+        self.widget().queue_resize()?;
+        Ok(())
+    }
+
+    /// Moves one page; at either end it rings the error bell. Both cases count as handled.
+    pub fn change_current_page_default(&self, offset: i32) -> Result<bool, ShortcutLabelError> {
+        if !matches!(offset, -1 | 1) {
+            return Err(ShortcutLabelError::WrongProperty);
+        }
+        self.maybe_reflow()?;
+        let pages = self.0.stack.snapshot();
+        let next = pages
+            .children
+            .iter()
+            .position(|page| Some(page.id) == pages.visible_child)
+            .and_then(|index| index.checked_add_signed(offset as isize))
+            .and_then(|index| pages.children.get(index));
+        if let Some(page) = next {
+            self.0
+                .stack
+                .set_visible_child(page.id)
+                .map_err(section_service)?;
+        } else {
+            let _ = self.widget().request_error_bell();
+        }
+        Ok(true)
+    }
+
+    /// Emits change-current-page: handlers, the class handler, then after handlers; the last
+    /// returned value wins and stop_emission ends delivery.
+    pub fn change_current_page(&self, offset: i32) -> Result<bool, ShortcutLabelError> {
+        if !matches!(offset, -1 | 1) {
+            return Err(ShortcutLabelError::WrongProperty);
+        }
+        // Terminal destroy: a destroyed section emits nothing, and a handler that destroys it
+        // ends the emission (dispose drops the pending handlers).
+        if self.widget().is_destroyed() {
+            return Ok(false);
+        }
+        let request = ShortcutsSectionPageRequest {
+            section: self.clone(),
+            offset,
+            stopped: Cell::new(false),
+        };
+        let normal = self.0.page.snapshot_ids();
+        let after = self.0.page_after.snapshot_ids();
+        let stopped = || request.stopped.get() || self.widget().is_destroyed();
+        let mut handled = false;
+        let record = |_, value| {
+            handled = value;
+            false
+        };
+        self.0.page.emit_in(&request, &normal, record, stopped);
+        if stopped() {
+            return Ok(handled);
+        }
+        handled = self.0.class.change_current_page(self, offset)?;
+        if !stopped() {
+            let record = |_, value| {
+                handled = value;
+                false
+            };
+            self.0.page_after.emit_in(&request, &after, record, stopped);
+        }
+        Ok(handled)
+    }
+
+    pub fn connect_change_current_page(
+        &self,
+        after: bool,
+        callback: impl Fn(&ShortcutsSectionPageRequest) -> bool + 'static,
+    ) -> HandlerId {
+        let target = if after {
+            &self.0.page_after
+        } else {
+            &self.0.page
+        };
+        target.connect(callback)
+    }
+
+    pub fn connect_property_notify(&self, callback: impl Fn(&&'static str) + 'static) -> HandlerId {
+        self.0.notify.connect(callback)
+    }
+
+    pub fn block_change_current_page(&self, handler: HandlerId, blocked: bool) -> bool {
+        self.0.page.set_blocked(handler, blocked) || self.0.page_after.set_blocked(handler, blocked)
+    }
+
+    pub fn connect_changed(&self, callback: impl Fn(&ShortcutsSection) + 'static) -> HandlerId {
+        self.0.changed.connect(callback)
+    }
+
+    pub fn disconnect(&self, id: HandlerId) -> bool {
+        self.0.changed.disconnect(id)
+            || self.0.notify.disconnect(id)
+            || self.0.page.disconnect(id)
+            || self.0.page_after.disconnect(id)
+    }
+}
+
+// Returns the group's child id in the target column, moving it there from another column.
+fn place_group(
+    pages: &[Rc<ShortcutSectionPage>],
+    target: &ShortcutSectionColumn,
+    group: &ShortcutsGroup,
+) -> Result<WidgetBoxChildId, ShortcutLabelError> {
+    let widget = group.widget();
+    let old = widget.container_parent().and_then(|parent| {
+        pages
+            .iter()
+            .flat_map(|page| page.columns.iter())
+            .find(|column| column.body.widget().shares_state_with(&parent))
+    });
+    if let Some(old) = old {
+        let current = old
+            .body
+            .snapshot()
+            .children
+            .into_iter()
+            .find(|child| child.widget.shares_state_with(&widget));
+        if let Some(current) = current {
+            if old.body.widget().shares_state_with(&target.body.widget()) {
+                return Ok(current.id);
+            }
+            old.body.remove(current.id)?;
+        }
+    }
+    let child = OwnedWidget::new(group.clone());
+    Ok(target.body.pack_start(child, false, true, 0)?)
+}
+
+// Greedy columns of at most maximum rows; an odd column count splits the last column so both
+// halves balance, keeping GTK's unsigned difference arithmetic.
+fn section_columns(heights: &[usize], maximum: usize) -> Vec<Vec<usize>> {
+    let mut columns: Vec<Vec<usize>> = Vec::new();
+    let mut rows = 0usize;
+    for (index, height) in heights.iter().copied().enumerate() {
+        if columns.is_empty() || rows + height > maximum {
+            columns.push(Vec::new());
+            rows = 0;
+        }
+        columns.last_mut().expect("open column").push(index);
+        rows += height;
+    }
+    if columns.len() % SHORTCUT_SECTION_COLUMNS != 0 {
+        let last = columns.last_mut().expect("odd column count");
+        let mut moved = 0usize;
+        let mut split = last.len();
+        for position in (0..last.len()).rev() {
+            let height = heights[last[position]];
+            let difference = |left: usize, right: usize| (left as u32).wrapping_sub(right as u32);
+            if rows == height || difference(rows, moved) < difference(rows - height, moved + height)
+            {
+                break;
+            }
+            rows -= height;
+            moved += height;
+            split = position;
+        }
+        let right = last.split_off(split);
+        columns.push(right);
+    }
+    columns
+}
+
+struct ShortcutSectionKeys(WeakShortcutsSection);
+
+impl crate::event_controller::EventControllerClass for ShortcutSectionKeys {
+    fn handle_event(
+        &self,
+        _controller: &crate::event_controller::EventController,
+        event: &GdkEvent,
+    ) -> Result<bool, crate::event_controller::ControllerError> {
+        if event.get_event_type() != crate::gdk_event::GdkEventType::KeyPress {
+            return Ok(false);
+        }
+        let modifiers =
+            event.get_state().unwrap_or(0) & ACCEL_MODIFIER_MASK & !(ACCEL_LOCK | ACCEL_MOD2);
+        if modifiers != 0 && modifiers != ACCEL_CONTROL {
+            return Ok(false);
+        }
+        let offset = if event.get_keyval() == Some(keyval_from_name("Page_Up")) {
+            -1
+        } else if event.get_keyval() == Some(keyval_from_name("Page_Down")) {
+            1
+        } else {
+            return Ok(false);
+        };
+        let Some(owner) = self.0.upgrade() else {
+            return Ok(false);
+        };
+        Ok(owner.change_current_page(offset).unwrap_or(false))
+    }
+}
+
+fn section_service(error: impl std::fmt::Display) -> ShortcutLabelError {
+    ShortcutLabelError::SectionService(error.to_string())
+}

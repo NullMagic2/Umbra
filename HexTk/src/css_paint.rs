@@ -655,13 +655,23 @@ impl CssBoxPainter {
             self.clip = clip;
             pushed?;
         }
+        self.paint_border(style, outer, contour, widths)
+    }
+
+    fn paint_border(
+        &mut self, style: &CssComputedStyle, outer: RoundedBox,
+        mut contour: Vec<(f64, f64, PathCorner)>, widths: [u32; BOX_SIDE_COUNT],
+    ) -> Result<(), StylePaintError> {
         if widths.iter().all(|width| *width == 0) {
             return Ok(());
         }
         let inner = outer.inset(widths);
         if !style.border_radii.is_right_angled() {
             inner.append(&mut contour);
-            return self.push(&contour, VectorPaint::Solid(style.border), PathFillRule::EvenOdd);
+            // Rounded outlines use a single ink. A bottom-only indicator
+            // must use the visible edge's color, not the absent top edge.
+            let side = widths.iter().position(|width| *width > 0).unwrap_or(0);
+            return self.push(&contour, VectorPaint::Solid(style.border_colors()[side]), PathFillRule::EvenOdd);
         }
         let outer_corners = [
             (outer.x, outer.y),
@@ -769,12 +779,22 @@ pub(crate) fn paint_css_box(
     context: &crate::widget::WidgetDrawContext,
     bounds: PixelRect,
 ) -> Result<(), StylePaintError> {
-    let border_visible = style.border_width != 0 && style.border.alpha() > 0.0;
+    let widths = style.border_widths.sides();
+    let border_visible = widths.iter().zip(style.border_colors()).any(|(width, color)| {
+        *width > 0.0 && color.alpha() > 0.0
+    });
     if bounds.is_empty()
         || bounds.intersection(context.clip).is_none()
         || (style.background.alpha() <= 0.0 && style.background_image.is_none() && !border_visible)
     {
         return Ok(());
+    }
+    // Separators such as the menubar's bottom edge need the side-aware
+    // painter. Rejecting them aborts presentation of the entire window.
+    if matches!(style.check_uniform_border_paint(), Err(crate::css::CssError::AsymmetricBorderRequiresSidePaint)) {
+        let mut painter = CssBoxPainter::new(context.clip, FlattenOptions::default())?;
+        painter.paint_box(style, bounds, widths.map(|width| width.round() as u32))?;
+        return painter.finish(context);
     }
     style
         .check_uniform_border_paint()
@@ -1036,7 +1056,6 @@ enum CssBuiltinIcon {
     CheckInconsistent,
     Option,
     OptionInconsistent,
-    #[allow(dead_code)]
     Handle,
 }
 
@@ -1085,6 +1104,28 @@ impl CssIconPaintRequest {
         checked: bool,
         inconsistent: bool,
     ) -> Result<CellPaint, StylePaintError> {
+        let icon = match (radio, inconsistent, checked) {
+            (false, true, _) => CssBuiltinIcon::CheckInconsistent,
+            (false, false, true) => CssBuiltinIcon::Check,
+            (true, true, _) => CssBuiltinIcon::OptionInconsistent,
+            (true, false, true) => CssBuiltinIcon::Option,
+            (_, false, false) => CssBuiltinIcon::None,
+        };
+        self.paint_builtin(capture, icon)
+    }
+
+    pub(crate) fn paint_handle_icon(
+        &self,
+        capture: &crate::style_context::StyleCapture,
+    ) -> Result<CellPaint, StylePaintError> {
+        self.paint_builtin(capture, CssBuiltinIcon::Handle)
+    }
+
+    fn paint_builtin(
+        &self,
+        capture: &crate::style_context::StyleCapture,
+        icon: CssBuiltinIcon,
+    ) -> Result<CellPaint, StylePaintError> {
         let style = capture.computed();
         let Some(crate::css::CssIconSource::Builtin {
             foreground,
@@ -1098,13 +1139,6 @@ impl CssIconPaintRequest {
         };
         let Some(matrix) = css_icon_transform(bounds, &style.icon_transform)? else {
             return Ok(CellPaint::default());
-        };
-        let icon = match (radio, inconsistent, checked) {
-            (false, true, _) => CssBuiltinIcon::CheckInconsistent,
-            (false, false, true) => CssBuiltinIcon::Check,
-            (true, true, _) => CssBuiltinIcon::OptionInconsistent,
-            (true, false, true) => CssBuiltinIcon::Option,
-            (_, false, false) => CssBuiltinIcon::None,
         };
         let mut paint = CellPaint::default();
         for fill in css_builtin_icon_ink(
@@ -1795,4 +1829,68 @@ fn paint_css_icon_shadows(
         None => fill.unclipped(),
     });
     Ok(result)
+}
+
+/// CSS parts painted independently by the calendar, notebook and icon view.
+#[derive(Clone, Copy)]
+pub(crate) enum StylePrimitive {
+    Background,
+    Frame,
+    Focus,
+    AngleArrow,
+}
+
+pub(crate) struct StyleRenderRequest {
+    pub context: crate::cell_renderer::CellRenderContext,
+    bounds: PixelRect,
+    pub clip: Option<VectorClipRect>,
+    pub angle: f64,
+}
+
+impl StyleRenderRequest {
+    pub fn new(context: crate::cell_renderer::CellRenderContext, bounds: PixelRect) -> Self {
+        Self { context, bounds, clip: None, angle: 0.0 }
+    }
+
+    pub fn paint_default(
+        &self,
+        primitive: StylePrimitive,
+        context: Option<&crate::style_context::StyleContext>,
+    ) -> Result<CellPaint, StylePaintError> {
+        let context = context.ok_or(StylePaintError::InvalidGeometry)?;
+        let bounds = self.bounds;
+        let mut painter = match self.clip {
+            Some(clip) => CssBoxPainter::with_clip_rect(clip, self.context.flatten),
+            None => CssBoxPainter::new(bounds, self.context.flatten)?,
+        };
+        let style = context.computed_for_state(self.context.state).map_err(source)?;
+        match primitive {
+            StylePrimitive::Background => painter.paint_box(&style, bounds, [0; 4])?,
+            StylePrimitive::Frame => {
+                let outer = RoundedBox::new(bounds, style.border_radii);
+                let mut contour = Vec::new();
+                outer.append(&mut contour);
+                let gadget = CssGadget::new(style)?;
+                painter.paint_border(&gadget.style, outer, contour, gadget.border_widths())?;
+            }
+            StylePrimitive::Focus => painter.paint_outline(&style, bounds)?,
+            StylePrimitive::AngleArrow => {
+                let request = CssIconPaintRequest {
+                    bounds: LogicalRect {
+                        x: bounds.x() as f64,
+                        y: bounds.y() as f64,
+                        width: bounds.width().into(),
+                        height: bounds.height().into(),
+                    },
+                    clip: self.clip,
+                    device_scale: self.context.widget.get_scale_factor().map_err(source)?,
+                    flatten: self.context.flatten,
+                    image_resources: None,
+                    image_decode_options: Default::default(),
+                };
+                return request.paint_arrow_indicator(&context.capture().map_err(source)?, self.angle);
+            }
+        }
+        Ok(CellPaint { clipped_fills: painter.into_fills() })
+    }
 }

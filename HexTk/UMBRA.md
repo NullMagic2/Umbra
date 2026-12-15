@@ -1,7 +1,9 @@
 # HexTk in Umbra
 
-This build uses the Rust sources matching libhextk-dev 0.5.0-1+hexface11.1 with the file chooser and clipboard fixes. HexTk 0.5.0 is statically linked. The editor runs without libhextk-dev installed.
+Umbra links HexTk 0.6.0 into the editor at build time. Installing the development
+package alone does not change an existing Umbra executable.
 
-The source archive includes HexTk, the patched HarfRust 0.14.0+hex.1, and bitflags 2.13.0 from that package. The Cargo patch selects the supplied HarfRust. Its manifest uses a local path for bitflags so that wxDragon can resolve its separate version.
-
-Extract source.tar.gz to an empty directory and run ./build.sh with stable Rust on Linux to relink the application. See COPYING for HexTk, ../HarfRust/LICENSE for HarfRust and ../bitflags/LICENSE-MIT for bitflags.
+The Umbra source archive includes HexTk and the patched HarfRust shaper. On
+Ubuntu 26.04, install librust-serde-json-dev 1.0.145 for built-in audio support.
+Extract source.tar.gz and run ./build.sh with stable Rust on Linux to relink
+the application. See LICENSE in the HexTk directory for the toolkit license.

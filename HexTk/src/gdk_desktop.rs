@@ -8917,6 +8917,7 @@ const CURSOR_POINTS_PER_INCH: i32 = 72;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GdkCursorDefaultOrigin {
     Environment,
+    WaylandDefault,
     ScreenDimensions,
     ResourceManager,
     ResourceFile,
@@ -9271,8 +9272,19 @@ impl GdkNativeDisplay {
                 u32::try_from(defaults.size).map_err(|_| GdkCursorDefaultsError::IntegerRange)
             })
             .map_err(|error| Rc::new(GdkCursorThemeError::Defaults(error)))?;
+        // Wayland cursor settings are logical pixels. Xcursor resources on
+        // X11 are already physical at the desktop's configured density.
+        let (size, scale) = if self.is_wayland() {
+            let scale = self.cursor_output_scale();
+            let pixels = scale.snap_edge(i64::from(size)).ok()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| Rc::new(GdkCursorThemeError::Defaults(GdkCursorDefaultsError::IntegerRange)))?;
+            (pixels, scale)
+        } else {
+            (size, self.0.native_settings.cursor_source_scale.get())
+        };
         search
-            .lookup_physical(name, size, self.0.native_settings.cursor_source_scale.get())
+            .lookup_physical(name, size, scale)
             .map_err(Rc::new)
     }
 
@@ -9321,6 +9333,10 @@ impl GdkNativeDisplay {
             return;
         }
         let result = (|| {
+            if self.is_wayland() {
+                let (size, origin) = wayland_cursor_size(environment.as_deref());
+                return Ok(GdkCursorDefaultsSnapshot { size, origin, revision: 0 });
+            }
             let (mut size, mut origin) = match environment.as_ref() {
                 Some(value) => (
                     cursor_integer_bytes(value.to_string_lossy().as_bytes())?,
@@ -9489,6 +9505,22 @@ fn cursor_hotspot_option(text: &str) -> Result<i32, GdkDesktopError> {
         return Err(GdkDesktopError::InvalidHotspot);
     }
     Ok(value)
+}
+
+// Shared logical size for the RGBA and named Wayland cursor paths.
+pub(crate) fn wayland_cursor_size(value: Option<&std::ffi::OsStr>) -> (i32, GdkCursorDefaultOrigin) {
+    match value.and_then(|s| s.to_str()?.parse::<i32>().ok()) {
+        Some(size @ 1..=256) => (size, GdkCursorDefaultOrigin::Environment),
+        _ => (24, GdkCursorDefaultOrigin::WaylandDefault),
+    }
+}
+
+#[test]
+fn wayland_cursor_defaults_are_logical_and_respect_the_environment() {
+    use std::ffi::OsStr;
+    assert_eq!(wayland_cursor_size(None).0, 24);
+    assert_eq!(wayland_cursor_size(Some(OsStr::new("0"))).0, 24);
+    assert_eq!(wayland_cursor_size(Some(OsStr::new("32"))).0, 32);
 }
 
 // strtol-like: leading whitespace, optional sign, decimal digits; overflow is an error.
@@ -11059,8 +11091,20 @@ impl GdkNativeDisplay {
         };
         if let Ok(Some(motion)) = window.translate_motion_event(&filtered) {
             let identity = self.identity();
-            for crossing in window.track_pointer_event(&motion).0 {
+            let (before, after) = window.track_pointer_event(&motion);
+            for crossing in before {
                 drop(queues.push_native(&identity, crossing));
+            }
+            // Wayland delivers full pointer motion, without an X11 request
+            // serial or a motion-hint rearm handshake.
+            if self.is_wayland() {
+                if window.get_events().selects_motion(motion.get_state().unwrap_or(0)) {
+                    drop(queues.push_native(&identity, motion));
+                }
+                for crossing in after {
+                    drop(queues.push_native(&identity, crossing));
+                }
+                return;
             }
         }
         let admission = self

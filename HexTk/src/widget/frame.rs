@@ -229,6 +229,79 @@ impl WidgetState {
         Ok((raw, baseline))
     }
 
+    pub(crate) fn bind_size_group_registry(
+        &self,
+        registry: &crate::size_group::SizeGroupRegistry,
+        id: crate::size_group::SizeGroupWidgetId,
+    ) -> Result<(), WidgetError> {
+        self.ensure_live()?;
+        if let Some((known, known_id)) = self.inner.size_group.borrow().as_ref() {
+            if let Some(known) = known.upgrade() {
+                if !known.shares_registry_with(registry) {
+                    return Err(WidgetError::HierarchyUnavailable);
+                }
+                if *known_id == id {
+                    return Ok(());
+                }
+            }
+        }
+        *self.inner.size_group.borrow_mut() = Some((registry.downgrade(), id));
+        self.inner
+            .size_group_owner
+            .replace(Some(crate::size_group::SizeGroupWidgetOwner::new(
+                registry, id,
+            )));
+        Ok(())
+    }
+
+    pub(crate) fn retain_size_group_membership(
+        &self,
+        group: &crate::size_group::SizeGroup,
+    ) -> Result<(), WidgetError> {
+        self.ensure_live()?;
+        self.inner
+            .size_group_owner
+            .borrow_mut()
+            .as_mut()
+            .ok_or(WidgetError::HierarchyUnavailable)?
+            .retain(group)
+    }
+
+    pub(crate) fn release_size_group_membership(&self, id: crate::size_group::SizeGroupId) {
+        let _retired = self
+            .inner
+            .size_group_owner
+            .borrow_mut()
+            .as_mut()
+            .and_then(|owner| owner.release(id));
+    }
+
+    pub(crate) fn release_size_group_registry(&self, id: crate::size_group::SizeGroupWidgetId) {
+        let matched = self
+            .inner
+            .size_group
+            .borrow()
+            .as_ref()
+            .is_some_and(|(_, known)| *known == id);
+        if matched {
+            self.inner.size_group.replace(None);
+            self.inner.size_group_owner.replace(None);
+        }
+    }
+
+    fn size_group_binding(
+        &self,
+    ) -> Option<(
+        crate::size_group::SizeGroupRegistry,
+        crate::size_group::SizeGroupWidgetId,
+    )> {
+        self.inner
+            .size_group
+            .borrow()
+            .as_ref()
+            .and_then(|(registry, id)| registry.upgrade().map(|registry| (registry, *id)))
+    }
+
     fn ungrouped_request(
         &self,
         axis: WidgetLayoutAxis,
@@ -327,15 +400,76 @@ impl WidgetState {
                 NO_BASELINES,
             ));
         }
-        self.ungrouped_request(axis, for_size)
+        let size_group = |error| WidgetClassError::SizeGroup(Box::new(error));
+        let Some((registry, id)) = self.size_group_binding() else {
+            return self.ungrouped_request(axis, for_size);
+        };
+        if !registry.has_widget_memberships(id).map_err(size_group)? {
+            return self.ungrouped_request(axis, for_size);
+        }
+        for peer in registry.peers(id, axis).map_err(size_group)?.peers {
+            if let Some(peer) = peer.widget.upgrade() {
+                peer.ensure_computed_style()
+                    .map_err(|_| WidgetError::HierarchyUnavailable)?;
+            }
+        }
+        let mut provider_error = None;
+        let measured = registry.measure(id, axis, u32::try_from(for_size).ok(), &mut |query| {
+            let peer = query
+                .peer
+                .widget
+                .upgrade()
+                .ok_or(crate::size_group::SizeGroupError::DestroyedWidget)?;
+            match peer.ungrouped_request(query.axis, query.for_size.map_or(-1, |size| size as i32))
+            {
+                Ok((size, baselines)) => Ok(crate::size_group::SizeGroupRequest {
+                    size: RequestedSize::new(size.minimum as u32, size.natural as u32)?,
+                    baselines: (query.include_baselines
+                        && baselines.minimum >= 0
+                        && baselines.natural >= 0)
+                        .then_some(baselines),
+                }),
+                Err(error) => {
+                    provider_error = Some(error);
+                    Err(crate::size_group::SizeGroupError::ProviderRejected(
+                        "widget class request".into(),
+                    ))
+                }
+            }
+        });
+        let measured = match measured {
+            Ok(value) => value,
+            Err(error) => return Err(provider_error.unwrap_or_else(|| size_group(error))),
+        };
+        Ok((
+            WidgetAxisSize {
+                minimum: measured.size.minimum() as i32,
+                natural: measured.size.natural() as i32,
+            },
+            measured.baselines.unwrap_or(NO_BASELINES),
+        ))
     }
 
+    /// The size-group request of a member of a group covering the axis, margins included, for
+    /// containers that otherwise measure raw content; None when no group links this axis.
     pub(crate) fn grouped_request(
         &self,
-        _axis: WidgetLayoutAxis,
-        _for_size: i32,
+        axis: WidgetLayoutAxis,
+        for_size: i32,
     ) -> Result<Option<WidgetAxisSize>, WidgetClassError> {
-        Ok(None)
+        let Some((registry, id)) = self.size_group_binding() else {
+            return Ok(None);
+        };
+        let size_group = |error| WidgetClassError::SizeGroup(Box::new(error));
+        if !registry.has_widget_memberships(id).map_err(size_group)? {
+            return Ok(None);
+        }
+        let peers = registry.peers(id, axis).map_err(size_group)?;
+        if peers.peers.len() < 2 {
+            return Ok(None);
+        }
+        self.measured_request(axis, for_size)
+            .map(|(size, _)| Some(size))
     }
 
     pub fn preferred_axis(
@@ -1877,22 +2011,14 @@ impl WidgetDrawContext {
         Ok((visited, gamut_clipped))
     }
 
-    // Vector preparation and rendering finish without borrowing the destination.
-    // Only the current clipped pixels enter its profiled composite.
-    // The regular scene uses four samples per pixel. For plain grayscale text, integrate
-    // the outline at the final device resolution instead. Resolve the entire batch before
-    // painting its background so an unsupported layer can still take the normal scene path.
-    pub(crate) fn paint_gray_text(
+    // Batch glyph quads only after their masks and clips have been resolved.
+    // Other geometry in the same scene keeps its original paint order.
+    pub(crate) fn paint_text_masks(
         &self,
         background: &[crate::vector_render::VectorClippedFill],
         text: &[crate::vector_render::VectorClippedFill],
     ) -> Result<bool, WidgetVectorPaintError> {
-        use crate::vector_path::{PathCoverageMask, PathFillRule, PathPoint};
         use WidgetVectorPaintError as E;
-        use ab_glyph_rasterizer::{Rasterizer, point};
-
-        // Larger paths (including solid selection rectangles) stay with the tiled renderer.
-        const MAX_MASK_SIDE: f64 = 512.0;
         if text.is_empty() || self.checked_opacity().map_err(E::Widget)? != 1.0 {
             return Ok(false);
         }
@@ -1919,35 +2045,22 @@ impl WidgetDrawContext {
             sy * y1 + dy,
         )
         .map_err(E::Prepare)?;
-        // Follow WebKit FontCascadeCoreText::drawGlyphs for axis-aligned integer
-        // scales. Four horizontal phases are HexTk's choice, independent of RGB order.
-        const GLYPH_PHASES: f64 = 4.0;
-        // Vertical positions closer than this share one cached mask.
-        const GLYPH_ROW_PHASES: f64 = 64.0;
-        let [xx, xy, yx, yy, ..] = transform.coefficients();
-        let quantize = xy == 0.0 && yx == 0.0 && xx.fract() == 0.0 && yy.fract() == 0.0;
-        // A glyph is either a finished mask from an earlier frame or an outline
-        // that still has to be rasterized (and is then remembered by its key).
-        struct Pending {
-            item: crate::vector_render::VectorClippedFill,
-            shift: f64,
-            key: Option<(GlyphMaskKey, i64, i64)>,
-        }
         struct Job {
-            mask: Rc<GlyphMask>,
+            mask: Rc<crate::text_renderer::Mask>,
             area: PixelRect,
             visible: PixelRect,
             clip: [f64; 4],
             color: crate::surface::RgbaPixel,
-            pending: Option<Pending>,
         }
-        let mut jobs: Vec<Job> = Vec::with_capacity(text.len());
+        let mut jobs = Vec::with_capacity(text.len());
         for item in text {
-            if item.fill.path.coverage_mask() != PathCoverageMask::Area
-                || item.fill.rule != PathFillRule::NonZero
-            {
+            let Some((area, mask)) = crate::text_renderer::glyph(&item.fill.path, [sx, sy, dx, dy])
+            else {
                 return Ok(false);
-            }
+            };
+            let Some(visible) = area.intersection(clip) else {
+                continue;
+            };
             let item_clip = match item.clip {
                 Some(own) => transform
                     .apply_clip(own)
@@ -1962,161 +2075,24 @@ impl WidgetDrawContext {
                 .convert(self.output_profile)
                 .color
                 .to_pixel();
-            // The same outline at the same subpixel phase always produces the
-            // same coverage. Look it up before touching any geometry.
-            let key = match (item.fill.path.glyph_shape, item.fill.path.glyph_origin) {
-                (shape, Some(origin)) if shape != 0 && quantize => {
-                    let origin = transform.apply(origin).map_err(E::Transform)?;
-                    let snapped = (origin.x() * GLYPH_PHASES).round() / GLYPH_PHASES;
-                    let column = snapped.floor();
-                    let row = origin.y().floor();
-                    let key = GlyphMaskKey {
-                        shape,
-                        scale: [xx.to_bits(), yy.to_bits()],
-                        phase: ((snapped - column) * GLYPH_PHASES) as u8,
-                        row_phase: ((origin.y() - row) * GLYPH_ROW_PHASES).round() as u8,
-                    };
-                    Some((key, column as i64, row as i64))
-                }
-                _ => None,
-            };
-            if let Some((key, column, row)) = key
-                && let Some(mask) = GLYPH_MASKS.with(|masks| masks.borrow().get(&key).cloned())
-            {
-                let Some(mask) = mask else {
-                    continue;
-                };
-                let area = PixelRect::new(
-                    column + i64::from(mask.left),
-                    row + i64::from(mask.top),
-                    mask.width,
-                    mask.height,
-                )
-                .map_err(E::Geometry)?;
-                if let Some(visible) = area.intersection(clip) {
-                    jobs.push(Job {
-                        mask,
-                        area,
-                        visible,
-                        clip: item_clip,
-                        color,
-                        pending: None,
-                    });
-                }
-                continue;
-            }
-            let item = item
-                .transformed(transform)
-                .map_err(E::Transform)?
-                .with_clip(physical);
-            let Some(bounds) = item.fill.path.bounds() else {
-                continue;
-            };
-            // Shift the whole outline together. Never round individual vertices,
-            // advances, or the clip shared by selected and unselected text.
-            let shift = item
-                .fill
-                .path
-                .glyph_origin
-                .filter(|_| quantize)
-                .map_or(0.0, |p| {
-                    let phase = (p.x() * GLYPH_PHASES).round() / GLYPH_PHASES - p.x();
-                    // Align one long vertical stem edge without changing the stroke
-                    // width. Limit movement to one phase and leave curves alone.
-                    const MIN_STEM_FRACTION: f64 = 1.0 / 3.0;
-                    let min_length =
-                        (bounds.maximum().y() - bounds.minimum().y()) * MIN_STEM_FRACTION;
-                    let nearest = item
-                        .fill
-                        .path
-                        .fill_edges()
-                        .filter(|edge| {
-                            edge.start.x() == edge.end.x()
-                                && (edge.end.y() - edge.start.y()).abs() >= min_length
-                        })
-                        .map(|edge| {
-                            let x = edge.start.x() + phase;
-                            x.round() - x
-                        })
-                        .min_by(|a, b| a.abs().total_cmp(&b.abs()));
-                    let limit = 1.0 / GLYPH_PHASES;
-                    phase + nearest.unwrap_or_default().clamp(-limit, limit)
-                });
-            let x = (bounds.minimum().x() + shift).floor();
-            let y = bounds.minimum().y().floor();
-            let width = (bounds.maximum().x() + shift).ceil() - x;
-            let height = bounds.maximum().y().ceil() - y;
-            if width > MAX_MASK_SIDE || height > MAX_MASK_SIDE {
-                return Ok(false);
-            }
-            if width <= 0.0 || height <= 0.0 {
-                if let Some((key, ..)) = key {
-                    remember_glyph_mask(key, None);
-                }
-                continue;
-            }
-            let area = PixelRect::new(x as i64, y as i64, width as u32, height as u32)
-                .map_err(E::Geometry)?;
-            // A cached mask must hold the whole glyph, so rasterize it even
-            // when this particular placement is clipped away.
-            let visible = area.intersection(clip);
-            if visible.is_none() && key.is_none() {
-                continue;
-            }
             jobs.push(Job {
-                mask: Rc::new(GlyphMask::default()),
+                mask,
                 area,
-                visible: visible.unwrap_or(PixelRect::new(0, 0, 0, 0).map_err(E::Geometry)?),
+                visible,
                 clip: item_clip,
                 color,
-                pending: Some(Pending { item, shift, key }),
             });
         }
         if !background.is_empty() {
             self.paint_vector_fills(background)?;
         }
-        let mut raster = Rasterizer::new(0, 0);
         let mut target = if self.gpu_list.is_none() {
             Some(self.target.borrow_mut())
         } else {
             None
         };
-        for mut job in jobs {
+        for job in jobs {
             let area = job.area;
-            if let Some(Pending { item, shift, key }) = job.pending.take() {
-                raster.reset(area.width() as usize, area.height() as usize);
-                let local = |p: PathPoint| {
-                    point(
-                        (p.x() + shift - area.x() as f64) as f32,
-                        (p.y() - area.y() as f64) as f32,
-                    )
-                };
-                for edge in item.fill.path.fill_edges() {
-                    raster.draw_line(local(edge.start), local(edge.end));
-                }
-                let mut coverage = vec![0u8; area.width() as usize * area.height() as usize];
-                let stride = area.width() as usize;
-                raster.for_each_pixel_2d(|col, row, value| {
-                    // Preserve integrated ink across fractional positions. A contrast
-                    // curve makes the same stem heavier or lighter as its phase changes.
-                    coverage[row as usize * stride + col as usize] =
-                        (value.clamp(0.0, 1.0) * 255.0).round() as u8;
-                });
-                let (left, top) = key.map_or((0, 0), |(_, column, row)| {
-                    ((area.x() - column) as i32, (area.y() - row) as i32)
-                });
-                job.mask = Rc::new(GlyphMask {
-                    id: next_glyph_mask_id(),
-                    left,
-                    top,
-                    width: area.width(),
-                    height: area.height(),
-                    coverage: Rc::from(coverage),
-                });
-                if let Some((key, ..)) = key {
-                    remember_glyph_mask(key, Some(job.mask.clone()));
-                }
-            }
             let visible = job.visible;
             if visible.is_empty() || job.color.alpha == 0 {
                 continue;
@@ -2135,15 +2111,17 @@ impl WidgetDrawContext {
                     None
                 };
                 if let Some(glyph_clip) = glyph_clip {
-                    gpu_list.borrow_mut().push(crate::gpu::GpuDrawOp::GlyphQuad {
-                        key: job.mask.id,
-                        rect: area,
-                        clip: glyph_clip,
-                        color: job.color,
-                        mask_w: job.mask.width,
-                        mask_h: job.mask.height,
-                        coverage: job.mask.coverage.clone(),
-                    });
+                    gpu_list
+                        .borrow_mut()
+                        .push(crate::gpu::GpuDrawOp::GlyphQuad {
+                            key: job.mask.id,
+                            rect: area,
+                            clip: glyph_clip,
+                            color: job.color,
+                            mask_w: area.width(),
+                            mask_h: area.height(),
+                            coverage: job.mask.coverage.clone(),
+                        });
                 }
                 continue;
             }
@@ -2156,7 +2134,7 @@ impl WidgetDrawContext {
                 && bottom >= visible.bottom() as f64;
             let overlap =
                 |pos: f64, low: f64, high: f64| ((pos + 1.0).min(high) - pos.max(low)).max(0.0);
-            let stride = job.mask.width as usize;
+            let stride = area.width() as usize;
             let color = job.color;
             for y in visible.y()..visible.bottom() {
                 let row = (y - area.y()) as usize * stride;
@@ -2235,16 +2213,57 @@ impl WidgetDrawContext {
     ) -> Result<(), WidgetVectorPaintError> {
         use WidgetVectorPaintError as E;
         let opacity = self.checked_opacity().map_err(E::Widget)?;
-        let dimensions = self.target.borrow().dimensions();
-        let logical_bounds = self
-            .logical_surface_bounds(dimensions)
-            .map_err(E::Geometry)?;
-        let Some(clip) = self.clip.intersection(logical_bounds) else {
-            return Ok(());
-        };
         if fills.is_empty() || opacity <= 0.0 {
             return Ok(());
         }
+        // Keep runs in order, including selected text interleaved with backgrounds.
+        // Transformed solid text can also use the shared mask in VectorScene.
+        use crate::vector_render::{VectorClippedFill, VectorFill, VectorPaint};
+        let glyph = |p: &crate::vector_render::VectorClippedPaintFill| {
+            p.fill.path.glyph_origin.is_some() && matches!(p.fill.paint, VectorPaint::Solid(_))
+        };
+        if opacity == 1.0 && fills.iter().any(glyph) {
+            for run in fills.chunk_by(|a, b| glyph(a) == glyph(b)) {
+                if glyph(&run[0]) {
+                    let glyphs: Vec<_> = run
+                        .iter()
+                        .map(|item| {
+                            let VectorPaint::Solid(color) = item.fill.paint else {
+                                unreachable!()
+                            };
+                            VectorClippedFill {
+                                fill: VectorFill {
+                                    color,
+                                    path: item.fill.path.clone(),
+                                    rule: item.fill.rule,
+                                },
+                                clip: item.clip,
+                            }
+                        })
+                        .collect();
+                    if self.paint_text_masks(&[], &glyphs)? {
+                        continue;
+                    }
+                }
+                self.paint_scene(run, compositing)?;
+            }
+            return Ok(());
+        }
+        self.paint_scene(fills, compositing)
+    }
+
+    fn paint_scene(
+        &self,
+        fills: &[crate::vector_render::VectorClippedPaintFill],
+        compositing: crate::vector_render::VectorCompositing,
+    ) -> Result<(), WidgetVectorPaintError> {
+        use WidgetVectorPaintError as E;
+        let opacity = self.checked_opacity().map_err(E::Widget)?;
+        let dimensions = self.target.borrow().dimensions();
+        let logical_bounds = self.logical_surface_bounds(dimensions).map_err(E::Geometry)?;
+        let Some(clip) = self.clip.intersection(logical_bounds) else {
+            return Ok(());
+        };
         // Fast path: when every fill in the batch is a pixel-aligned solid rectangle
         // (e.g. Entry chrome/borders/selection/carets, CheckButton boxes), fill directly
         // into the target surface instead of running the tiled 4x MSAA vector pipeline.
@@ -3010,6 +3029,12 @@ impl WidgetState {
                 request.resize |= resize;
                 request.allocate |= own_allocate;
                 request.allocate_child = true;
+            }
+            if let Some((registry, id)) = widget.size_group_binding().filter(|_| resize) {
+                let peers = registry
+                    .resize_peers(id)
+                    .map_err(|_| WidgetError::HierarchyUnavailable)?;
+                pending.extend(peers.iter().filter_map(WeakWidgetState::upgrade));
             }
             visited.push(widget.clone());
             let resize_queue = match widget.tagged_container() {
@@ -4497,49 +4522,6 @@ fn raster_allocation_offset(chain: &[WidgetState]) -> Option<(i64, i64)> {
     Some(offset)
 }
 
-
-// One rasterized glyph: 8-bit coverage and its offset from the integer pen cell.
-#[derive(Default)]
-struct GlyphMask {
-    id: u64,
-    left: i32,
-    top: i32,
-    width: u32,
-    height: u32,
-    coverage: Rc<[u8]>,
-}
-
-fn next_glyph_mask_id() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
-struct GlyphMaskKey {
-    shape: u64,
-    scale: [u64; 2],
-    phase: u8,
-    row_phase: u8,
-}
-
-// A page of source uses a few hundred masks. The limit only guards against
-// unbounded growth across many fonts and sizes in one long session.
-const GLYPH_MASK_CACHE_LIMIT: usize = 32_768;
-
-thread_local! {
-    static GLYPH_MASKS: RefCell<std::collections::HashMap<GlyphMaskKey, Option<Rc<GlyphMask>>>> =
-        RefCell::default();
-}
-
-fn remember_glyph_mask(key: GlyphMaskKey, mask: Option<Rc<GlyphMask>>) {
-    GLYPH_MASKS.with(|masks| {
-        let mut masks = masks.borrow_mut();
-        if masks.len() >= GLYPH_MASK_CACHE_LIMIT {
-            masks.clear();
-        }
-        masks.insert(key, mask);
-    });
-}
 
 fn aligned_contour_bounds(
     pts: &[crate::vector_path::PathPoint],

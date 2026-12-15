@@ -72,10 +72,6 @@ const DEFAULT_TREE_LINE_PATTERN: &str = "\u{1}\u{1}";
 const TREE_LINE_DASH_OFFSET: f64 = 0.5;
 /// Pixel-center offset of GTK's one-pixel line strokes.
 const TREE_LINE_CENTER: f64 = 0.5;
-/// Fractions of the expander size placing tree-line verticals and horizontal ends.
-const TREE_LINE_LEVEL_CENTER: f64 = 1.5;
-const TREE_LINE_PARENT_END: f64 = 1.1;
-const TREE_LINE_LEAF_END: f64 = 0.5;
 const TREE_AUTOSCROLL_INTERVAL_MS: u64 = 150;
 const TREE_AUTOSCROLL_EDGE_SIZE: i64 = 15;
 /// TREE_VIEW_COLUMN_DRAG_DEAD_MULTIPLIER: header heights of slack beyond the outer drop slots.
@@ -1728,7 +1724,7 @@ impl TreeView {
             ),
             (
                 TREE_LINE_PATTERN_PROPERTY,
-                crate::style_values::StyleValue::Text(DEFAULT_TREE_LINE_PATTERN.to_owned()),
+                crate::style_values::StyleValue::Text(String::new()),
             ),
         ];
         for (name, default) in defaults {
@@ -1787,7 +1783,7 @@ impl TreeView {
                 expander_column: None,
                 allocation: None,
                 grid_lines: TreeViewGridLines::None,
-                tree_lines: false,
+                tree_lines: true,
                 fixed_height: false,
                 almost_fixed_height: false,
                 hover_selection: false,
@@ -3166,6 +3162,18 @@ impl TreeView {
         let (_, iter) = self.resolve(&path)?;
         self.0.state.borrow_mut().focus_column = Some(column.clone());
         if double {
+            return Ok(true);
+        }
+        if model.iter_has_child(&iter).map_err(service)?
+            && self.expander_hit(&path, &column, bin_x)?
+        {
+            self.end_rubber_band();
+            self.0.last_press.set(None);
+            if self.row_expanded(&path)? {
+                self.collapse_row(&path)?;
+            } else {
+                self.expand_row(&path, false)?;
+            }
             return Ok(true);
         }
         let modifiers = state & TREE_BINDING_MODIFIERS;
@@ -7060,51 +7068,60 @@ impl TreeView {
         Ok((blank, Some(hit)))
     }
 
+    // Drawing and input share the same column-relative slot. The full row
+    // height is clickable, even when the triangle itself is small.
+    fn expander_slot(
+        &self,
+        depth: usize,
+        width: u32,
+    ) -> Result<std::ops::Range<i64>, TreeViewError> {
+        let extent = i64::from(self.tree_separators()?.expander);
+        let indent = match self
+            .widget()
+            .style_get_property(TREE_INDENT_EXPANDERS_PROPERTY)
+            .map_err(service)?
+        {
+            crate::style_values::StyleValue::Bool(indent) => indent,
+            _ => return Err(TreeViewError::InvalidValue),
+        };
+        let level = depth.saturating_sub(1) as i64;
+        let offset =
+            level * (i64::from(self.get_level_indentation()) + if indent { extent } else { 0 });
+        let width = i64::from(width);
+        let start = if self.widget().direction() == WidgetLayoutDirection::RightToLeft {
+            width - offset - extent
+        } else {
+            offset
+        };
+        Ok(start.max(0)..(start + extent).min(width))
+    }
+
+    fn expander_hit(
+        &self,
+        path: &TreePath,
+        column: &TreeViewColumn,
+        x: i64,
+    ) -> Result<bool, TreeViewError> {
+        if !self.get_show_expanders()
+            || !self
+                .get_expander_column()
+                .is_some_and(|c| Self::same_column(&c, column))
+        {
+            return Ok(false);
+        }
+        let area = self.column_background_area(column)?;
+        Ok(self
+            .expander_slot(path.depth(), area.width())?
+            .contains(&(x - area.x())))
+    }
+
     fn is_blank_at_hit(&self, hit: &TreePathHit, x: i64, y: i64) -> Result<bool, TreeViewError> {
         let (path, column) = (&hit.0, &hit.1);
         let (model, iter) = self.resolve(path)?;
         let children = model.iter_has_child(&iter).map_err(service)?;
-        let expander_column = self
-            .get_expander_column()
-            .is_some_and(|current| Self::same_column(&current, column));
         let row = self.get_background_area(Some(path), Some(column))?;
-        if children
-            && expander_column
-            && self.get_show_expanders()
-            && model.get_flags() & crate::column_store::COLUMN_MODEL_LIST_ONLY == 0
-        {
-            let horizontal = self.tree_style_integer(TREE_HORIZONTAL_SEPARATOR_PROPERTY)?;
-            let raw_size = i64::from(self.get_expander_size()?);
-            let extent = raw_size + i64::from(horizontal / 2);
-            let indent = match self
-                .widget()
-                .style_get_property(TREE_INDENT_EXPANDERS_PROPERTY)
-                .map_err(service)?
-            {
-                crate::style_values::StyleValue::Bool(indent) => indent,
-                _ => return Err(TreeViewError::InvalidValue),
-            };
-            let rtl = self.widget().direction()
-                == crate::widget_layout::WidgetLayoutDirection::RightToLeft;
-            let mut start = i64::from(row.x)
-                + if rtl {
-                    i64::from(row.width) - extent
-                } else {
-                    0
-                };
-            start += extent - raw_size;
-            if indent {
-                let shift = path.depth().saturating_sub(1) as i64 * extent;
-                start += if rtl { -shift } else { shift };
-            }
-            if column.get_visible()
-                && x >= start
-                && x < start + raw_size
-                && y >= i64::from(row.y)
-                && y < i64::from(row.y) + i64::from(row.height)
-            {
-                return Ok(false);
-            }
+        if children && self.expander_hit(path, column, x)? {
+            return Ok(false);
         }
         let context = self
             .0
@@ -7592,13 +7609,14 @@ impl TreeView {
             if vertical && width > 0 {
                 lines.push(PixelRect::new(x + i64::from(width) - 1, y, 1, height));
             }
-            let tree_line = self.get_enable_tree_lines()
+            if self.get_show_expanders()
                 && expander
                     .as_ref()
-                    .is_some_and(|column| Self::same_column(column, &cell.column));
-            if tree_line {
+                    .is_some_and(|column| Self::same_column(column, &cell.column))
+                && !self.is_separator(model, &cell.iter)
+            {
                 let row = PixelRect::new(x, y, width, height).map_err(service)?;
-                self.paint_tree_lines(paint, model, &cell.iter, row, context, clip)?;
+                self.paint_branch(paint, model, &cell.iter, row, context, clip)?;
             }
             for line in lines {
                 append_tree_rectangle(paint, line.map_err(service)?, color, context, clip)?;
@@ -7607,9 +7625,7 @@ impl TreeView {
         Ok(())
     }
 
-    // gtk_tree_view_bin_draw tree lines: a stub to the expander, a vertical through the row (half
-    // for a last child) and one per ancestor with a next sibling, in tree-line width and dashes.
-    fn paint_tree_lines(
+    fn paint_branch(
         &self,
         paint: &mut CellPaint,
         model: &ColumnModel,
@@ -7619,7 +7635,47 @@ impl TreeView {
         clip: crate::vector_render::VectorClipRect,
     ) -> Result<(), TreeViewError> {
         let depth = model.get_path(iter).map_err(service)?.depth();
-        if depth <= 1 {
+        let children = model.iter_has_child(iter).map_err(service)?;
+        let expanded = children && self.0.state.borrow().expanded.contains(iter);
+        let rtl = context.direction == WidgetLayoutDirection::RightToLeft;
+        let slot = self.expander_slot(depth, row.width())?;
+        if slot.is_empty() || row.is_empty() {
+            return Ok(());
+        }
+        let clip = clip
+            .intersection(crate::vector_render::VectorClipRect::from_rect(row).map_err(service)?);
+        let size = i64::from(self.get_expander_size()?)
+            .min(slot.end - slot.start)
+            .min(i64::from(row.height()));
+        let x = row.x() + (slot.start + slot.end) / 2;
+        let y = row.y() + i64::from(row.height() / 2);
+        let palette = match (
+            context.widget.is_effectively_sensitive(),
+            self.get_selection().iter_is_selected(iter),
+        ) {
+            (true, false) => context.style.normal,
+            (true, true) => context.style.active,
+            (false, false) => context.style.disabled,
+            (false, true) => context.style.active_disabled,
+        };
+        if children && size > 0 {
+            let bounds = PixelRect::new(x - size / 2, y - size / 2, size as u32, size as u32)
+                .map_err(service)?;
+            let arrow = crate::widget_paint::directional_arrow_fill(
+                bounds,
+                if expanded {
+                    BoxOrientation::Vertical
+                } else {
+                    BoxOrientation::Horizontal
+                },
+                !expanded && rtl,
+                palette.text,
+                context.flatten,
+            )
+            .map_err(service)?;
+            paint.clipped_fills.push(arrow.with_clip(clip).into());
+        }
+        if !self.get_enable_tree_lines() || (depth == 1 && !expanded) {
             return Ok(());
         }
         let style = TreeLineStyle::from_widget(
@@ -7627,52 +7683,51 @@ impl TreeView {
             TREE_LINE_WIDTH_PROPERTY,
             TREE_LINE_PATTERN_PROPERTY,
         )?;
-        let horizontal = self.tree_style_integer(TREE_HORIZONTAL_SEPARATOR_PROPERTY)?;
-        let expander = f64::from(self.get_expander_size()? + horizontal / 2);
-        let rtl = self.widget().direction() == WidgetLayoutDirection::RightToLeft;
-        let multiplier = if rtl { -1.0 } else { 1.0 };
-        let x = row.x() as f64
-            + if rtl {
-                f64::from(row.width()) - 1.0
-            } else {
-                0.0
-            };
-        let level_x = |level: f64| (x + expander * level * multiplier).trunc();
-        let (y0, y2) = (row.y(), row.bottom());
-        let y1 = row.y() + i64::from(row.height() / 2);
-        let depth = depth as f64;
-        let end = if model.iter_has_child(iter).map_err(service)? {
-            TREE_LINE_PARENT_END
-        } else {
-            TREE_LINE_LEAF_END
-        };
-        let mut segments = vec![(
-            (level_x(depth - TREE_LINE_LEVEL_CENTER), y1 as f64),
-            (level_x(depth - end), y1 as f64),
-        )];
-        let mut next = *iter;
-        let last = !model.iter_next(&mut next).map_err(service)?;
-        let center = level_x(depth - TREE_LINE_LEVEL_CENTER);
-        segments.push((
-            (center, y0 as f64),
-            (center, if last { y1 } else { y2 } as f64),
-        ));
-        let mut ancestor = ColumnIter::invalid();
-        let mut child = *iter;
-        let mut level = depth - 2.0;
-        while level > 0.0 && model.iter_parent(&mut ancestor, &child).map_err(service)? {
-            let mut sibling = ancestor;
-            if model.iter_next(&mut sibling).map_err(service)? {
-                let line_x = level_x(level - TREE_LINE_LEAF_END);
-                segments.push(((line_x, y0 as f64), (line_x, y2 as f64)));
+        let text = palette.text;
+        let color =
+            crate::color::ProfiledColor::new(text.channels(), text.alpha() * 0.32, text.profile())
+                .map_err(service)?;
+        let mut line = |x1: i64, y1: i64, x2: i64, y2: i64| -> Result<(), TreeViewError> {
+            for rect in style.dash_rectangles((x1 as f64, y1 as f64), (x2 as f64, y2 as f64)) {
+                append_tree_fraction(paint, rect, color, context, clip)?;
             }
-            child = ancestor;
-            level -= 1.0;
+            Ok(())
+        };
+        // Carry the stem from below the open arrow to the first child.
+        let gap = (size + 3) / 4 + 2;
+        if expanded && y + gap < row.bottom() {
+            line(x, y + gap, x, row.bottom())?;
         }
-        let color = context.style.normal.border;
-        for (start, finish) in segments {
-            for rectangle in style.dash_rectangles(start, finish) {
-                append_tree_fraction(paint, rectangle, color, context, clip)?;
+        let mut child = *iter;
+        for level in (1..depth).rev() {
+            let parent = self.expander_slot(level, row.width())?;
+            let stem = row.x() + (parent.start + parent.end) / 2;
+            let mut sibling = child;
+            let continues = model.iter_next(&mut sibling).map_err(service)?;
+            if level == depth - 1 {
+                let end = if !children {
+                    x
+                } else if rtl {
+                    x + gap
+                } else {
+                    x - gap
+                };
+                line(stem, y, end, y)?;
+                line(
+                    stem,
+                    row.y(),
+                    stem,
+                    if continues { row.bottom() } else { y },
+                )?;
+            } else if continues {
+                line(stem, row.y(), stem, row.bottom())?;
+            }
+            if level > 1 {
+                let mut ancestor = ColumnIter::invalid();
+                if !model.iter_parent(&mut ancestor, &child).map_err(service)? {
+                    break;
+                }
+                child = ancestor;
             }
         }
         Ok(())
@@ -10232,5 +10287,24 @@ impl EventControllerClass for TreeHeaderResizeController {
             view.0.column_drag.take();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod branch_tests {
+    use super::*;
+
+    #[test]
+    fn default_tree_has_connected_branches_and_distinct_nested_arrow_targets() {
+        let tree = TreeView::new().unwrap();
+        assert!(tree.get_show_expanders());
+        assert!(tree.get_enable_tree_lines());
+        let root = tree.expander_slot(1, 200).unwrap();
+        let child = tree.expander_slot(2, 200).unwrap();
+        assert!(!root.is_empty());
+        assert_eq!(root.end, child.start);
+        assert_eq!(tree.expander_slot(3, 200).unwrap().start, child.end);
+        tree.set_enable_tree_lines(false).unwrap();
+        assert!(tree.get_show_expanders());
     }
 }

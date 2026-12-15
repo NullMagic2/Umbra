@@ -2122,6 +2122,10 @@ menubar > menuitem:hover, menubar > menuitem:selected { background-color: #d8e5f
 const BUILTIN_GTK4_DARK_CSS: &str = r#"
 window { background-color: #272a30; color: #eceff4; font-size: 14px; }
 window.popup { background-color: transparent; }
+notebook > header { background-color: #202328; }
+notebook tab { background-color: #30353d; }
+notebook tab:hover { background-color: #394961; }
+notebook tab:checked { background-color: #444d5c; border-bottom-color: #73baff; }
 button { background-color: #343942; color: #eceff4; border: 1px solid #4c5361; border-radius: 6px; padding: 5px 9px; }
 button:hover { background-color: #294360; border-color: #4cc2ff; color: #ffffff; }
 button:active { background-color: #1f3650; border-color: #38a8e8; color: #ffffff; }

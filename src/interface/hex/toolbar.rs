@@ -1,7 +1,6 @@
 use super::*;
 use agent::FocusedEditAction;
 use std::time::Instant;
-use tk::widget::WidgetEventKind;
 
 #[derive(Clone, Copy)]
 pub(super) enum Action {
@@ -19,50 +18,48 @@ const ACTIONS: [(&str, Action); 6] = [
     ("agent.autocomplete", Action::Autocomplete),
 ];
 
-pub(super) struct Toolbar {
+pub(super) struct SelectionActions {
     overlay: tk::overlay::Overlay,
-    bar: WidgetBox,
-    buttons: Vec<Button>,
+    bar: tk::tool_item::Toolbar,
+    buttons: Vec<tk::tool_item::ToolButton>,
     pending: Rc<Cell<Option<Instant>>>,
     anchor: Rc<Cell<(i32, i32, i32)>>,
+    busy: bool,
     selection: (usize, usize),
     scroll: (f64, f64),
     _motion: tk::event_controller::EventControllerMotion,
 }
 
-impl Toolbar {
+impl SelectionActions {
     pub fn new(parent: &WidgetBox, editor: &TextView, tx: &Sender) -> Result<Self> {
         let overlay = tk::overlay::Overlay::new();
         let scroll = scrolled(editor.clone())?;
         scroll.widget().show()?;
         overlay.add(&OwnedWidget::new(scroll))?;
-        let bar = WidgetBox::new(BoxOrientation::Horizontal, 0);
+        use tk::tool_item::{ToolButton, ToolEnvironment, Toolbar, ToolbarStyle};
+        let env = ToolEnvironment::default();
+        let bar = Toolbar::new(&env);
+        bar.set_style(ToolbarStyle::Text)?;
+        bar.set_show_arrow(false)?;
         bar.widget().set_name(Some("selectionBar"))?;
-        bar.widget().set_no_show_all(true)?;
         let mut buttons = Vec::new();
         for (key, choice) in ACTIONS {
-            let b = action(
-                &bar,
-                crate::i18n::tr(Default::default(), key),
-                tx,
-                move |ui| {
-                    ui.toolbar.hide()?;
-                    ui.focused(choice)
-                },
-            )?;
-            b.set_focus_on_click(false)?;
+            let b = ToolButton::new(&env, None, Some(crate::i18n::tr(Default::default(), key)))?;
+            b.button().set_focus_on_click(false)?;
+            let tx = tx.clone();
+            b.connect_clicked(move |_| {
+                let _ = tx.send(Box::new(move |ui| ui.focused(choice)));
+            });
+            bar.insert(&b.item(), -1)?;
             buttons.push(b);
         }
+        bar.widget().show_all()?;
+        bar.widget().hide()?;
+        bar.widget().set_no_show_all(true)?;
         overlay.add_overlay(&OwnedWidget::new(bar.clone()))?;
         let anchor = Rc::new(Cell::new((0, 0, 0)));
-        let bar_rect = Rc::new(Cell::new(tk::GdkRectangle {
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 0,
-        }));
         let point = anchor.clone();
-        let rect_out = bar_rect.clone();
+
         overlay.connect_get_child_position(move |q| {
             let Some(child) = q.object.upgrade() else {
                 return Ok(None);
@@ -89,12 +86,6 @@ impl Toolbar {
             };
             let pw = area.width().min(size.width as u32);
             let ph = area.height().min(size.height as u32);
-            rect_out.set(tk::GdkRectangle {
-                x: px as i32,
-                y: py as i32,
-                width: pw as i32,
-                height: ph as i32,
-            });
             Ok(tk::geometry::PixelRect::new(px, py, pw, ph).ok())
         });
         add(parent, overlay.clone(), true)?;
@@ -105,50 +96,30 @@ impl Toolbar {
             .set_propagation_phase(tk::event_controller::PropagationPhase::Capture)?;
         let timer = pending.clone();
         let point = anchor.clone();
-        let rect_ref = bar_rect;
         let widget = bar.widget();
         motion.connect_motion(move |p| {
-            if widget.is_visible() {
-                let r = rect_ref.get();
-                let (x, y) = (p.x as i32, p.y as i32);
-                let (ax, top, bottom) = point.get();
-                if (ax.min(r.x) - 18..=ax.max(r.x + r.width) + 18).contains(&x)
-                    && (top.min(r.y) - 18..=bottom.max(r.y + r.height) + 18).contains(&y)
-                {
-                    return;
-                }
-                let _ = widget.hide();
+            let pos = (p.x as i32, p.y as i32, p.y as i32);
+            if !widget.is_visible() && (timer.get().is_none() || point.get() != pos) {
+                point.set(pos);
+                timer.set(Some(Instant::now()));
             }
-            point.set((p.x as i32, p.y as i32, p.y as i32));
-            timer.set(Some(Instant::now()));
         });
         let timer = pending.clone();
         motion.connect_leave(move |_| timer.set(None));
-        for kind in [WidgetEventKind::ButtonPress, WidgetEventKind::KeyPress] {
-            let timer = pending.clone();
-            let widget = bar.widget();
-            editor.widget().connect_specific_event(kind, move |event| {
-                // Relayout during a pointer popup dismisses the native context menu.
-                timer.set(None);
-                if !event.event.triggers_context_menu() {
-                    let _ = widget.hide();
-                }
-                false
-            })?;
-        }
         Ok(Self {
             overlay,
             bar,
             buttons,
             pending,
             anchor,
+            busy: false,
             selection: (0, 0),
             scroll: (0., 0.),
             _motion: motion,
         })
     }
 
-    fn hide(&self) -> Result {
+    pub(super) fn hide(&self) -> Result {
         self.pending.set(None);
         self.bar.widget().hide()?;
         Ok(())
@@ -182,8 +153,8 @@ impl Toolbar {
 
 impl Ui {
     pub(super) fn update_toolbar(&mut self) -> Result {
-        let bar = &mut self.toolbar;
-        let view = &self.editor;
+        let mut bar = self.page.toolbar.borrow_mut();
+        let view = &self.page.editor;
         let buf = view.get_buffer();
         let sel = buf.get_selection_bounds();
         let range = (sel.start.offset(), sel.end.offset());
@@ -191,56 +162,54 @@ impl Ui {
             view.get_hadjustment().get_value(),
             view.get_vadjustment().get_value(),
         );
-        if range != bar.selection {
-            bar.selection = range;
-            bar.hide()?;
-            if sel.selected {
-                bar.pending.set(Some(Instant::now()));
-            }
-        }
-        if self.cancel.is_some()
-            || !self.dialogs.is_empty()
+        let moved = range != bar.selection || scroll != bar.scroll;
+        bar.scroll = scroll;
+        bar.selection = range;
+        let busy = self.cancel.is_some();
+        let busy_changed = busy != bar.busy;
+        bar.busy = busy;
+        if !self.dialogs.is_empty()
             || !view.widget().is_focus()
             || !self.window.is_active()
-            || buf.character_count() == 0
+            || (buf.character_count() == 0 && !bar.bar.widget().is_visible())
         {
-            bar.scroll = scroll;
             return bar.hide();
         }
-        if scroll != bar.scroll {
-            bar.scroll = scroll;
-            if bar.bar.widget().is_visible() {
-                if sel.selected {
-                    if let Ok(anchor) = Toolbar::selection_anchor(view, &buf, sel, range) {
-                        bar.anchor.set(anchor);
-                        let _ = bar.overlay.widget().queue_resize();
-                    }
-                }
+        let visible = bar.bar.widget().is_visible();
+        if !visible {
+            if busy {
+                return bar.hide();
+            }
+            // Only pointer motion in the editor can start a hover. Typing,
+            // scrolling and dragging can postpone one, never start one.
+            let Some(since) = bar.pending.get() else {
+                return Ok(());
+            };
+            if moved || self.page.selection.gesture().is_active() {
+                bar.pending.set(Some(Instant::now()));
                 return Ok(());
             }
-            bar.pending.set(None);
-            return Ok(());
-        }
-        let Some(since) = bar.pending.get() else {
-            return Ok(());
-        };
-        if since.elapsed() < Duration::from_millis(self.model.settings.selection_toolbar_delay_ms)
-            || self.selection[0].gesture().is_active()
-        {
+            let delay = Duration::from_millis(self.model.settings.selection_toolbar_delay_ms);
+            if since.elapsed() < delay {
+                return Ok(());
+            }
+        } else if !moved && !busy_changed {
             return Ok(());
         }
         bar.pending.set(None);
-        if sel.selected {
+        if visible || sel.selected {
             bar.anchor
-                .set(Toolbar::selection_anchor(view, &buf, sel, range)?);
+                .set(SelectionActions::selection_anchor(view, &buf, sel, range)?);
         }
         for (button, (key, choice)) in bar.buttons.iter().zip(ACTIONS) {
-            button.set_label(crate::i18n::tr(self.model.settings.ui_language, key))?;
+            button.set_label(Some(crate::i18n::tr(self.model.settings.ui_language, key)))?;
             button
+                .item()
                 .widget()
-                .set_sensitive(sel.selected || matches!(choice, Action::Autocomplete))?;
+                .set_sensitive(!busy && (sel.selected || matches!(choice, Action::Autocomplete)))?;
         }
         bar.bar.widget().show()?;
+        bar.overlay.widget().queue_resize()?;
         Ok(())
     }
 }

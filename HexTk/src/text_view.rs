@@ -59,6 +59,7 @@ const TEXT_VIEW_NOTIFY_DETAILS: &[&str] = &[
     "editable",
     "overwrite",
     "monospace",
+    "zoom",
     "wrap-mode",
     "justification",
     "tabs",
@@ -1398,6 +1399,25 @@ impl TextView {
             return None;
         }
         let plain = state & !TEXT_VIEW_POPUP_IGNORED_MODIFIERS;
+        // The main keyboard often needs Shift for +. Accept = and keypad
+        // equivalents too, while leaving AltGr and desktop shortcuts alone.
+        if plain & !crate::accelerator::ACCEL_SHIFT == crate::accelerator::ACCEL_CONTROL {
+            let zoom = self.get_zoom();
+            let next = match keyval {
+                0x2b | 0x3d | 0xffab => Some(zoom + 10),
+                0x2d | 0xffad => Some(zoom - 10),
+                0x30 | 0xffb0 => Some(100),
+                _ => None,
+            };
+            if let Some(next) = next {
+                return Some(self.set_zoom(next.clamp(25, 400)).and_then(|()| {
+                    if self.get_editable() && self.widget().has_focus() {
+                        self.scroll_mark_onscreen(self.get_buffer().insert_mark())?;
+                    }
+                    Ok(())
+                }));
+            }
+        }
         let direction = |backward: u32| if keyval == backward { -1 } else { 1 };
         Some(match keyval {
             0x61 | 0x41 if control => self.emit_action(TextViewAction::SelectAll, !extend),
@@ -1923,6 +1943,7 @@ impl TextView {
             "editable" => Value::Bool(state.attributes.editable),
             "overwrite" => Value::Bool(state.overwrite),
             "monospace" => Value::Bool(state.monospace),
+            "zoom" => Value::Number((state.attributes.font_scale * 100.0).round() as i32),
             "wrap-mode" => Value::Wrap(state.attributes.wrap_mode),
             "justification" => Value::Justification(state.attributes.justification),
             "tabs" => Value::Tabs(state.attributes.tabs.clone()),
@@ -2028,6 +2049,12 @@ impl TextView {
                     }
                     ("overwrite", Value::Bool(value)) => {
                         replace_if_changed(&mut state.overwrite, value)
+                    }
+                    ("zoom", Value::Number(value)) => {
+                        if !(25..=400).contains(&value) {
+                            return Err(TextViewError::InvalidValue);
+                        }
+                        replace_if_changed(&mut attributes.font_scale, f64::from(value) / 100.0)
                     }
                     ("monospace", Value::Bool(value)) => {
                         replace_if_changed(&mut state.monospace, value)
@@ -2216,6 +2243,17 @@ impl TextView {
 
     pub fn set_overwrite(&self, value: bool) -> Result<(), TextViewError> {
         self.set_property("overwrite", TextViewPropertyValue::Bool(value))
+    }
+
+    /// View-local text magnification in percent, initially 100.
+    pub fn get_zoom(&self) -> i32 {
+        (self.0.state.borrow().attributes.font_scale * 100.0).round() as i32
+    }
+
+    /// Magnify plain and tagged text together, without editing the buffer.
+    /// Accepts 25 through 400 percent.
+    pub fn set_zoom(&self, percent: i32) -> Result<(), TextViewError> {
+        self.set_property("zoom", TextViewPropertyValue::Number(percent))
     }
 
     pub fn get_monospace(&self) -> bool {
@@ -2715,7 +2753,7 @@ impl TextView {
 const TEXT_VIEW_LAYOUT_WIDTH_LIMIT: f64 = 1.0e9;
 // GTK's tolerance when deciding that an adjustment already rests at its lower or upper limit.
 const SCROLL_LIMIT_EPSILON: f64 = 1e-12;
-// GTK's default cursor-aspect-ratio: the caret stem is height times this ratio plus one pixel.
+// GTK's default cursor-aspect-ratio: round the stem once in logical pixels.
 const TEXT_VIEW_CURSOR_ASPECT_RATIO: f64 = 0.04;
 const TEXT_VIEW_POINTS_PER_INCH: f64 = 72.0;
 
@@ -2936,6 +2974,7 @@ struct TextViewObjectSpan {
 /// One shaped frame of the buffer; it is current while the buffer, its tag table and the widget
 /// direction are unchanged. View property and child changes drop the cached frame.
 pub struct TextViewStyledLayout {
+    caret_em: f64,
     viewport: (f64, f64, f64),
     paragraphs: Rc<Vec<StyledParagraphRange>>,
     buffer: TextBuffer,
@@ -5203,6 +5242,7 @@ impl TextView {
                 range.propagated == Some(crate::text_bidi::TextBidiDirection::RightToLeft)
             });
         let layout = Rc::new(TextViewStyledLayout {
+            caret_em: services.options.font_size * base.font_scale,
             viewport: (width, top, bottom),
             paragraphs,
             text_generation: image.text_generation(),
@@ -6078,7 +6118,15 @@ impl TextViewStyledLayout {
                 if height <= 0.0 {
                     continue;
                 }
-                let stem = (height * TEXT_VIEW_CURSOR_ASPECT_RATIO + 1.0).floor();
+                // The layout rectangle includes the line leading. Keep the
+                // insertion stem inside the font em, even with extra spacing.
+                let (y, height) = if insertion {
+                    let em = (self.caret_em * 0.9).round().clamp(1.0, height.max(1.0));
+                    ((y + (height - em) * 0.5).round(), em)
+                } else {
+                    (y, height)
+                };
+                let stem = (height * TEXT_VIEW_CURSOR_ASPECT_RATIO).round().max(1.0);
                 let offset = if right_to_left {
                     stem - (stem / 2.0).floor()
                 } else {
@@ -6613,28 +6661,20 @@ impl TextView {
                 compositing: crate::vector_render::VectorCompositing::QuantizedLayers,
             },
         };
-        // Use the same antialiased glyph path as Label for editor text.
-        // Rasterizing narrow glyph masks avoids re-scanning the entire viewport
-        // for each batch when the caret moves or the document scrolls.
-        let gray = viewport && !embedded;
-        let scrolled_only = below.is_empty() && above.is_empty();
-        if gray && scrolled_only {
-            // Buffer coordinates reach the window through the context, so no
-            // outline is copied just to scroll it.
+        // Scroll through the context. Split mixed paint into glyph runs and
+        // graphics without copying outlines or changing selection order.
+        if viewport && !embedded && below.is_empty() && above.is_empty() {
             let (left, top) = (f64::from(xoffset), yoffset);
             text.append(&mut above_text);
             text.retain(|fill| {
                 fill.path.bounds().is_some_and(|b| {
-                    b.maximum().y() >= top
-                        && b.minimum().y() < top + f64::from(height)
-                        && b.maximum().x() >= left
-                        && b.minimum().x() < left + f64::from(width)
+                    b.maximum().y() >= top - 1.0
+                        && b.minimum().y() < top + f64::from(height) + 1.0
+                        && b.maximum().x() >= left - 1.0
+                        && b.minimum().x() < left + f64::from(width) + 1.0
                 })
             });
             let pixels = crate::surface::CpuSurface::new(dimensions, background).map_err(source)?;
-            if text.is_empty() {
-                return Ok(gray_frame(pixels));
-            }
             let target = Rc::new(RefCell::new(pixels));
             let context =
                 crate::widget::WidgetDrawContext::new(target.clone(), logical_dimensions.bounds())
@@ -6646,14 +6686,14 @@ impl TextView {
                 .into_iter()
                 .map(crate::vector_render::VectorFill::unclipped)
                 .collect();
-            if context.paint_gray_text(&[], &items).map_err(source)? {
-                drop(context);
-                let surface = Rc::try_unwrap(target)
-                    .map_err(|_| TextViewError::InvalidValue)?
-                    .into_inner();
-                return Ok(gray_frame(surface));
+            for batch in items.chunks(MAX_VECTOR_FILL_JOBS) {
+                context.paint_vector_fills(batch).map_err(source)?;
             }
-            text = items.into_iter().map(|item| item.fill).collect();
+            drop(context);
+            let surface = Rc::try_unwrap(target)
+                .map_err(|_| TextViewError::InvalidValue)?
+                .into_inner();
+            return Ok(gray_frame(surface));
         }
         let mut fills = below;
         for fill in text {
@@ -6674,26 +6714,6 @@ impl TextView {
                         && b.minimum().x() < f64::from(width)
                 })
             });
-        }
-        if gray && !scrolled_only {
-            let pixels = crate::surface::CpuSurface::new(dimensions, background).map_err(source)?;
-            let target = Rc::new(RefCell::new(pixels));
-            let context =
-                crate::widget::WidgetDrawContext::new(target.clone(), logical_dimensions.bounds())
-                    .with_scale(scale)
-                    .map_err(source)?;
-            let items: Vec<_> = fills
-                .into_iter()
-                .map(crate::vector_render::VectorFill::unclipped)
-                .collect();
-            if context.paint_gray_text(&[], &items).map_err(source)? {
-                drop(context);
-                let surface = Rc::try_unwrap(target)
-                    .map_err(|_| TextViewError::InvalidValue)?
-                    .into_inner();
-                return Ok(gray_frame(surface));
-            }
-            fills = items.into_iter().map(|item| item.fill).collect();
         }
         if scale != crate::scaling::ScaleFactor::default() {
             let sx = f64::from(phys_width) / f64::from(width.max(1));
@@ -9004,5 +9024,40 @@ impl TextView {
             Some(blink) => blink.reset().map_err(source),
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod zoom_tests {
+    use super::*;
+    use crate::accelerator::{ACCEL_ALT, ACCEL_CONTROL, ACCEL_SHIFT};
+
+    #[test]
+    fn zoom_is_local_even_for_read_only_views_of_a_shared_buffer() {
+        let view = TextView::new().unwrap();
+        let other = TextView::new().unwrap();
+        let buffer = view.get_buffer();
+        buffer.set_text("hello").unwrap();
+        other.set_buffer(Some(buffer.clone())).unwrap();
+        view.set_editable(false).unwrap();
+        let key = |symbol, mods| view.key_pressed(symbol, mods).unwrap().unwrap();
+        key(0x2b, ACCEL_CONTROL | ACCEL_SHIFT);
+        key(0x3d, ACCEL_CONTROL);
+        key(0xffab, ACCEL_CONTROL);
+        assert_eq!(view.get_zoom(), 130);
+        assert_eq!(view.base_attributes().font_scale, 1.3);
+        assert_eq!(other.get_zoom(), 100);
+        key(0x2d, ACCEL_CONTROL);
+        key(0xffad, ACCEL_CONTROL);
+        assert_eq!(view.get_zoom(), 110);
+        key(0x30, ACCEL_CONTROL);
+        assert_eq!(view.get_zoom(), 100);
+        assert!(view.key_pressed(0x2b, 0).is_none());
+        assert!(view.key_pressed(0x2d, ACCEL_CONTROL | ACCEL_ALT).is_none());
+        view.set_zoom(400).unwrap();
+        key(0x2b, ACCEL_CONTROL);
+        assert_eq!(view.get_zoom(), 400);
+        assert!(view.set_zoom(0).is_err());
+        assert_eq!(buffer.text(), "hello");
     }
 }

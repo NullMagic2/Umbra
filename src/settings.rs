@@ -12,6 +12,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_READ_FILE_MAX_LINES: usize = 2000;
+pub const MIN_TOOLBAR_DELAY_MS: u64 = 1_000;
 
 pub const DEFAULT_SYSTEM_PROMPT: &str = "\
 You are Umbra, a precise coding assistant embedded in Umbra Code Editor.\n\
@@ -501,7 +502,7 @@ impl Default for Settings {
             auto_compact: true,
             compact_every_k_tokens: crate::compaction::DEFAULT_COMPACT_EVERY_K_TOKENS,
             compact_keep_recent_turns: crate::compaction::DEFAULT_COMPACT_KEEP_RECENT_TURNS,
-            selection_toolbar_delay_ms: 700,
+            selection_toolbar_delay_ms: MIN_TOOLBAR_DELAY_MS,
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_owned(),
             report_prompt: crate::reports::DEFAULT_REPORT_PROMPT.to_owned(),
             tool_permissions: ToolPermissions::default(),
@@ -711,7 +712,7 @@ impl Settings {
             *n = (*n).clamp(1, 16);
         }
         self.ai_temperature = self.ai_temperature.clamp(0.0, 2.0);
-        self.selection_toolbar_delay_ms = self.selection_toolbar_delay_ms.clamp(250, 10_000);
+        self.selection_toolbar_delay_ms = self.selection_toolbar_delay_ms.clamp(MIN_TOOLBAR_DELAY_MS, 10_000);
         self.detect_external_changes = true;
         if self.unsloth_studio_url.trim().is_empty() {
             self.unsloth_studio_url = AiProvider::UnslothStudio.default_url().to_owned();
@@ -874,6 +875,17 @@ mod tests {
         assert_eq!(s.active_model_key(), Some("local-model.gguf"));
         assert_eq!(s.project_root, Some(PathBuf::from(r"C:\work\repo")));
         assert_eq!(s.project.entries.len(), 1);
+    }
+
+    #[test]
+    fn toolbar_waits_at_least_a_second_and_respects_longer_delays() {
+        let mut s = Settings::default();
+        assert_eq!(s.selection_toolbar_delay_ms, 1_000);
+        for (stored, expected) in [(700, 1_000), (1_500, 1_500), (12_000, 10_000)] {
+            s.selection_toolbar_delay_ms = stored;
+            s.normalize();
+            assert_eq!(s.selection_toolbar_delay_ms, expected);
+        }
     }
 
     #[test]

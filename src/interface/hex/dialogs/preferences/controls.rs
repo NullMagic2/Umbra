@@ -89,68 +89,10 @@ pub(super) fn field_row(parent: &WidgetBox, title: &str, width: i32) -> Result<W
 
 // Store the current popup with its button. Populate on open so saved themes,
 // presets and refreshed embedding models are available without reopening Preferences.
-pub(super) fn menu_button(
-    runtime: &ApplicationRuntime,
-    title: &str,
-    items: impl Fn() -> Vec<String> + 'static,
-    change: impl Fn(usize) + 'static,
-) -> Result<Button> {
-    let b = Button::new(title);
-    b.set_xalign(0.)?;
-    b.widget().set_name(Some("choice"))?;
-    b.widget().set_size_request(80, 34)?;
-    panel::frame(&b.widget(), panel::Frame::Choice)?;
-    bind_menu(runtime, &b, items, change)?;
-    Ok(b)
-}
-pub(super) fn bind_menu(
-    runtime: &ApplicationRuntime,
-    b: &Button,
-    items: impl Fn() -> Vec<String> + 'static,
-    change: impl Fn(usize) + 'static,
-) -> Result {
-    let env = MenuEnvironment::default();
-    env.set_window_environment(&runtime.window_environment());
-    let popup = RefCell::new(None);
-    let anchor = b.downgrade();
-    let change = Rc::new(change);
-    b.connect_clicked(move |_| {
-        let Some(b) = anchor.upgrade() else { return };
-        let result = (|| -> Result {
-            let names = items();
-            if names.is_empty() {
-                return Ok(());
-            }
-            let menu = Menu::new(&env)?;
-            for (i, name) in names.into_iter().enumerate() {
-                let item = MenuItem::new_with_label(&name)?;
-                let (change, weak) = (change.clone(), b.downgrade());
-                item.connect_activate(move |_| {
-                    if let Some(b) = weak.upgrade() {
-                        if b.widget().name().as_deref() != Some("comboArrow") {
-                            let _ = b.set_label(&name);
-                        }
-                        change(i);
-                    }
-                });
-                menu.shell().append(&item)?;
-            }
-            menu.widget().show_all()?;
-            menu.popup_at_widget(&b.widget(), GdkGravity::SouthWest, GdkGravity::NorthWest)?;
-            popup.replace(Some(menu));
-            Ok(())
-        })();
-        if let Err(e) = result {
-            eprintln!("{e}");
-        }
-    })?;
-    Ok(())
-}
-
 #[derive(Clone)]
 pub(super) struct Prompt {
     parent: tk::window::WeakWindow,
-    current: Rc<RefCell<Option<Window>>>,
+    current: Rc<RefCell<Option<tk::dialog::DialogWindow>>>,
     clipboard: tk::entry::EntryClipboardServices,
 }
 impl Prompt {
@@ -191,8 +133,9 @@ impl Prompt {
         let Some(parent) = self.parent.upgrade() else {
             return Ok(());
         };
-        let w = Window::with_environment(&parent.environment())?;
-        w.set_title(Some(title))?;
+        let dialog =
+            tk::dialog::DialogWindow::with_environment(Some(title), false, &parent.environment())?;
+        let w = dialog.window();
         w.set_transient_for(Some(&parent))?;
         w.set_destroy_with_parent(true);
         w.set_modal(true)?;
@@ -206,7 +149,9 @@ impl Prompt {
                 126
             },
         )?;
-        let root = column();
+        dialog.get_action_area().widget().set_margin_right(24)?;
+        dialog.get_action_area().widget().set_margin_bottom(10)?;
+        let root = dialog.get_content_area();
         pad(&root, 14)?;
         label(&root, title, false)?;
         let input = if let Some(value) = initial {
@@ -247,38 +192,34 @@ impl Prompt {
         let error = label(&root, "", true)?;
         error.set_ellipsize(tk::TextEllipsizeMode::End)?;
         error.set_width_chars(1)?;
-        let actions = line(&root)?;
-        label(&actions, "", true)?;
-        let submit = w.downgrade();
+        use tk::dialog::ResponseId;
+        dialog.add_button("Cancel", ResponseId::CANCEL)?;
+        dialog.add_button(accept, ResponseId::ACCEPT)?;
+        dialog.set_default_response(ResponseId::ACCEPT)?;
         let entry = input.clone();
-        action_button(&actions, accept, 85, move || {
+        dialog.connect_response(move |(dialog, response)| {
+            if *response != ResponseId::ACCEPT {
+                dialog.window().widget().destroy();
+                return;
+            }
             let value = entry
                 .as_ref()
                 .and_then(|e| e.get_text().ok())
                 .unwrap_or_default();
             match apply(value.trim()) {
                 Ok(()) => {
-                    if let Some(w) = submit.upgrade() {
-                        w.widget().destroy();
-                    }
+                    dialog.window().widget().destroy();
                 }
                 Err(e) => {
                     let _ = error.set_text(e.to_string());
                 }
             }
-        })?;
-        let close = w.downgrade();
-        action_button(&actions, "Cancel", 85, move || {
-            if let Some(w) = close.upgrade() {
-                w.widget().destroy();
-            }
-        })?;
-        w.set_child(Some(&OwnedWidget::new(root)))?;
+        });
         w.widget().show_all()?;
         if let Some(input) = input {
             w.set_focus(Some(&OwnedWidget::new(input)))?;
         }
-        self.current.replace(Some(w));
+        self.current.replace(Some(dialog));
         Ok(())
     }
 }

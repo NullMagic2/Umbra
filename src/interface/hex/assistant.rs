@@ -216,7 +216,8 @@ pub(super) fn read_clipboard_images(clipboard: &tk::Clipboard) -> Vec<ImageAttac
         if targets
             .iter()
             .any(|t| t.name() == "x-special/gnome-copied-files")
-            && let Ok(target) = tk::selection_data::SelectionTarget::new("x-special/gnome-copied-files")
+            && let Ok(target) =
+                tk::selection_data::SelectionTarget::new("x-special/gnome-copied-files")
             && let Ok(data) = clipboard.wait_for_contents(target)
             && let Some(raw) = data.data()
         {
@@ -295,7 +296,7 @@ fn thumbnail_image_pixels(data_url: &str, max_side: u32) -> Option<Arc<tk::image
 
 impl Ui {
     pub(super) fn selection(&self) -> Option<String> {
-        let buf = self.editor.get_buffer();
+        let buf = self.page.editor.get_buffer();
         let s = buf.get_selection_bounds();
         if s.selected {
             buf.get_text(s.start, s.end, true).ok()
@@ -325,12 +326,13 @@ impl Ui {
         for (idx, att) in self.images.iter().enumerate() {
             let chip = WidgetBox::new(BoxOrientation::Horizontal, 4);
             chip.widget().set_name(Some("thumbChip"))?;
-            chip.widget().set_margins(tk::widget_layout::WidgetMargins {
-                left: 0,
-                right: 0,
-                top: 2,
-                bottom: 2,
-            })?;
+            chip.widget()
+                .set_margins(tk::widget_layout::WidgetMargins {
+                    left: 0,
+                    right: 0,
+                    top: 2,
+                    bottom: 2,
+                })?;
             panel::frame(&chip.widget(), panel::Frame::Chip)?;
 
             let mut has_thumb = false;
@@ -340,12 +342,14 @@ impl Ui {
                     tk::widget_layout::WidgetLayoutAxis::Vertical,
                     tk::widget_layout::WidgetAlignment::Center,
                 )?;
-                thumb.widget().set_margins(tk::widget_layout::WidgetMargins {
-                    left: 5,
-                    right: 0,
-                    top: 3,
-                    bottom: 3,
-                })?;
+                thumb
+                    .widget()
+                    .set_margins(tk::widget_layout::WidgetMargins {
+                        left: 5,
+                        right: 0,
+                        top: 3,
+                        bottom: 3,
+                    })?;
                 thumb.widget().set_tooltip_text(Some(&att.label))?;
                 add(&chip, thumb, false)?;
                 has_thumb = true;
@@ -357,12 +361,13 @@ impl Ui {
                 tk::widget_layout::WidgetLayoutAxis::Vertical,
                 tk::widget_layout::WidgetAlignment::Center,
             )?;
-            name.widget().set_margins(tk::widget_layout::WidgetMargins {
-                left: if has_thumb { 0 } else { 6 },
-                right: 0,
-                top: 3,
-                bottom: 3,
-            })?;
+            name.widget()
+                .set_margins(tk::widget_layout::WidgetMargins {
+                    left: if has_thumb { 0 } else { 6 },
+                    right: 0,
+                    top: 3,
+                    bottom: 3,
+                })?;
             name.widget().set_tooltip_text(Some(&att.label))?;
             add(&chip, name, false)?;
 
@@ -373,12 +378,14 @@ impl Ui {
                 tk::widget_layout::WidgetLayoutAxis::Vertical,
                 tk::widget_layout::WidgetAlignment::Center,
             )?;
-            remove.widget().set_margins(tk::widget_layout::WidgetMargins {
-                left: 0,
-                right: 3,
-                top: 3,
-                bottom: 3,
-            })?;
+            remove
+                .widget()
+                .set_margins(tk::widget_layout::WidgetMargins {
+                    left: 0,
+                    right: 3,
+                    top: 3,
+                    bottom: 3,
+                })?;
             remove.widget().set_size_request(20, 20)?;
             remove
                 .widget()
@@ -416,7 +423,11 @@ impl Ui {
                 Some(e) => format!("{stem}-{n}.{e}"),
                 None => format!("{stem}-{n}"),
             };
-            if !self.images.iter().any(|existing| existing.label == candidate) {
+            if !self
+                .images
+                .iter()
+                .any(|existing| existing.label == candidate)
+            {
                 return candidate;
             }
         }
@@ -443,13 +454,12 @@ impl Ui {
     pub(super) fn attach_image_action(&mut self) -> Result {
         let clip_images = read_clipboard_images(&self.clipboard.clipboard);
         if !clip_images.is_empty() {
-            self.dropdown(
+            self.image_menu(
                 self.attach.clone(),
                 vec![
                     "Paste image from clipboard".to_owned(),
                     "Choose image files…".to_owned(),
                 ],
-                0,
                 |ui, i| {
                     if i == 0 {
                         let imgs = read_clipboard_images(&ui.clipboard.clipboard);
@@ -472,17 +482,17 @@ impl Ui {
         let s = &self.model.settings;
         self.provider.set_text(s.ai_provider.api_label())?;
         let key = s.active_model_key().unwrap_or("No model loaded");
-        for (choice, text) in [
-            (&self.model_button, key),
-            (&self.tools, s.tool_execution_mode.label()),
-        ] {
-            choice.set_label(text)?;
-            choice.widget().set_tooltip_text(Some(text))?;
-            if let Some(label) = choice.caption_label() {
-                label.set_ellipsize(tk::TextEllipsizeMode::End)?;
-                label.set_width_chars(1)?;
-            }
-        }
+        self.model_selector.set(
+            &self.models.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+            key,
+        )?;
+        self.tools.set(
+            &ToolExecutionMode::ALL
+                .iter()
+                .map(|m| m.label().to_owned())
+                .collect::<Vec<_>>(),
+            s.tool_execution_mode.label(),
+        )?;
         let vision = self.selected_model_supports_vision();
         let has_model = s.active_model_key().is_some();
         // Never lock out image attachments when a model is active; some providers
@@ -526,11 +536,7 @@ impl Ui {
             return Err("Cancel the current task before compacting the conversation.".into());
         }
         let client = self.model.make_agent_client()?;
-        let model = self
-            .model
-            .settings
-            .active_model_key()
-            .map(str::to_owned);
+        let model = self.model.settings.active_model_key().map(str::to_owned);
         if let Some(info) = self.selected_model() {
             client.set_context_window(info.context_window);
         }
@@ -560,12 +566,6 @@ impl Ui {
         Ok(())
     }
     pub(super) fn refresh_models(&mut self) -> Result {
-        self.request_models(false)
-    }
-    pub(super) fn model_dialog(&mut self) -> Result {
-        self.request_models(true)
-    }
-    fn request_models(&mut self, open_menu: bool) -> Result {
         self.model_refresh += 1;
         let refresh = self.model_refresh;
         let client = self.model.make_agent_client()?;
@@ -595,11 +595,8 @@ impl Ui {
                     ui.model.save_settings()?;
                 }
                 ui.update_model()?;
-                let loaded = ui.models.partition_point(|m| m.loaded);
+
                 ui.status(agent::format_model_status(&ui.models));
-                if open_menu && !ui.models.is_empty() {
-                    ui.show_model_menu(loaded)?;
-                }
                 Ok(())
             }));
         });
@@ -1034,7 +1031,7 @@ impl Ui {
                 end_line,
             } => {
                 let start = start_line.unwrap_or(1).max(1);
-                let text = self.editor.get_buffer().text();
+                let text = self.page.editor.get_buffer().text();
                 json!({"text":text.lines().skip(start-1).take(end_line.unwrap_or(usize::MAX).saturating_sub(start-1)).collect::<Vec<_>>().join("\n")})
             }
             Request::SetText { text } => {
@@ -1171,7 +1168,7 @@ impl Ui {
         self.sync()?;
         let doc = self.model.active_document().unwrap();
         let id = doc.id;
-        let buf = self.editor.get_buffer();
+        let buf = self.page.editor.get_buffer();
         let range = buf.get_selection_bounds();
         if matches!(action, Edit(_))
             && range.end.offset() - range.start.offset() > agent::MAX_SELECTION_CHARS
@@ -1312,10 +1309,10 @@ impl Ui {
                     ui.model
                         .update_text_at(ui.model.active_index(), next, true)?;
                     ui.load_tab()?;
-                    let buf = ui.editor.get_buffer();
+                    let buf = ui.page.editor.get_buffer();
                     let at = buf.iter_at_byte(start + replacement.len())?;
                     buf.place_cursor(at)?;
-                    ui.editor.scroll_to_iter(at, 0.05, false, 0., 0.)?;
+                    ui.page.editor.scroll_to_iter(at, 0.05, false, 0., 0.)?;
                     use crate::settings::SaveMode;
                     match ui.model.settings.ai_save_mode {
                         SaveMode::Manual => Ok(()),

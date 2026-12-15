@@ -686,6 +686,7 @@ impl GdkThreadLocks {
 pub const DEFAULT_IDLE_PRIORITY: i32 = 200;
 pub const DEFAULT_TIMEOUT_PRIORITY: i32 = 0;
 pub(crate) const HIGH_TIMEOUT_PRIORITY: i32 = -100;
+pub(crate) const HIGH_IDLE_PRIORITY: i32 = 100;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct MainSourceId {
@@ -2915,6 +2916,37 @@ impl RuntimeTimingService {
         self.timeout_full(DEFAULT_TIMEOUT_PRIORITY, milliseconds, callback)
     }
 
+    /// A one-shot idle at priority; dropping the returned timer removes it.
+    pub(crate) fn idle_full(
+        &self,
+        priority: i32,
+        mut callback: impl FnMut() + 'static,
+    ) -> Result<RuntimeTimer, ContextError> {
+        if !self.is_active() {
+            return Err(ContextError::Closed);
+        }
+        let weak = self.downgrade();
+        let identity = Rc::new(Cell::new(None));
+        let callback_identity = identity.clone();
+        let id = self.0.main_loop.idle_add_full(priority, move || {
+            let (Some(service), Some(id)) = (weak.upgrade(), callback_identity.get()) else {
+                return false;
+            };
+            service
+                .0
+                .sources
+                .borrow_mut()
+                .retain(|current| *current != id);
+            callback();
+            false
+        })?;
+        identity.set(Some(id));
+        self.0.sources.borrow_mut().push(id);
+        Ok(RuntimeTimer {
+            service: self.downgrade(),
+            id,
+        })
+    }
 
     pub(crate) fn timeout_full(
         &self,

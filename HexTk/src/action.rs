@@ -467,14 +467,26 @@ pub trait ActionClass {
         action.menu_item_type_default()
     }
 
+    fn tool_item_type(&self, action: &Action) -> ActionProxyType {
+        action.tool_item_type_default()
+    }
+
     // These factories represent the class's selected widget types. The base
     // creation vfuncs use them without connecting the new widget to an action.
     fn construct_menu_item_type(&self, action: &Action) -> Result<OwnedWidget, ActionError> {
         action.construct_menu_item_type_default()
     }
 
+    fn construct_tool_item_type(&self, action: &Action) -> Result<OwnedWidget, ActionError> {
+        action.construct_tool_item_type_default()
+    }
+
     fn create_menu_item(&self, action: &Action) -> Result<OwnedWidget, ActionError> {
         action.create_menu_item_default()
+    }
+
+    fn create_tool_item(&self, action: &Action) -> Result<OwnedWidget, ActionError> {
+        action.create_tool_item_default()
     }
 
     fn toggled(&self, _action: &ToggleAction) {}
@@ -1092,6 +1104,10 @@ impl Action {
         self.0.class.menu_item_type(self)
     }
 
+    pub fn tool_item_type(&self) -> ActionProxyType {
+        self.0.class.tool_item_type(self)
+    }
+
     pub fn menu_item_type_default(&self) -> ActionProxyType {
         if self.snapshot().active.is_some() {
             ActionProxyType::of::<crate::menu::CheckMenuItem>()
@@ -1100,8 +1116,22 @@ impl Action {
         }
     }
 
+    pub fn tool_item_type_default(&self) -> ActionProxyType {
+        if self.snapshot().active.is_some() {
+            ActionProxyType::of::<crate::tool_item::ToggleToolButton>()
+        } else {
+            ActionProxyType::of::<crate::tool_item::ToolButton>()
+        }
+    }
+
     pub fn create_menu_item(&self) -> Result<OwnedWidget, ActionError> {
         let created = self.0.class.create_menu_item(self)?;
+        self.bind_created_proxy(&created)?;
+        Ok(created)
+    }
+
+    pub fn create_tool_item(&self) -> Result<OwnedWidget, ActionError> {
+        let created = self.0.class.create_tool_item(self)?;
         self.bind_created_proxy(&created)?;
         Ok(created)
     }
@@ -1131,6 +1161,89 @@ impl Action {
         let item = crate::menu::ImageMenuItem::with_environment(None, false, &environment)
             .map_err(action_proxy_failure)?;
         Ok(OwnedWidget::new(item))
+    }
+
+    pub fn create_tool_item_default(&self) -> Result<OwnedWidget, ActionError> {
+        self.0.class.construct_tool_item_type(self)
+    }
+
+    pub fn construct_tool_item_type_default(&self) -> Result<OwnedWidget, ActionError> {
+        let environment = crate::tool_item::ToolEnvironment::with_stock_registry(
+            &self.0.environment.stock_registry(),
+        );
+        environment.set_icon_provider(Some(self.0.environment.icon_provider()));
+        if self.snapshot().active.is_some() {
+            let item = crate::tool_item::ToggleToolButton::new(&environment)
+                .map_err(action_proxy_failure)?;
+            Ok(OwnedWidget::new(item))
+        } else {
+            let item = crate::tool_item::ToolButton::new(&environment, None, None)
+                .map_err(action_proxy_failure)?;
+            Ok(OwnedWidget::new(item))
+        }
+    }
+
+    /// Views a proxy as its MenuItem base, following Rust subclass parent instances.
+    fn menu_item_body(body: &OwnedWidget) -> Option<crate::menu::MenuItem> {
+        let mut current = Some(body.clone());
+        while let Some(body) = current {
+            let item = body
+                .downcast_ref::<crate::menu::MenuItem>()
+                .cloned()
+                .or_else(|| {
+                    body.downcast_ref::<crate::menu::ImageMenuItem>()
+                        .map(|item| item.item())
+                })
+                .or_else(|| {
+                    body.downcast_ref::<crate::menu::CheckMenuItem>()
+                        .map(|item| item.item().clone())
+                })
+                .or_else(|| {
+                    body.downcast_ref::<crate::menu::RadioMenuItem>()
+                        .map(|item| item.item().clone())
+                });
+            if item.is_some() {
+                return item;
+            }
+            current = body.parent_instance();
+        }
+        None
+    }
+
+    /// Views a proxy as its ToolItem base, following Rust subclass parent instances.
+    fn tool_item_body(body: &OwnedWidget) -> Option<crate::tool_item::ToolItem> {
+        use crate::tool_item as tool;
+        let mut current = Some(body.clone());
+        while let Some(body) = current {
+            let item = body
+                .downcast_ref::<tool::ToolItem>()
+                .cloned()
+                .or_else(|| {
+                    body.downcast_ref::<tool::ToolButton>()
+                        .map(|b| b.item().clone())
+                })
+                .or_else(|| {
+                    body.downcast_ref::<tool::ToggleToolButton>()
+                        .map(|b| b.item().clone())
+                })
+                .or_else(|| {
+                    body.downcast_ref::<tool::RadioToolButton>()
+                        .map(|b| b.item().clone())
+                })
+                .or_else(|| {
+                    body.downcast_ref::<tool::MenuToolButton>()
+                        .map(|b| b.item().clone())
+                })
+                .or_else(|| {
+                    body.downcast_ref::<tool::SeparatorToolItem>()
+                        .map(|b| b.item().clone())
+                });
+            if item.is_some() {
+                return item;
+            }
+            current = body.parent_instance();
+        }
+        None
     }
 
     fn bind_created_proxy(&self, body: &OwnedWidget) -> Result<(), ActionError> {
@@ -3903,15 +4016,76 @@ impl Actionable for Button {}
 
 impl Actionable for CheckButton {}
 
+impl Actionable for crate::menu_button::MenuButton {}
+
+impl Actionable for crate::link_button::LinkButton {}
+
 impl Actionable for crate::widget::ToggleButton {}
 
 impl Actionable for crate::radio_button::RadioButton {}
+
+impl Actionable for crate::model_button::ModelButton {}
+
+impl Actionable for crate::switch::Switch {}
 
 impl Actionable for crate::menu::CheckMenuItem {}
 
 impl Actionable for crate::menu::RadioMenuItem {}
 
 impl Actionable for crate::menu::ImageMenuItem {}
+
+impl Actionable for crate::color_chooser::ColorButton {}
+
+impl Actionable for crate::font_chooser::FontButton {}
+
+impl Actionable for crate::lock_button::LockButton {}
+
+impl Actionable for crate::scale_button::ScaleButton {}
+
+impl Actionable for crate::scale_button::VolumeButton {}
+
+impl Actionable for crate::list_box::ListBoxRow {}
+
+// GtkToolButton forwards its Actionable accessors to the internal button, which routes clicks.
+macro_rules! tool_button_actionable {
+    ($($name:ty),*) => {
+        $(impl Actionable for $name {
+            fn get_action_name(&self) -> Option<String> {
+                self.item().control_button()?.widget().get_action_name()
+            }
+
+            fn get_action_target_value(&self) -> Option<WidgetActionTarget> {
+                self.item().control_button()?.widget().get_action_target_value()
+            }
+
+            fn set_action_name(&self, name: Option<&str>) -> Result<(), WidgetError> {
+                self.item()
+                    .control_button()
+                    .ok_or(WidgetError::HierarchyUnavailable)?
+                    .widget()
+                    .set_action_name(name)
+            }
+
+            fn set_action_target_value(
+                &self,
+                value: Option<WidgetActionTarget>,
+            ) -> Result<(), WidgetError> {
+                self.item()
+                    .control_button()
+                    .ok_or(WidgetError::HierarchyUnavailable)?
+                    .widget()
+                    .set_action_target_value(value)
+            }
+        })*
+    };
+}
+
+tool_button_actionable!(
+    crate::tool_item::ToolButton,
+    crate::tool_item::ToggleToolButton,
+    crate::tool_item::RadioToolButton,
+    crate::tool_item::MenuToolButton
+);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum WidgetActionRole {

@@ -4,9 +4,9 @@ Umbra is a native code editor written entirely in Rust, built as a lighter alter
 
 ## Linux desktop
 
-The Linux build uses the bundled HexTk library. It runs on X11 or XWayland and needs no separate HexTk, GTK or wxWidgets installation. Windows still uses wxDragon.
+The Linux build uses the bundled HexTk library. It runs on native Wayland, X11 and XWayland and needs no separate HexTk, GTK or wxWidgets installation. Windows still uses wxDragon.
 
-The HexTk interface has a project and symbol tree on the left, a tabbed editor in the center and Umbra Agent on the right. It includes closable tabs, line numbers, syntax highlighting, undo and redo, find and replace, folder navigation, session recovery and a streaming assistant. Use **Ctrl+,** for Preferences and **Ctrl+Enter** to send a message. Some features are still specific to the wx interface, including the floating selection toolbar, dedicated validation and report viewers, and advanced project and theme dialogs.
+The HexTk interface has a project and symbol tree on the left, a tabbed editor in the center and Umbra Agent on the right. It includes closable tabs, line numbers, syntax highlighting, undo and redo, find and replace, folder navigation, session recovery and a streaming assistant. Use **Ctrl+,** for Preferences and **Ctrl+Enter** to send a message. Use **Ctrl++** and **Ctrl+−** to zoom text. In file dialogs, click the location or press **Ctrl+L** to edit or copy it. Use **Alt+Left** and **Alt+Right** to navigate folder history.
 
 ## Reviewing model edits
 
@@ -47,7 +47,7 @@ To build the package yourself, run `./build_deb.sh`. A package only installs on 
 
 ### Linux
 
-Install a current stable Rust toolchain with Cargo and a system linker. For Debian packaging, install `dpkg-dev`. HexTk builds from the included sources.
+Install a current stable Rust toolchain with Cargo and a system linker. For Debian packaging, install `dpkg-dev`. HexTk builds from the included sources. Its audio adapter reads the system Rust source at `/usr/share/cargo/registry/serde_json-1.0.145`. Install `librust-serde-json-dev` on Ubuntu 26.04. For Debian 13 and Mint 22.3 the release build uses the same checksum-verified source package inside a clean build container (see `packaging/build-in-container.sh`). The installed editor does not require Rust packages.
 
 Then:
 
@@ -58,7 +58,7 @@ Then:
 ./umbra-code-editor
 ```
 
-Build files are kept under `~/.cache/umbra-code-editor/cargo-target` (override with `CARGO_TARGET_DIR`). The first build compiles HexTk and takes a while.
+The scripts share Cargo’s target directory (normally `target/`). Set `CARGO_TARGET_DIR` to place it on a native Linux filesystem. Debug and release profiles have separate artifacts. The first build compiles HexTk and takes a while.
 
 ### Windows
 

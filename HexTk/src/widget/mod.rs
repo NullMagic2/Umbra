@@ -37,6 +37,7 @@ mod state;
 mod style;
 mod tooltip;
 
+pub(crate) use button::content_geometry;
 pub use button::*;
 pub use dnd::*;
 pub use focus::*;
@@ -232,6 +233,7 @@ pub struct WidgetEvent {
 pub enum WidgetClassError {
     Widget(WidgetError),
     Layout(WidgetLayoutError),
+    SizeGroup(Box<crate::size_group::SizeGroupError>),
     Native(Box<WidgetNativeError>),
     ContainerDraw(Box<crate::container::ContainerDrawFailure>),
     ContainerResize(Box<crate::container::ContainerError>),
@@ -249,6 +251,7 @@ impl std::fmt::Debug for WidgetClassError {
         match self {
             Self::Widget(error) => error.fmt(f),
             Self::Layout(error) => error.fmt(f),
+            Self::SizeGroup(error) => error.fmt(f),
             Self::Native(error) => error.fmt(f),
             Self::ContainerDraw(error) => error.fmt(f),
             Self::ContainerResize(error) => error.fmt(f),
@@ -274,6 +277,7 @@ impl std::error::Error for WidgetClassError {
         match self {
             Self::Widget(error) => Some(error),
             Self::Layout(error) => Some(error),
+            Self::SizeGroup(error) => Some(error.as_ref()),
             Self::Native(error) => Some(error.as_ref()),
             Self::ContainerDraw(error) => Some(error.as_ref()),
             Self::ContainerResize(error) => Some(error.as_ref()),
@@ -358,6 +362,13 @@ pub trait WidgetClass {
 
     fn unrealize<'a>(&'a self, widget: &'a WidgetState) -> WidgetNativeClassFuture<'a> {
         Box::pin(widget.unrealize_default())
+    }
+
+    fn get_accessible(
+        &self,
+        widget: &WidgetState,
+    ) -> Result<crate::accessibility::Accessible, WidgetAccessibleError> {
+        widget.get_accessible_default()
     }
 
     fn drag_begin(&self, _event: &WidgetDragSourceEvent) {}
@@ -755,6 +766,7 @@ struct ContainerParent {
 }
 
 struct WidgetInner {
+    size_group_owner: RefCell<Option<crate::size_group::SizeGroupWidgetOwner>>,
     input_policy: WidgetInputPolicy,
     event_coordinates: RefCell<Option<crate::event_controller::WeakEventCoordinates>>,
     drag: WidgetDragState,
@@ -765,6 +777,12 @@ struct WidgetInner {
     styling: WidgetStyling,
     composite: WidgetCompositeState,
     class: Rc<dyn WidgetClass>,
+    size_group: RefCell<
+        Option<(
+            crate::size_group::WeakSizeGroupRegistry,
+            crate::size_group::SizeGroupWidgetId,
+        )>,
+    >,
     generic_event: Signal<WidgetEvent, bool>,
     specific_events: RefCell<BTreeMap<WidgetEventKind, Signal<WidgetEvent, bool>>>,
     after_event: Signal<WidgetEvent>,
@@ -830,7 +848,9 @@ struct WidgetInner {
     activation: RefCell<Option<Rc<WidgetActivationCallback>>>,
     activation_is_class: Cell<bool>,
     label_body: RefCell<Option<WeakLabel>>,
+    tool_item: RefCell<Option<crate::tool_item::WeakToolItem>>,
     menu_item: RefCell<Option<crate::menu::MenuItemWidgetTag>>,
+    model_button: RefCell<Option<crate::model_button::WeakModelButton>>,
     check_button: RefCell<Option<crate::check_button::WeakCheckButton>>,
     attached_menus: WidgetAttachedMenus,
     mnemonic_targets: RefCell<BTreeMap<u32, Vec<WidgetMnemonicMember>>>,
@@ -987,6 +1007,23 @@ impl WidgetState {
         self.inner.parent_lifecycle.anchored.set(true);
     }
 
+    // _gtk_window_set_is_toplevel (FALSE): a plug joined to a same-process socket is a child,
+    // anchored again only when its new parent's hierarchy propagation reaches it.
+    pub(crate) fn untag_window(&self) {
+        self.inner.window.borrow_mut().take();
+        self.inner.parent_lifecycle.anchored.set(false);
+    }
+
+    // A concrete tool control identifies its actual owner without retaining it
+    // or depending on an icon environment's inventory of unrelated controls.
+    pub(crate) fn tag_tool_item(&self, item: crate::tool_item::WeakToolItem) {
+        *self.inner.tool_item.borrow_mut() = Some(item);
+    }
+
+    pub(crate) fn tool_item_owner(&self) -> Option<crate::tool_item::ToolItem> {
+        let owner = self.inner.tool_item.borrow().clone();
+        owner.and_then(|owner| owner.upgrade())
+    }
 
     pub(crate) fn tag_menu_item(&self, item: crate::menu::MenuItemWidgetTag) {
         item.parent_changed(
@@ -999,6 +1036,15 @@ impl WidgetState {
     pub(crate) fn menu_item_owner(&self) -> Option<crate::menu::MenuItem> {
         let owner = self.inner.menu_item.borrow().clone();
         owner.and_then(|owner| owner.owner())
+    }
+
+    pub(crate) fn tag_model_button(&self, button: crate::model_button::WeakModelButton) {
+        *self.inner.model_button.borrow_mut() = Some(button);
+    }
+
+    pub(crate) fn model_button_owner(&self) -> Option<crate::model_button::ModelButton> {
+        let owner = self.inner.model_button.borrow().clone();
+        owner.and_then(|owner| owner.upgrade())
     }
 
     pub(crate) fn tag_check_button(&self, button: crate::check_button::WeakCheckButton) {
@@ -1330,6 +1376,7 @@ impl WidgetState {
     pub fn with_class(class: Rc<dyn WidgetClass>) -> Self {
         let widget = Self {
             inner: Rc::new(WidgetInner {
+                size_group_owner: RefCell::new(None),
                 input_policy: WidgetInputPolicy::default(),
                 event_coordinates: RefCell::new(None),
                 navigation: WidgetNavigation::default(),
@@ -1343,6 +1390,7 @@ impl WidgetState {
                     ..WidgetCompositeState::default()
                 },
                 class,
+                size_group: RefCell::new(None),
                 generic_event: Signal::new(),
                 specific_events: RefCell::new(BTreeMap::new()),
                 after_event: Signal::new(),
@@ -1422,7 +1470,9 @@ impl WidgetState {
                 activation: RefCell::new(None),
                 activation_is_class: Cell::new(false),
                 label_body: RefCell::new(None),
+                tool_item: RefCell::new(None),
                 menu_item: RefCell::new(None),
+                model_button: RefCell::new(None),
                 check_button: RefCell::new(None),
                 attached_menus: WidgetAttachedMenus::default(),
                 mnemonic_targets: RefCell::new(BTreeMap::new()),
@@ -2304,7 +2354,7 @@ fn builtin_widget_parent(name: &str) -> Option<&'static str> {
         // The editor draws its scales as images, so the class keeps the plain widget node.
         "GtkColorScale" => Some("GtkWidget"),
         "GtkColorChooserDialog" => Some("GtkDialog"),
-        "GtkPageSetupUnixDialog" => Some("GtkDialog"),
+        "GtkPageSetupUnixDialog" | "GtkPrintUnixDialog" => Some("GtkDialog"),
         "GtkColorButton" => Some("GtkButton"),
         "GtkColorSelection" => Some("GtkBox"),
         "GtkColorSelectionDialog" => Some("GtkDialog"),

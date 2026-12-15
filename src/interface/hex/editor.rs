@@ -4,10 +4,166 @@ type Snapshot = (String, Arc<ModelChanges>);
 use crate::{app::FindOptions, syntax::SyntaxEngine};
 use std::fmt::Write as _;
 
-pub(super) struct CachedTab {
-    buffer: tk::text_buffer::TextBuffer,
-    language: String,
-    scroll: (f64, f64),
+pub(super) struct Page {
+    id: u64,
+    pub editor: TextView,
+    pub tints: Rc<changes::Tints>,
+    pub gutter: TextView,
+    gutter_width: Rc<Cell<i32>>,
+    code: WidgetBox,
+    header: WidgetBox,
+    title: Label,
+    language: std::cell::RefCell<Option<String>>,
+    changed: Rc<Cell<bool>>,
+    pub toolbar: std::cell::RefCell<toolbar::SelectionActions>,
+    pub selection: tk::gesture::GestureDrag,
+    _scroll: tk::event_controller::EventControllerScroll,
+}
+impl Page {
+    fn populate(
+        &self,
+        doc: &crate::document::EditorDocument,
+        settings: &Settings,
+        tx: &Sender,
+    ) -> Result {
+        let doc_lang = doc.language.clone();
+        let theme = SyntaxEngine::theme_for(settings, &doc_lang);
+
+        let buf = tk::text_buffer::TextBuffer::new();
+        buf.set_text(&doc.text)?;
+        Ui::apply_syntax_tags(&buf, &doc.text, &doc_lang, &theme)?;
+        buf.place_cursor(buf.iter_at_line(0))?;
+        let changed = self.changed.clone();
+        let tx = tx.clone();
+        buf.connect_changed(move |c| {
+            if c.before.text() != c.after.text() {
+                changed.set(true);
+                tx.wake();
+            }
+        });
+        self.editor.set_buffer(Some(buf))?;
+        self.language.replace(Some(doc_lang));
+        self.changed.set(false);
+        self.gutter
+            .widget()
+            .set_visible(settings.show_line_numbers)?;
+        self.numbers(&doc.text, settings)
+    }
+    fn numbers(&self, text: &str, settings: &Settings) -> Result {
+        let count = text.bytes().filter(|byte| *byte == b'\n').count() + 1;
+        let buf = self.gutter.get_buffer();
+        // The gutter holds one number per line and no trailing newline.
+        let shown = if buf.character_count() == 0 {
+            0
+        } else {
+            buf.line_count()
+        };
+        if settings.show_line_numbers && shown != count {
+            let width = count.to_string().len().max(2);
+            self.gutter_width
+                .set((width as i32 + 1) * (settings.editor_font_size as i32 + 5) * 2 / 3 + 3);
+            self.gutter
+                .widget()
+                .set_size_request(self.gutter_width.get() * self.editor.get_zoom() / 100, -1)?;
+            let mut numbers = String::with_capacity(count * (width + 1));
+            for i in 1..=count {
+                if i > 1 {
+                    numbers.push('\n');
+                }
+                let _ = write!(numbers, "{i:>width$}");
+            }
+            buf.set_text(&numbers)?;
+        }
+        Ok(())
+    }
+
+    pub fn new(
+        id: u64,
+        runtime: &ApplicationRuntime,
+        clipboard: &tk::text_view::TextViewClipboardServices,
+        tx: &Sender,
+        prompt: &TextView,
+    ) -> Result<Rc<Self>> {
+        let code = WidgetBox::new(BoxOrientation::Horizontal, 0);
+
+        let tints = Rc::new(changes::Tints::default());
+        let editor = configure_view(tints.clone(), clipboard, true, true)?;
+        editor.set_left_margin(10)?;
+        let gutter = text_view(clipboard, true, false)?;
+        // Keep the first line and its number aligned below the tab strip.
+        for view in [&editor, &gutter] {
+            view.set_top_margin(8)?;
+        }
+        gutter.widget().set_name(Some("gutter"))?;
+        gutter.set_cursor_visible(false)?;
+        gutter.widget().set_can_focus(false)?;
+        let gutter_width = Rc::new(Cell::new(0));
+        let width = gutter_width.clone();
+        let source = editor.downgrade();
+        let numbers = gutter.downgrade();
+        editor.connect_property_notify(move |name| {
+            if name == "zoom"
+                && let (Some(source), Some(numbers)) = (source.upgrade(), numbers.upgrade())
+            {
+                let zoom = source.get_zoom();
+                let _ = numbers.set_zoom(zoom);
+                let _ = numbers
+                    .widget()
+                    .set_size_request(width.get() * zoom / 100, -1);
+            }
+        });
+        add(&code, gutter.clone(), false)?;
+        editor.widget().set_name(Some("source"))?;
+        let toolbar = toolbar::SelectionActions::new(&code, &editor, tx)?;
+        gutter.set_vadjustment(Some(editor.get_vadjustment()))?;
+        use tk::event_controller::{ControllerScrollFlags, EventControllerScroll};
+        let gutter_scroll =
+            EventControllerScroll::new(&gutter.widget(), ControllerScrollFlags::VERTICAL)?;
+        let vertical = editor.get_vadjustment();
+        gutter_scroll.connect_scroll(move |d| {
+            let _ = vertical.set_value(vertical.get_value() + d.y * 54.);
+        });
+        menu::text_menus(runtime, &[&editor], prompt)?;
+        let selection = interaction::setup(&[(&editor, false)], tx)?.remove(0);
+        let header = row();
+        header
+            .widget()
+            .set_margins(tk::widget_layout::WidgetMargins {
+                left: 8,
+                right: 5,
+                top: 3,
+                bottom: 3,
+            })?;
+        let title = label(&header, "", false)?;
+        title.widget().set_size_request(-1, 28)?;
+        let close = action(&header, "×", tx, move |ui| {
+            if let Some(index) = ui.model.documents().iter().position(|doc| doc.id == id) {
+                ui.activate(index)?;
+                ui.close_tab()?;
+            }
+            Ok(())
+        })?;
+        close.set_focus_on_click(false)?;
+        close.widget().set_name(Some("documentClose"))?;
+        close.widget().set_tooltip_text(Some("Close document"))?;
+        header.widget().show_all()?;
+        code.widget().show_all()?;
+        Ok(Rc::new(Self {
+            id,
+            editor,
+            gutter,
+            gutter_width,
+            tints,
+            code,
+            header,
+            title,
+            language: Default::default(),
+            changed: Default::default(),
+            toolbar: toolbar.into(),
+            selection,
+            _scroll: gutter_scroll,
+        }))
+    }
 }
 
 #[derive(Default)]
@@ -41,8 +197,8 @@ pub(super) fn short(s: &str, n: usize) -> String {
 }
 impl Ui {
     pub(super) fn sync(&mut self) -> Result {
-        if self.changed.replace(false) {
-            let text = self.editor.get_buffer().text();
+        if self.page.changed.replace(false) {
+            let text = self.page.editor.get_buffer().text();
             let old = self.model.active_document().unwrap();
             if old.text != text {
                 let update_tabs = !old.dirty;
@@ -77,12 +233,9 @@ impl Ui {
         Ok(())
     }
     pub(super) fn new_tab(&mut self) -> Result {
-        self.save_active_tab_state()?;
+        self.sync()?;
         self.model.new_document();
         self.load_tab()?;
-        if !self.model.has_open_project() {
-            self.refresh_files()?;
-        }
         Ok(())
     }
     pub(super) fn open(&mut self, path: &Path) -> Result {
@@ -101,18 +254,17 @@ impl Ui {
                 .unwrap_or(std::env::current_dir()?);
             self.toggled_dirs.clear();
             self.directory_rows.clear();
+            self.refresh_recent()?;
             self.index();
             self.refresh_files()?;
         } else {
             if let Some(i) = self.model.open_index(path) {
                 return self.activate(i);
             }
-            self.save_active_tab_state()?;
+            self.sync()?;
             self.model.open_document(path)?;
+            self.refresh_recent()?;
             self.load_tab()?;
-            if !self.model.has_open_project() {
-                self.refresh_files()?;
-            }
         }
         Ok(())
     }
@@ -137,162 +289,9 @@ impl Ui {
             }));
         });
     }
-    pub(super) fn refresh_files(&self) -> Result {
-        clear(&self.sidebar)?;
-        let roots = self.model.project_folders();
-        let files = self
-            .model
-            .settings
-            .project
-            .enabled_entries()
-            .filter(|entry| entry.kind == crate::project::ProjectEntryKind::File)
-            .map(|entry| entry.path.clone())
-            .collect::<Vec<_>>();
-        if roots.is_empty() && files.is_empty() {
-            for (i, doc) in self.model.documents().iter().enumerate() {
-                let active = i == self.model.active_index();
-                let name = short(&doc.display_name(), 21);
-                self.tree_item(
-                    &format!("{} {name}", if active { "⌄" } else { "›" }),
-                    move |ui| ui.activate(i),
-                )?;
-                if active {
-                    self.outline(0)?;
-                }
-            }
-        }
-        for path in roots.into_iter().chain(files) {
-            self.project_entry(path, 0)?;
-        }
-        Ok(())
-    }
-    fn tree_item(
-        &self,
-        title: &str,
-        run: impl Fn(&mut Ui) -> Result + Send + Sync + 'static,
-    ) -> Result<Button> {
-        let item = action(&self.sidebar, title, &self.tx, run)?;
-        item.set_xalign(0.)?;
-        item.widget().set_name(Some("treeitem"))?;
-        Ok(item)
-    }
-    fn outline(&self, depth: usize) -> Result {
-        let doc = self.model.active_document().unwrap();
-        let Some(path) = doc.path.as_deref() else {
-            return Ok(());
-        };
-        let Some(tree) = crate::codegraph_service::parse_symbols_for_buffer(path, doc.text.clone())
-        else {
-            return Ok(());
-        };
-        let prefix = "    ".repeat(depth + 1);
-        let title = short(&format!("{} [{}]", doc.display_name(), tree.language), 21);
-        label(&self.sidebar, &format!("{prefix}⌄ {title}"), false)?
-            .widget()
-            .set_size_request(-1, 25)?;
-        for node in tree.symbols {
-            self.tree_node(node, depth)?;
-        }
-        Ok(())
-    }
-    fn project_entry(&self, path: PathBuf, depth: usize) -> Result {
-        let name = short(&path.file_name().unwrap_or_default().to_string_lossy(), 21);
-        let prefix = "    ".repeat(depth);
-        if !path.is_dir() {
-            let active = self.model.active_document().and_then(|d| d.path.as_ref()) == Some(&path);
-            let mark = if active { "⌄" } else { "  " };
-            self.tree_item(&format!("{prefix}{mark} {name}"), move |ui| ui.open(&path))?;
-            if active {
-                self.outline(depth)?;
-            }
-            return Ok(());
-        }
-        let expanded = (depth == 0) != self.toggled_dirs.contains(&path);
-        let dir = path.clone();
-        let mark = if expanded { "⌄" } else { "›" };
-        self.tree_item(&format!("{prefix}{mark} {name}"), move |ui| {
-            if !ui.toggled_dirs.remove(&dir) {
-                ui.toggled_dirs.insert(dir.clone());
-            }
-            ui.folder = dir.clone();
-            ui.refresh_files()
-        })?;
-        if !expanded {
-            return Ok(());
-        }
-        let Ok(entries) = std::fs::read_dir(&path) else {
-            label(&self.sidebar, &format!("{prefix}    Unavailable"), false)?;
-            return Ok(());
-        };
-        let mut files = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| !self.model.settings.project.excludes(path))
-            .collect::<Vec<_>>();
-        files.sort_by_cached_key(|path| {
-            (
-                !path.is_dir(),
-                path.file_name().unwrap_or_default().to_ascii_lowercase(),
-            )
-        });
-        const PAGE: usize = 200;
-        let limit = self.directory_rows.get(&path).copied().unwrap_or(PAGE);
-        let more = files.len() > limit;
-        for file in files.into_iter().take(limit) {
-            self.project_entry(file, depth + 1)?;
-        }
-        if more {
-            self.tree_item(&format!("{prefix}    Show more…"), move |ui| {
-                ui.directory_rows.insert(path.clone(), limit + PAGE);
-                ui.refresh_files()
-            })?;
-        }
-        Ok(())
-    }
-    fn tree_node(&self, node: crate::codegraph_service::TreeSymbol, depth: usize) -> Result {
-        let prefix = "    ".repeat(depth + 2);
-        let id = node.id;
-        let branch = !node.children.is_empty();
-        let expanded = self.expanded.contains(&id);
-        let mark = if !branch {
-            "  "
-        } else if expanded {
-            "⌄ "
-        } else {
-            "› "
-        };
-        let line = node.start_line.saturating_sub(1);
-        let title = short(
-            &format!("{} {}", node.kind_label.to_lowercase(), node.name),
-            19usize.saturating_sub(depth * 2).max(8),
-        );
-        let name = format!("{prefix}{mark}{title}");
-        let b = self.tree_item(&name, move |ui| {
-            if branch {
-                if !ui.expanded.remove(&id) {
-                    ui.expanded.insert(id.clone());
-                }
-                ui.refresh_files()?;
-            }
-            let buf = ui.editor.get_buffer();
-            let iter = buf.iter_at_line(line);
-            buf.place_cursor(iter)?;
-            ui.editor.scroll_to_iter(iter, 0.05, true, 0., 0.3)?;
-            ui.window
-                .set_focus(Some(&OwnedWidget::new(ui.editor.clone())))?;
-            Ok(())
-        })?;
-        b.widget().set_tooltip_text(Some(&node.signature))?;
-        if expanded {
-            for child in node.children {
-                self.tree_node(child, depth + 1)?;
-            }
-        }
-        Ok(())
-    }
     pub(super) fn update_position(&mut self) -> Result {
         use crate::settings::IndentMode;
-        let image = self.editor.get_buffer().snapshot();
+        let image = self.page.editor.get_buffer().snapshot();
         let cursor = image.iter_at_mark(image.insert_mark())?;
         let pos = (
             cursor.get_line(&image)? + 1,
@@ -347,17 +346,27 @@ impl Ui {
     }
     fn save_now(&mut self) -> Result {
         self.model.save_active()?;
+        self.refresh_recent()?;
         self.refresh_tabs()?;
         self.clear_saved_marks()?;
         self.status("Saved");
         self.refresh_files()
     }
     pub(super) fn close_tab(&mut self) -> Result {
-        if self.model.active_document().unwrap().dirty {
-            self.confirm(
-                "Unsaved changes",
-                "Discard this tab’s changes?",
-                Ui::discard,
+        self.sync()?;
+        let doc = self.model.active_document().unwrap();
+        if doc.dirty {
+            let id = doc.id;
+            self.confirm_discard(
+                &format!("Discard changes to {}?", doc.display_name()),
+                "Discard changes",
+                move |ui| {
+                    if let Some(index) = ui.model.documents().iter().position(|doc| doc.id == id) {
+                        ui.activate(index)?;
+                        ui.discard()?;
+                    }
+                    Ok(())
+                },
             )
         } else {
             self.discard()
@@ -366,30 +375,59 @@ impl Ui {
     fn discard(&mut self) -> Result {
         let id = self.model.active_document().unwrap().id;
         self.history.remove(&id);
-        self.tab_cache.remove(&id);
+
         self.model.close_active()?;
         self.load_tab_inner(true)?;
-        if !self.model.has_open_project() {
-            self.refresh_files()?;
-        }
         Ok(())
     }
     pub(super) fn quit(&mut self) -> Result {
-        if self.model.has_dirty_documents() {
-            return self.confirm(
-                "Unsaved changes",
-                "Quit and discard all unsaved changes?",
-                |ui| {
-                    for i in (0..ui.model.documents().len()).rev() {
-                        if ui.model.documents()[i].dirty {
-                            ui.model.close_document_at(i)?;
-                        }
-                    }
-                    ui.exit()
-                },
-            );
+        // A close can arrive in the same event batch as an edit or a page
+        // switch. Flush pending buffers by document identity before deciding.
+        if self
+            .dialogs
+            .iter()
+            .any(|d| !d.window().widget().is_destroyed())
+        {
+            return Ok(());
         }
-        self.exit()
+        self.sync()?;
+        for page in &self.pages {
+            if page.changed.get()
+                && let Some(index) = self.model.documents().iter().position(|d| d.id == page.id)
+            {
+                self.model
+                    .sync_text_at(index, page.editor.get_buffer().text())?;
+                page.changed.set(false);
+            }
+        }
+        if !self.model.has_dirty_documents() {
+            return self.exit();
+        }
+        self.refresh_tabs()?;
+        let dirty = self
+            .model
+            .documents()
+            .iter()
+            .filter(|doc| doc.dirty)
+            .map(|doc| {
+                doc.path
+                    .as_ref()
+                    .map_or_else(|| doc.display_name(), |p| p.display().to_string())
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.confirm_discard(
+            &format!("Quitting will discard unsaved changes in these documents:\n\n{dirty}"),
+            "Discard and quit",
+            |ui| {
+                for i in (0..ui.model.documents().len()).rev() {
+                    if ui.model.documents()[i].dirty {
+                        ui.model.close_document_at(i)?;
+                    }
+                }
+                ui.exit()
+            },
+        )
     }
     fn exit(&mut self) -> Result {
         if let Some(c) = &self.cancel {
@@ -411,88 +449,63 @@ impl Ui {
         self.window.widget().destroy();
         Ok(())
     }
-    pub(super) fn refresh_tabs(&self) -> Result {
-        clear(&self.tabs)?;
+    pub(super) fn refresh_tabs(&mut self) -> Result {
+        self.syncing_tabs.set(true);
+        let result = self.update_pages();
+        self.syncing_tabs.set(false);
+        result
+    }
+    fn update_pages(&mut self) -> Result {
         let active = self.model.active_index();
         let docs = self.model.documents();
         let title = docs[active].display_name();
         self.window
             .set_title(Some(&format!("{title} — Umbra Code Editor 0.7")))?;
-        let start = active.saturating_sub(2).min(docs.len().saturating_sub(4));
-        if start > 0 {
-            action(&self.tabs, "‹", &self.tx, move |ui| {
-                ui.activate(start - 1)
-            })?;
-        }
-        for (i, doc) in docs.iter().enumerate().skip(start).take(4) {
-            let name = short(
-                doc.path
-                    .as_ref()
-                    .and_then(|p| p.file_name())
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("Untitled"),
-                13,
-            );
-            let slot = WidgetBox::new(BoxOrientation::Vertical, 0);
-            slot.widget()
-                .set_margins(tk::widget_layout::WidgetMargins {
-                    top: 7,
-                    left: if i == start { 6 } else { 0 },
-                    right: 0,
-                    bottom: 0,
-                })?;
-            if i == active {
-                let line = WidgetBox::new(BoxOrientation::Horizontal, 0);
-                line.widget().set_size_request(-1, 2)?;
-                background(&line, tk::surface::RgbaPixel::new(55, 113, 216, 255))?;
-                add(&slot, line, false)?;
+        for i in (0..self.pages.len()).rev() {
+            if !docs.iter().any(|doc| doc.id == self.pages[i].id) {
+                self.tabs
+                    .remove_page(self.tabs.nth_page(i as i32).unwrap().id)?;
+                self.pages.remove(i);
             }
-            let tab = WidgetBox::new(BoxOrientation::Horizontal, 0);
-            let b = action(
-                &tab,
-                &format!("{name}{}", if doc.dirty { " *" } else { "" }),
-                &self.tx,
-                move |ui| ui.activate(i),
-            )?;
-            let close = action(&tab, "×", &self.tx, move |ui| {
-                if ui.model.active_index() != i {
-                    ui.activate(i)?;
-                }
-                ui.close_tab()
-            })?;
-            b.widget()
-                .set_name(Some(if i == active { "selectedTab" } else { "tab" }))?;
-            close.widget().set_name(Some(if i == active {
-                "selectedClose"
-            } else {
-                "closeTab"
-            }))?;
-            add(&slot, tab, true)?;
-            add(&self.tabs, slot, false)?;
         }
-        if start + 4 < docs.len() {
-            action(&self.tabs, "›", &self.tx, move |ui| {
-                ui.activate(start + 4)
-            })?;
+        for (i, doc) in docs.iter().enumerate() {
+            if self.pages.get(i).is_none_or(|page| page.id != doc.id) {
+                let page = if doc.id == self.page.id {
+                    self.page.clone()
+                } else {
+                    Page::new(
+                        doc.id,
+                        &self.runtime,
+                        &self.clipboard,
+                        &self.tx,
+                        &self.prompt,
+                    )?
+                };
+                page.populate(doc, &self.model.settings, &self.tx)?;
+                self.tabs.insert_page(
+                    &OwnedWidget::new(page.code.clone()),
+                    &OwnedWidget::new(page.header.clone()),
+                    i as i32,
+                )?;
+                self.pages.insert(i, page);
+            }
+            let page = &self.pages[i];
+            let mut name = short(&doc.display_name(), 16);
+            if doc.dirty {
+                name.push_str(" *");
+            }
+            page.title.set_text(&name)?;
+            page.title
+                .widget()
+                .set_tooltip_text(doc.path.as_ref().and_then(|p| p.to_str()))?;
         }
-        Ok(())
-    }
-    fn save_active_tab_state(&mut self) -> Result {
-        self.sync()?;
-        if let Some(doc) = self.model.active_document() {
-            let scroll = (
-                self.editor.get_hadjustment().get_value(),
-                self.editor.get_vadjustment().get_value(),
-            );
-            let buffer = self.editor.get_buffer();
-            self.tab_cache.insert(
-                doc.id,
-                CachedTab {
-                    buffer,
-                    language: doc.language.clone(),
-                    scroll,
-                },
-            );
+        if self.page.id != docs[active].id {
+            self.page.toolbar.borrow().hide()?;
+        }
+        self.page = self.pages[active].clone();
+        self.key_editor.replace(self.page.editor.clone());
+        if self.tabs.current_page() != active as i32 {
+            self.tabs.set_current_page(active as i32)?;
         }
         Ok(())
     }
@@ -500,40 +513,17 @@ impl Ui {
         if i == self.model.active_index() {
             return Ok(());
         }
-        self.save_active_tab_state()?;
+        self.sync()?;
         self.model.activate(i)?;
         self.expanded.clear();
         self.load_tab_inner(true)
     }
     pub(super) fn line_numbers(&self) -> Result {
         let text = &self.model.active_document().unwrap().text;
-        let count = text.bytes().filter(|byte| *byte == b'\n').count() + 1;
-        let buf = self.gutter.get_buffer();
-        // The gutter holds one number per line and no trailing newline.
-        let shown = if buf.character_count() == 0 {
-            0
-        } else {
-            buf.line_count()
-        };
-        if self.model.settings.show_line_numbers && shown != count {
-            let width = count.to_string().len().max(2);
-            self.gutter.widget().set_size_request(
-                (width as i32 + 1) * (self.model.settings.editor_font_size as i32 + 5) * 2 / 3 + 3,
-                -1,
-            )?;
-            let mut numbers = String::with_capacity(count * (width + 1));
-            for i in 1..=count {
-                if i > 1 {
-                    numbers.push('\n');
-                }
-                let _ = write!(numbers, "{i:>width$}");
-            }
-            buf.set_text(&numbers)?;
-        }
-        Ok(())
+        self.page.numbers(text, &self.model.settings)
     }
     pub(super) fn refresh_theme(&mut self) -> Result {
-        let old = self.editor.get_buffer();
+        let old = self.page.editor.get_buffer();
         let offset = |mark| -> Result<i64> {
             Ok(old
                 .iter_at_mark_object(&mark)?
@@ -541,16 +531,18 @@ impl Ui {
         };
         let cursor = offset(old.get_insert())?;
         let bound = offset(old.get_selection_bound())?;
-        let top = self.editor.get_vadjustment().get_value();
-        let left = self.editor.get_hadjustment().get_value();
+        let top = self.page.editor.get_vadjustment().get_value();
+        let left = self.page.editor.get_hadjustment().get_value();
         let theme = SyntaxEngine::theme_for(&self.model.settings, &self.language.borrow());
         apply_style(&self.styles, &self.model.settings, &theme);
-        self.tab_cache.clear();
+        for page in &self.pages {
+            page.language.take();
+        }
         self.load_tab()?;
-        let buf = self.editor.get_buffer();
+        let buf = self.page.editor.get_buffer();
         buf.select_range(buf.iter_at_offset(cursor)?, buf.iter_at_offset(bound)?)?;
-        self.editor.get_vadjustment().set_value(top)?;
-        self.editor.get_hadjustment().set_value(left)?;
+        self.page.editor.get_vadjustment().set_value(top)?;
+        self.page.editor.get_hadjustment().set_value(left)?;
         Ok(())
     }
     fn apply_syntax_tags(
@@ -615,72 +607,41 @@ impl Ui {
     pub(super) fn load_tab(&mut self) -> Result {
         self.load_tab_inner(false)
     }
-    fn load_tab_inner(&mut self, reuse_cache: bool) -> Result {
-        self.refresh_tabs()?;
-        self.refresh_changes()?;
-        let (doc_id, doc_lang, doc_text) = {
-            let doc = self.model.active_document().unwrap();
-            (doc.id, doc.language.clone(), doc.text.clone())
-        };
-        let previous = self.language.replace(doc_lang.clone());
-        let theme = SyntaxEngine::theme_for(&self.model.settings, &doc_lang);
-        if !previous.is_empty() && previous != doc_lang {
+    pub(super) fn load_tab_inner(&mut self, retain_view: bool) -> Result {
+        let doc = self.model.active_document().unwrap();
+        let existing = self.pages.iter().find(|page| page.id == doc.id);
+        if let Some(page) = existing
+            && (!retain_view
+                || page.language.borrow().as_ref() != Some(&doc.language)
+                || page.editor.get_buffer().snapshot().text() != doc.text)
+        {
+            page.populate(doc, &self.model.settings, &self.tx)?;
+        }
+        let previous = self.language.replace(doc.language.clone());
+        if !previous.is_empty() && previous != doc.language {
+            let theme = SyntaxEngine::theme_for(&self.model.settings, &doc.language);
             apply_style(&self.styles, &self.model.settings, &theme);
         }
-        let cached = if reuse_cache {
-            self.tab_cache
-                .get(&doc_id)
-                .filter(|entry| {
-                    entry.language == doc_lang && entry.buffer.snapshot().text() == doc_text
-                })
-                .map(|entry| (entry.buffer.clone(), entry.scroll))
-        } else {
-            self.tab_cache.remove(&doc_id);
-            None
-        };
-        let (buf, restored_scroll) = if let Some((buf, scroll)) = cached {
-            (buf, Some(scroll))
-        } else {
-            let buf = tk::text_buffer::TextBuffer::new();
-            buf.set_text(&doc_text)?;
-            Self::apply_syntax_tags(&buf, &doc_text, &doc_lang, &theme)?;
-            buf.place_cursor(buf.iter_at_line(0))?;
-            let changed = self.changed.clone();
-            let tx = self.tx.clone();
-            buf.connect_changed(move |c| {
-                if c.before.text() != c.after.text() {
-                    changed.set(true);
-                    tx.wake();
-                }
-            });
-            self.tab_cache.insert(
-                doc_id,
-                CachedTab {
-                    buffer: buf.clone(),
-                    language: doc_lang,
-                    scroll: (0.0, 0.0),
-                },
-            );
-            (buf, None)
-        };
-        self.editor.set_buffer(Some(buf))?;
-        if let Some((h, v)) = restored_scroll {
-            let _ = self.editor.get_hadjustment().set_value(h);
-            let _ = self.editor.get_vadjustment().set_value(v);
-        }
-        self.changed.set(false);
+        self.refresh_tabs()?;
+        self.refresh_changes()?;
+        self.page
+            .gutter
+            .widget()
+            .set_visible(self.model.settings.show_line_numbers)?;
+        self.refresh_files()?;
+        self.page.changed.set(false);
         self.line_numbers()?;
         self.caret = None;
         self.update_position()?;
         self.status("");
         if self.window.widget().is_visible() {
             self.window
-                .set_focus(Some(&OwnedWidget::new(self.editor.clone())))?;
+                .set_focus(Some(&OwnedWidget::new(self.page.editor.clone())))?;
         }
         Ok(())
     }
     pub(super) fn find(&mut self, needle: &str, options: FindOptions) -> Result {
-        let buf = self.editor.get_buffer();
+        let buf = self.page.editor.get_buffer();
         let hits = self.model.find_all(needle, options)?;
         let pos = buf
             .get_text(buf.bounds().0, buf.get_selection_bounds().end, true)?
@@ -692,7 +653,7 @@ impl Ui {
         {
             let a = buf.iter_at_byte(hit.start)?;
             buf.select_range(buf.iter_at_byte(hit.end)?, a)?;
-            self.editor.scroll_to_iter(a, 0.05, true, 0., 0.4)?;
+            self.page.editor.scroll_to_iter(a, 0.05, true, 0., 0.4)?;
         }
         self.status(format!("{} matches", hits.len()));
         Ok(())

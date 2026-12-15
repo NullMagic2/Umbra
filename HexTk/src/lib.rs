@@ -106,7 +106,7 @@ pub mod desktop_bus;
 pub mod event_controller;
 pub mod file_chooser;
 pub mod font_chooser;
-pub use font_chooser::{FontChooserBodyError, FontChooserError, FontFace, FontFamily, FontMap};
+
 pub mod gdk_desktop;
 pub mod gdk_device;
 pub mod gdk_drag;
@@ -217,6 +217,7 @@ pub mod style_context;
 pub use resource_registry::ResourceRegistry;
 pub mod svg;
 pub mod text_layout;
+mod text_renderer;
 pub mod text_run;
 pub mod widget_box;
 pub mod widget_box_measure;
@@ -290,6 +291,8 @@ pub mod widget_object;
 pub mod widget_tree;
 #[cfg(target_os = "linux")]
 pub(crate) mod wayland;
+#[cfg(target_os = "linux")]
+pub use wayland::probe_wayland_display;
 #[cfg(unix)]
 pub mod x11;
 #[cfg(unix)]
@@ -1028,3 +1031,636 @@ pub use gdk_drag::{
 };
 
 pub use gdk_drag::{GdkDropSelectionService, drag_finish};
+
+pub mod expander;
+pub mod fixed;
+pub mod frame;
+pub mod frame_layout;
+pub mod grid;
+pub mod grid_layout;
+pub mod grid_measure;
+pub mod handle_box;
+pub mod revealer;
+pub mod revealer_layout;
+pub use expander::{
+    EXPANDER_SLOT_COUNT, Expander, ExpanderActivation, ExpanderArrowMetrics, ExpanderChange,
+    ExpanderChangeKind, ExpanderChildAllocation, ExpanderClass, ExpanderError, ExpanderGeometry,
+    ExpanderMeasureQuery, ExpanderProperty, ExpanderPropertyChange, ExpanderPropertyValue,
+    ExpanderRequest, ExpanderSlot, WeakExpander,
+};
+pub use fixed::{
+    Fixed, FixedChildId, FixedError, WeakFixed,
+    LayoutCanvas, LayoutCanvasChild, LayoutCanvasError, LayoutCanvasProperty,
+    LayoutCanvasPropertyNotification,
+};
+pub use frame::{
+    AspectFrame, AspectFramePolicy, DEFAULT_FRAME_ASPECT_RATIO, FRAME_CENTER_ALIGNMENT,
+    FRAME_CHILD_SLOTS, Frame, FrameBorderError, FrameChangeKind, FrameChildId, FrameChildSnapshot, FrameClass,
+    FrameError, FrameLabelAlignment, FrameSlot, FrameSnapshot,
+    MAX_FRAME_ASPECT_RATIO, MIN_FRAME_ASPECT_RATIO, WeakAspectFrame, WeakFrame,
+};
+pub use frame_layout::{
+    FrameAllocation, FrameBoxMetrics, FrameChildMeasureSpec, FrameComputedChild, FrameInsets,
+    FrameLayout, FrameLayoutError, FrameMeasureContext, FrameMeasureError, FrameMeasureQuery,
+    FrameRectangle,
+};
+pub use grid::{
+    GridProperty, GridPropertyNotification, GridPropertyValue, Table, TableAttachOptions,
+    TableError, TableNotification, TablePacking, TableProperty, TableValue,
+    Grid, GridAttachment, GridAxis, GridBaselinePosition, GridChange, GridChangeKind, GridChildId,
+    GridChildSnapshot, GridError, GridSide, GridSnapshot, MAX_GRID_SPACING, WeakGrid,
+};
+pub use grid_layout::{
+    GridAllocation, GridChildAllocation, GridChildBaselines, GridChildRequest, GridLayout,
+    GridLayoutDirection, GridLayoutError, GridMeasurement, GridRequestedSize, GridTrackAllocation,
+    GridTrackRequest, MIN_GRID_CHILD_ALLOCATION,
+};
+pub use grid_measure::{
+    GridAxisMeasurement, GridChildMeasureSpec, GridChildMeasurement, GridMeasureContext,
+    GridMeasureError, GridMeasureQuery, GridMeasuredAllocation, GridRequestMode,
+};
+pub use handle_box::{
+    HandleBox, HandleBoxChildEvent, HandleBoxClass, HandleBoxError, HandleBoxNotification,
+    HandleBoxPosition, HandleBoxProperty, HandleBoxValue, WeakHandleBox,
+};
+pub use revealer::{
+    DEFAULT_REVEALER_DURATION_MS, REVEALER_NANOSECONDS_PER_MILLISECOND, REVEALER_OPACITY_STEPS,
+    Revealer, RevealerAnimationSnapshot, RevealerChange, RevealerChangeKind, RevealerChildId,
+    RevealerChildSnapshot, RevealerError, RevealerProperties, RevealerProperty,
+    RevealerPropertyNotification, RevealerPropertyValue, RevealerSnapshot, RevealerTransitionType,
+    WeakRevealer,
+};
+pub use revealer_layout::{
+    MAX_REVEALER_PADDING, RevealerAllocation, RevealerAllocationQuery, RevealerChildMeasureSpec,
+    RevealerLayout, RevealerLayoutError, RevealerLayoutPolicy, RevealerLayoutStyle,
+    RevealerMeasureContext, RevealerMeasureError, RevealerMeasureQuery, RevealerPadding,
+};
+
+pub mod about_dialog;
+
+pub mod action_bar;
+pub use action_bar::{ActionBar, ActionBarError};
+
+pub mod app_chooser;
+pub use app_chooser::{AppChooser, AppChooserButton, AppChooserDialog, AppChooserWidget};
+pub use app_chooser::{AppChooserDialogFlags, AppChooserDialogResponse};
+
+pub mod assistant;
+pub use assistant::{
+    Assistant, AssistantAction, AssistantClass, AssistantError, AssistantEvent, AssistantEventKind,
+    AssistantOptions, AssistantPageId, AssistantPageNotification, AssistantPageProperty,
+    AssistantPageType, WeakAssistant,
+};
+
+pub mod calendar;
+pub use calendar::{
+    CALENDAR_CELLS, CALENDAR_COLUMNS, CALENDAR_ROWS, Calendar, CalendarChange, CalendarChangeKind,
+    CalendarDate, CalendarDayCell, CalendarDisplayOptions, CalendarError, CalendarEvent,
+    CalendarEventKind, CalendarGeometry, CalendarGridMetrics, CalendarKeyAction,
+    CalendarMonthRelation, CalendarNavigation, CalendarSnapshot, MAX_CALENDAR_YEAR, WeakCalendar,
+};
+pub use calendar::{CalendarClass, CalendarPropertyNotification, CalendarPropertyValue};
+
+pub mod color_chooser;
+pub use color_chooser::{
+    ColorButton, ColorButtonClass, ColorChooser, ColorChooserClass, ColorChooserError,
+    ColorControlValue, ColorPaletteHooks, ColorPaletteWithScreenHook, ColorSelection,
+    ColorSelectionClass, ColorSelectionDialog, ColorSelectionDialogProperty,
+    ColorSelectionDialogValue, Hsv, HsvClass, HsvMetrics, WeakHsv,
+};
+pub use color_chooser::{ColorChooserDialog, WeakColorChooser};
+
+pub mod drawing_area;
+pub use drawing_area::{
+    DrawingArea, DrawingAreaCanvas, DrawingAreaCapture, DrawingAreaChange, DrawingAreaChangeKind,
+    DrawingAreaDrawContext, DrawingAreaDrawControl, DrawingAreaDrawHandlerId, DrawingAreaError,
+    DrawingAreaPaint, DrawingAreaSnapshot, DrawingAreaWindowPolicy, WeakDrawingArea,
+};
+
+pub mod event_box;
+pub use event_box::{
+    EventBox, EventBoxChange, EventBoxChangeKind, EventBoxError, EventBoxHit, WeakEventBox,
+};
+
+pub mod flow_box;
+pub use flow_box::{FlowBox, FlowBoxChild};
+
+pub mod gl_area;
+
+pub mod header_bar;
+pub use header_bar::{HeaderBarProperty, HeaderBarPropertyNotification, HeaderBarPropertyValue};
+pub use header_bar::{
+    DEFAULT_HEADER_BAR_DECORATION_LAYOUT, DEFAULT_HEADER_BAR_DECORATION_LAYOUT_RTL,
+    DEFAULT_HEADER_BAR_SPACING, HEADER_BAR_MIN_TITLE_CHARACTERS, HeaderBar, HeaderBarBodySnapshot,
+    HeaderBarBuiltinTitle, HeaderBarChange, HeaderBarChangeKind, HeaderBarChildAllocation,
+    HeaderBarChildId, HeaderBarChildSnapshot, HeaderBarDecorationContext, HeaderBarDecorationItem,
+    HeaderBarDecorationKind, HeaderBarDecorationLayoutSource, HeaderBarDecorationPlan,
+    HeaderBarDecorationSide, HeaderBarError, HeaderBarExpand, HeaderBarGeometry,
+    HeaderBarLayoutCapture, HeaderBarMeasureQuery, HeaderBarMeasureTarget, HeaderBarPack,
+    HeaderBarSnapshot, HeaderBarWindowRequest, WeakHeaderBar,
+};
+
+pub mod icon_view;
+pub use icon_view::{
+    IconView, IconViewAction, IconViewActionRequest, IconViewAllocation, IconViewClass,
+    IconViewError, IconViewItemAllocation, IconViewItemEvent, IconViewProperty,
+    IconViewPropertyChange, IconViewValue, WeakIconView,
+};
+pub use icon_view::IconViewModelDrag;
+
+pub mod info_bar;
+pub use info_bar::{
+    InfoBar, InfoBarActionId, InfoBarClass, InfoBarError, InfoBarMessageType, InfoBarResponse,
+};
+
+pub mod level_bar;
+pub use level_bar::{
+    LEVEL_BAR_DEFAULT_FULL, LEVEL_BAR_DEFAULT_HIGH, LEVEL_BAR_DEFAULT_LOW, LEVEL_BAR_OFFSET_FULL,
+    LEVEL_BAR_OFFSET_HIGH, LEVEL_BAR_OFFSET_LOW, LevelBar, LevelBarBlockAllocation,
+    LevelBarBlockMetrics, LevelBarChange, LevelBarError, LevelBarGeometry, LevelBarInsets,
+    LevelBarLayoutMetrics, LevelBarMode, LevelBarOffset, LevelBarOffsetChange, LevelBarPrimitive,
+    WeakLevelBar,
+};
+
+pub mod link_button;
+pub use link_button::{
+    LinkButton, LinkButtonClass, LinkButtonError, LinkButtonProperty,
+    LinkButtonPropertyNotification, LinkButtonPropertyValue, WeakLinkButton,
+};
+
+pub mod list_box;
+pub use list_box::{ListBox, ListBoxRow};
+
+pub mod lock_button;
+
+pub mod menu_button;
+pub use menu_button::{MenuButton, MenuButtonError};
+
+pub mod model_button;
+pub use model_button::{ModelButton, ModelButtonError, ModelButtonRole, ModelButtonValue};
+
+pub mod notebook;
+pub use notebook::{
+    Notebook, NotebookActionAllocation, NotebookAllocationReport, NotebookBodySnapshot,
+    NotebookChange, NotebookChangeKind, NotebookCreateWindowRequest, NotebookError,
+    NotebookGeometry, NotebookLayoutCapture, NotebookMeasureQuery, NotebookPageAllocation,
+    NotebookPageId, NotebookPageSnapshot, NotebookPointerOutcome, NotebookSlot, NotebookSnapshot,
+    NotebookTabAllocation, NotebookTabDrag, NotebookTabLabel, NotebookTabPosition, WeakNotebook,
+};
+pub use notebook::{
+    NotebookAction, NotebookClass, NotebookPageEvent, NotebookPageEventKind, NotebookProperty,
+    NotebookPropertyChange, NotebookPropertyValue, NotebookSwitchRequest,
+};
+pub use notebook::NotebookScrollAllocation;
+pub use notebook::{NotebookArrow, NotebookGadgetBox, NotebookGadgetBoxes};
+
+pub mod progress_bar;
+pub use progress_bar::{
+    DEFAULT_PROGRESS_BAR_PULSE_STEP, PROGRESS_BAR_ACTIVITY_BLOCKS,
+    PROGRESS_BAR_LEGACY_HORIZONTAL_HEIGHT, PROGRESS_BAR_LEGACY_HORIZONTAL_WIDTH,
+    PROGRESS_BAR_LEGACY_VERTICAL_HEIGHT, PROGRESS_BAR_LEGACY_VERTICAL_WIDTH,
+    PROGRESS_BAR_PULSE_TIMEOUT_INTERVALS, PROGRESS_BAR_TRACKER_DURATION_NS, ProgressBar,
+    ProgressBarActivity, ProgressBarActivityDirection, ProgressBarClassError, ProgressBarEllipsize,
+    ProgressBarError, ProgressBarGeometry, ProgressBarLayoutMetrics, ProgressBarProperty,
+    ProgressBarSnapshot, ProgressBarStyleFlags, WeakProgressBar,
+};
+
+pub mod recent;
+pub use recent::RecentContentTypeQuery;
+pub use recent::{
+    RecentApplicationDefaults, RecentChooser, RecentChooserChange, RecentChooserClass,
+    RecentChooserDialog, RecentChooserMenu, RecentChooserProperty, RecentChooserRow,
+    RecentChooserSettings, RecentChooserValue, RecentChooserWidget, RecentControlError,
+    RecentManager, RecentManagerChange, RecentMenuRow, RecentSelectionChange, RecentSortFunc,
+    RecentSortType, WeakRecentChooser, WeakRecentManager,
+};
+pub use recent::{
+    RecentEnvironment, RecentManagerClass, RecentManagerClassFuture, RecentStorage,
+    RecentStorageError, RecentStorageFuture, RecentStorageOperation, RecentStorageOutcome,
+};
+pub use recent::RecentAction;
+
+pub mod scale;
+pub use scale::{
+    DEFAULT_SCALE_DIGITS, MAX_SCALE_DIGITS, SCALE_MARK_SEPARATION, SCALE_NO_ROUNDING,
+    SCALE_PAGE_MULTIPLIER, SCALE_RANGE_CONSTRUCTOR_MAX_DIGITS, Scale, ScaleChangeKind, ScaleError,
+    ScaleGeometry, ScaleLayoutInput, ScaleLayoutMetrics, ScaleLayoutOffsets, ScaleMark,
+    ScaleMarkGeometry, ScaleMarkId, ScaleMarkMetrics, ScaleMarkSide, ScalePosition,
+    ScalePresentationSnapshot, ScaleSize, ScaleSnapshot, WeakScale,
+};
+pub use scale::{ScaleClass, ScaleProperty, ScalePropertyNotification, ScalePropertyValue};
+
+pub mod scale_button;
+pub use scale_button::{
+    ScaleButton, ScaleButtonClass, ScaleButtonError, ScaleButtonIconRequest, ScaleButtonIcons,
+    ScaleButtonImageIcons, VolumeButton,
+};
+
+pub mod scale_input;
+pub use scale_input::{
+    SCALE_INPUT_MARK_APPROACH_LENGTH, SCALE_INPUT_MARK_SNAP_LENGTH, ScaleInputAdapter,
+    ScaleInputApplicationKind, ScaleInputError, ScaleInputKey, ScaleInputOutcome,
+    ScaleTroughAction,
+};
+
+pub mod search_bar;
+pub use search_bar::{
+    SEARCH_BAR_TEMPLATE_INSET, SearchBar, SearchBarButtonRequest, SearchBarChange,
+    SearchBarChangeKind, SearchBarError, SearchBarGeometry, SearchBarLayoutCapture,
+    SearchBarLayoutRequests, SearchBarMeasurement, SearchBarProperty,
+    SearchBarPropertyNotification, WeakSearchBar,
+};
+
+pub mod search_entry;
+pub use search_entry::{
+    SEARCH_ENTRY_DELAY_NS, SearchEntry, SearchEntryActionKind, SearchEntryChangeReason,
+    SearchEntryDeadline, SearchEntryError, SearchEventForwarder, WeakSearchEntry,
+};
+
+pub mod shortcuts_window;
+pub use shortcuts_window::{
+    ShortcutsWindow, ShortcutsWindowClass, ShortcutsWindowError, ShortcutsWindowNotification,
+    ShortcutsWindowProperty, WeakShortcutsWindow,
+};
+
+pub mod spin_button;
+pub use spin_button::{
+    MAX_SPIN_BUTTON_DIGITS, SPIN_BUTTON_EPSILON, SPIN_BUTTON_NEGATIVE_ZERO_CAPACITY,
+    SPIN_BUTTON_PAGE_MULTIPLIER, SpinButton, SpinButtonChangeKind, SpinButtonError,
+    SpinButtonInput, SpinButtonInputQuery, SpinButtonOutput, SpinButtonOutputQuery,
+    SpinButtonSnapshot, SpinButtonUpdatePolicy, SpinType, WeakSpinButton,
+};
+pub use spin_button::SpinButtonNumericLocale;
+
+pub mod spinner;
+pub use spinner::{
+    DEFAULT_SPINNER_ICON_SIZE, DEFAULT_SPINNER_PERIOD_NS, SPINNER_INSET_FRACTION,
+    SPINNER_SPOKE_COUNT, SPINNER_SPOKE_WIDTH, Spinner, SpinnerAnimationId, SpinnerChangeKind,
+    SpinnerClassError, SpinnerError, SpinnerGeometry, SpinnerInsets, SpinnerLayoutMetrics,
+    SpinnerPrimitive, SpinnerSnapshot, WeakSpinner,
+};
+
+pub mod stack;
+pub use stack::{
+    DEFAULT_STACK_CHILD_EXTENT, DEFAULT_STACK_DURATION_MS, STACK_APPEND_POSITION,
+    STACK_NANOSECONDS_PER_MILLISECOND, STACK_TRANSITION_TYPES, Stack, StackAnimationSnapshot,
+    StackChangeKind, StackChildId, StackChildProperty, StackChildPropertyNotification,
+    StackChildPropertyValue, StackChildRequest, StackChildSize, StackChildSnapshot,
+    StackComposition, StackCompositionError, StackCompositionReport, StackError, StackGeometry,
+    StackLayoutError, StackPageAllocation, StackPageRaster, StackPageRole, StackPageSurface,
+    StackProperty, StackPropertyNotification, StackPropertyValue, StackSnapshot,
+    StackSurfaceOrigin, StackTransitionGeometry, StackTransitionType, StackTranslation, WeakStack,
+};
+
+pub mod stack_sidebar;
+pub use stack_sidebar::{StackSidebar, StackSidebarError};
+
+pub mod stack_switcher;
+pub use stack_switcher::{
+    DEFAULT_STACK_SWITCHER_ICON_SIZE, StackSwitcher, StackSwitcherError, StackSwitcherProperty,
+    StackSwitcherPropertyNotification, WeakStackSwitcher,
+};
+
+pub mod statusbar;
+pub use statusbar::{
+    Statusbar, StatusbarClass, StatusbarError, StatusbarMessage, StatusbarText, WeakStatusbar,
+};
+
+pub mod switch;
+pub use switch::{
+    SWITCH_ANIMATION_DURATION_NS, Switch, SwitchChange, SwitchChangeKind, SwitchError,
+    SwitchRequestId, SwitchSnapshot, SwitchStateRequest, WeakSwitch,
+};
+
+pub mod tool_item;
+pub use tool_item::{
+    MenuToolButton, RadioToolButton, SeparatorToolItem, ToggleToolButton, ToolButton,
+    ToolButtonProperty, ToolButtonValue, ToolDragTarget, ToolEnvironment, ToolError, ToolItem,
+    ToolItemClass, ToolItemGroup, ToolItemKind, ToolPalette, ToolPaletteDragItem,
+    ToolPaletteDragTargets, Toolbar, ToolbarClass, ToolbarFontMetrics, ToolbarStyle, WeakToolItem,
+};
+pub use tool_item::{ToolbarItemPlacement, ToolbarProperty, ToolbarPropertyValue};
+
+pub mod xembed;
+pub use xembed::{
+    Plug, PlugClass, PlugPropertyValue, Socket, SocketClass, WeakPlug, WeakSocket, XEmbedError,
+    XEmbedErrorKind, XEmbedPlugWindow, XEmbedSocketWindow,
+};
+
+pub mod size_group;
+pub use size_group::{
+    SizeGroup, SizeGroupChangeKind, SizeGroupError, SizeGroupId, SizeGroupMeasureQuery,
+    SizeGroupMeasurement, SizeGroupMode, SizeGroupPeer, SizeGroupPeers, SizeGroupProperties,
+    SizeGroupProperty, SizeGroupPropertyNotification, SizeGroupPropertyValue, SizeGroupRegistry,
+    SizeGroupRequest, SizeGroupWidgetId, WeakSizeGroup, WeakSizeGroupRegistry,
+};
+
+pub mod local_time;
+
+pub mod gdk_gl;
+
+pub mod printing;
+pub use printing::{
+    PageSetupUnixDialog, PrintCapabilities, PrintUnixDialog, UnixPrinter,
+    PrintAction, PrintBackend, PrintContext, PrintCoordinateUnit, PrintError, PrintFuture,
+    PrintOperation, PrintOperationClass, PrintOperationPreview, PrintOperationPreviewClass,
+    PrintPreviewPage, PrintPreviewPageSizeEvent, PrintPreviewReadyEvent, PrintPreviewRender,
+    PrintProperties, PrintResult, PrintStatus, WeakPrintOperationPreview,
+};
+
+pub mod print_settings;
+
+pub mod accessibility;
+pub use accessibility::{
+    AccessiblePlugIdFunction, AccessibleSocketEmbedFunction, PlugAccessible, SocketAccessible,
+};
+pub use accessibility::{
+    AccessibleActiveDescendantChange, AccessibleChildChange, AccessibleChildChangeKind,
+    AccessibleRole, AccessibleSelectedChange, AccessibleType, ContainerAccessible,
+    FlowBoxAccessible,
+};
+pub use accessibility::{CellAccessibleClass, CellAccessibleType};
+pub use accessibility::{CellAccessibleNode, CellAccessibleParentChange, ContainerCellAccessible};
+pub use accessibility::{
+    AccessibleParentChange, NotebookPageAccessible, NotebookPageAccessibleState,
+    ToplevelAccessible, ToplevelAccessibleChildChange, ToplevelAccessibleChildKind, WeakAccessible,
+};
+
+pub mod audio_channel_map;
+pub use audio_channel_map::{
+    AUDIO_CHANNEL_MAP_DRIVER_SPECIFIC, AUDIO_CHANNEL_MAP_PHASE_INVERSE,
+    AUDIO_CHANNEL_MAP_POSITION_MASK, AudioChannelMap, AudioChannelMapCatalog, AudioChannelMapError,
+    AudioChannelMapKind, AudioChannelMapPosition, AudioChannelMapStandardPosition,
+    MAX_AUDIO_CHANNEL_MAP_CHANNELS, MAX_AUDIO_CHANNEL_MAP_TLV_BYTES, MAX_AUDIO_CHANNEL_MAPS,
+};
+
+pub mod audio_process;
+pub use audio_process::{
+    MAX_PCM_MIX_STREAMS, MAX_PCM_RAMP_FRAMES, MAX_PCM_ROUTING_GAIN, PcmMixInput,
+    PcmMixOutputPolicy, PcmMixPlanReplacementError, PcmMixSourcePlan, PcmMixer, PcmMixingError,
+    PcmMixingPlan, PcmProcessingError, PcmProcessingPlan, PcmRampProcessor, PcmRampRetargetError,
+    PcmRampSnapshot, PcmRampTransactionError, PcmRingMixError, PcmRingMixProgress,
+    PcmRingMixSourceProgress, PcmRingMixStep, PcmRingMixUnderrun, PcmRingMixer,
+    PcmRingMixerCreateError, PcmRingMixerParts, PcmRoutingMatrix,
+};
+
+pub mod audio_stream;
+pub use audio_stream::{
+    MAX_PCM_FRAME_POOL_BLOCKS, MAX_PCM_STREAM_CHANNELS, PcmConsumer, PcmConsumerReadiness,
+    PcmConsumerStats, PcmFrameLease, PcmFramePool, PcmFramePoolError, PcmProducer,
+    PcmProducerStats, PcmRead, PcmStreamError, PcmUnderflow, pcm_stream,
+};
+
+pub mod audio_resample;
+pub use audio_resample::{
+    MAX_PCM_RESAMPLE_PHASES, MAX_PCM_RESAMPLE_RATIO, PCM_RESAMPLE_FILTER_TAPS, PcmResampleBlocked,
+    PcmResampleConfig, PcmResampleError, PcmResampleFilterInfo, PcmResampleOutput,
+    PcmResamplePhase, PcmResampleProgress, PcmResampleRateChange, PcmResampleState, PcmResampler,
+};
+
+pub mod audio_device;
+pub use audio_device::{
+    AUDIO_CONTROL_CARD_ID_BYTES, AUDIO_CONTROL_ENUMERATED_NAME_BYTES,
+    AUDIO_CONTROL_EVENT_PAYLOAD_BYTES, AUDIO_CONTROL_EVENT_RECORD_BYTES,
+    AUDIO_CONTROL_ID_NAME_BYTES, AudioControlChannelMap, AudioControlCharacterNode,
+    AudioControlCurrentChannelMap, AudioControlDevice, AudioControlEldObservation,
+    AudioControlEnumeratedItem, AudioControlEvent, AudioControlEventChanges, AudioControlEventRead,
+    AudioControlEventSource, AudioControlId, AudioControlInfo, AudioControlIntegerRange,
+    AudioControlInterface, AudioControlJackObservation, AudioControlLockAction, AudioControlNode,
+    AudioControlOpenMode, AudioControlPcmAssociation, AudioControlPcmEndpointId,
+    AudioControlPcmEndpointInfo, AudioControlPcmProbe, AudioControlProtocol, AudioControlType,
+    AudioControlValues, AudioDeviceCard, AudioDeviceError, MAX_AUDIO_CONTROL_CARD_INDEX,
+    MAX_AUDIO_CONTROL_EVENTS, MAX_AUDIO_CONTROL_VALUES, MAX_AUDIO_ELD_BYTES,
+};
+pub use audio_device::{
+    AUDIO_CONTROL_DB_GAIN_MUTE, AudioControlDbFiniteRange, AudioControlDbFormat,
+    AudioControlDbGain, AudioControlDbMetadata, AudioControlDbRounding, AudioControlTlv,
+    MAX_AUDIO_CONTROL_TLV_BYTES,
+};
+
+pub mod audio_device_worker;
+pub use audio_device_worker::{
+    AudioDeviceFuture, AudioDeviceRejection, AudioDeviceReply, AudioDeviceRequest,
+    AudioDeviceSubmissionError, AudioDeviceWorker, AudioDeviceWorkerError,
+    MAX_AUDIO_DEVICE_REQUESTS, WeakAudioDeviceWorker,
+};
+
+pub mod audio_direct;
+pub use audio_direct::{
+    AudioBackendCommitError, AudioBackendDirectPreparationError, AudioBackendFault,
+    AudioBackendGainPolicy, AudioBackendHealth, AudioBackendKind, AudioBackendMigrationEndpoint,
+    AudioBackendMigrationError, AudioBackendMigrationFailure, AudioBackendMigrationFuture,
+    AudioBackendMigrationMapping, AudioBackendMigrationOptions, AudioBackendResource,
+    AudioBackendRevision, AudioBackendRouteConsent, AudioBackendSwitchboard,
+    DEFAULT_DIRECT_AUDIO_ACTIVITY_MAX_AGE, DirectAudioControlSelector, DirectAudioControls,
+    DirectAudioError, DirectAudioFuture, DirectAudioMapPolicy, DirectAudioModeAvailability,
+    DirectAudioModeCandidate, DirectAudioModeCatalog, DirectAudioModeObservation,
+    DirectAudioModeSelection, DirectAudioOpenRequest, DirectAudioOwnership, DirectAudioPcmResult,
+    DirectAudioPumpReplacementControls, DirectAudioPumpReplacementError, DirectAudioPumpStep,
+    DirectAudioRecovery, DirectAudioRegistry, DirectAudioRouteBinding,
+    DirectAudioRouteConfiguration, DirectAudioRouteEvidence, DirectAudioRouteRequirement,
+    DirectAudioSamplePolicy, DirectAudioServicePump, DirectAudioServicePumpParts,
+    DirectAudioSession, DirectAudioSnapshot, DirectAudioWrite, PreparedAudioBackend,
+    dispatch_audio_on_context, linear_gain_to_pulse, pulse_to_linear_gain,
+};
+
+pub mod audio_inventory;
+pub use audio_inventory::{
+    AudioActivityConflict, AudioActivityPolicy, AudioActivityScope, AudioCardActivity,
+    AudioCardActivityFuture, AudioCardActivityProbe, AudioEndpointActivity,
+    AudioIdentityPersistence, AudioInventory, AudioInventoryAdmission, AudioInventoryCard,
+    AudioInventoryCardToken, AudioInventoryChange, AudioInventoryEndpoint,
+    AudioInventoryEndpointToken, AudioInventoryError, AudioInventoryEvent,
+    AudioInventoryKernelAction, AudioInventoryKernelEvent, AudioInventoryMonitor,
+    AudioInventoryScanIssue, AudioInventorySnapshot, AudioNodeMetadata, AudioOwnedSubstream,
+    AudioPhysicalIdentity, AudioSubstreamActivity, AudioSubstreamActivityState,
+    MAX_AUDIO_ACTIVITY_BYTES, MAX_AUDIO_ACTIVITY_SUBSTREAMS,
+};
+
+pub mod audio_pcm;
+pub use audio_pcm::{
+    AUDIO_PCM_ACCESS_RW_INTERLEAVED, AUDIO_PCM_ACCESS_RW_NONINTERLEAVED, AUDIO_PCM_INTERVAL_EMPTY,
+    AUDIO_PCM_INTERVAL_INTEGER, AUDIO_PCM_INTERVAL_OPEN_MAXIMUM, AUDIO_PCM_INTERVAL_OPEN_MINIMUM,
+    AUDIO_PCM_NATIVE_MASK_BITS, AUDIO_PCM_NATIVE_MASK_WORDS, AUDIO_PCM_PACKED24_SAMPLE_BYTES,
+    AUDIO_PCM_POINTER_UNION_WORDS, AUDIO_PCM_SOFTWARE_RESERVED_BYTES, AUDIO_PCM_SUBFORMAT_STANDARD,
+    AudioPcmAcceptedConfig, AudioPcmAccess, AudioPcmAudioTimestamp, AudioPcmAudioTimestampType,
+    AudioPcmCapabilities, AudioPcmChannelLayoutRecord, AudioPcmChannelMapWriteError,
+    AudioPcmCharacterNode, AudioPcmDelayOutcome, AudioPcmDelayUnavailable, AudioPcmDevice,
+    AudioPcmDirection, AudioPcmDrainOutcome, AudioPcmEndpoint, AudioPcmError, AudioPcmFormat,
+    AudioPcmHardwareParameters, AudioPcmInfo, AudioPcmIntervalParameter, AudioPcmMaskParameter,
+    AudioPcmNativeInterval, AudioPcmNativeMask, AudioPcmPauseOutcome, AudioPcmPointerMoveKind,
+    AudioPcmPointerQuery, AudioPcmPointerSnapshot, AudioPcmProtocol, AudioPcmRateRatio,
+    AudioPcmRawTimestamp, AudioPcmRealtimeTimestamp, AudioPcmRefineRequest, AudioPcmRequest,
+    AudioPcmResumeOutcome, AudioPcmSoftwareParameters, AudioPcmSoftwareThresholds, AudioPcmState,
+    AudioPcmStatus, AudioPcmStream, AudioPcmSystemTimestamp, AudioPcmThreshold,
+    AudioPcmTimestampClock, AudioPcmTimestampOutcome, AudioPcmTimestampRequest,
+    AudioPcmTimestampSnapshot, AudioPcmTimestampUnavailable, AudioPcmTransfer,
+    MAX_AUDIO_PCM_CARD_INDEX, MAX_AUDIO_PCM_DEVICE_INDEX, MAX_AUDIO_PCM_RATE,
+    MIN_AUDIO_PCM_PERIODS,
+};
+pub use audio_pcm::AUDIO_PCM_ACCESS_MMAP_INTERLEAVED;
+
+pub mod audio_pcm_worker;
+pub use audio_pcm_worker::{
+    AudioPcmFuture, AudioPcmRejection, AudioPcmStreamingCancellation, AudioPcmStreamingCompletion,
+    AudioPcmStreamingFailure, AudioPcmStreamingFuture, AudioPcmStreamingProgress,
+    AudioPcmStreamingTermination, AudioPcmSubmissionError, AudioPcmWorker,
+    AudioPcmWorkerCompletionError, AudioPcmWorkerCompletionFuture, AudioPcmWorkerCreateError,
+    AudioPcmWorkerDeviceFactoryError, AudioPcmWorkerDevices, AudioPcmWorkerError,
+    AudioPcmWorkerJoinError, AudioPcmWorkerReply, AudioPcmWorkerRequest, AudioPcmWorkerState,
+    AudioPcmWorkerStatus, MAX_AUDIO_PCM_REQUESTS, WeakAudioPcmWorker,
+};
+pub use audio_pcm_worker::{
+    AudioPcmBridgeCancellation, AudioPcmBridgeCaptureEnd, AudioPcmBridgeCompletion,
+    AudioPcmBridgeCreateError, AudioPcmBridgeCreateReason, AudioPcmBridgeEndpoint,
+    AudioPcmBridgeFailure, AudioPcmBridgeFailureCause, AudioPcmBridgeFuture,
+    AudioPcmBridgeProcessingPlanError, AudioPcmBridgeProcessingPlanReason, AudioPcmBridgeProgress,
+    AudioPcmBridgeRampEnableError, AudioPcmBridgeRecovery, AudioPcmBridgeResampleEnableError,
+    AudioPcmBridgeResampleEnableReason, AudioPcmBridgeResampleRecovery, AudioPcmBridgeStop,
+    AudioPcmBridgeStorage, AudioPcmWorkerClosedError, AudioPcmWorkerClosedFuture,
+    PcmNotifiedConsumer, PcmNotifiedProducer, pcm_notified_stream,
+};
+pub use audio_pcm_worker::{
+    AudioPcmMixAlignment, AudioPcmMixOwnedInput, AudioPcmMixPlaybackCancellation,
+    AudioPcmMixPlaybackCreateError, AudioPcmMixPlaybackCreateReason, AudioPcmMixPlaybackError,
+    AudioPcmMixPlaybackFault, AudioPcmMixPlaybackFuture, AudioPcmMixPlaybackNative,
+    AudioPcmMixPlaybackOutcome, AudioPcmMixResampleReason, AudioPcmMixResampleTail,
+    AudioPcmMixResampledCreateError, AudioPcmMixResampledSource, AudioPcmMixResamplingRecovery,
+    AudioPcmRingPlayback, AudioPcmRingPlaybackBlock, AudioPcmRingPlaybackCause,
+    AudioPcmRingPlaybackContinueError, AudioPcmRingPlaybackControl,
+    AudioPcmRingPlaybackCreateError, AudioPcmRingPlaybackCreateReason, AudioPcmRingPlaybackError,
+    AudioPcmRingPlaybackEvent, AudioPcmRingPlaybackNext, AudioPcmRingPlaybackNotifiedCreateError,
+    AudioPcmRingPlaybackNotifiedCreateReason, AudioPcmRingPlaybackPlanError,
+    AudioPcmRingPlaybackRecovery,
+};
+pub use audio_pcm_worker::{
+    AudioPcmMixerBridge, AudioPcmMixerBridgeBindError, AudioPcmMixerBridgeBinding,
+    AudioPcmMixerBridgeError, AudioPcmMixerBridgeFault, AudioPcmMixerBridgeOutcome,
+};
+
+pub mod audio_policy;
+pub use audio_policy::{
+    AudioPolicyChannel, AudioPolicyDocument, AudioPolicyError, AudioPolicyIdentityConsent,
+    AudioPolicyRecord,
+};
+
+pub mod audio_realtime;
+pub use audio_realtime::{
+    AudioRealtimeConfiguration, AudioRealtimeControlError, AudioRealtimeCounters,
+    AudioRealtimeCreateError, AudioRealtimeCreateReason, AudioRealtimeFault, AudioRealtimeParts,
+    AudioRealtimePhase, AudioRealtimeStep, AudioRealtimeStepKind, AudioRealtimeStream,
+    AudioRealtimeTransport,
+};
+
+pub mod audio_receiver;
+pub use audio_receiver::{
+    AudioEld, AudioEldDescriptor, AudioReceiverConnection, AudioReceiverError, AudioReceiverFormat,
+    AudioReceiverObservation, MAX_AUDIO_ELD_MONITOR_NAME, MAX_AUDIO_RECEIVER_CHANNELS,
+};
+
+pub mod audio_route_executor;
+pub use audio_route_executor::{
+    AudioRouteExecutor, AudioRouteExecutorAdmissionError, AudioRouteExecutorError,
+    AudioRouteExecutorInputs, AudioRouteExecutorProgress, AudioRouteExecutorRecovery,
+    AudioRouteExecutorResources, AudioRoutePcmFactory,
+};
+
+pub mod audio_route_plan;
+pub use audio_route_plan::{
+    AudioRouteChannelMapRequirement, AudioRouteMixerRecipe, AudioRoutePlan,
+    AudioRoutePlanAbandonment, AudioRoutePlanAction, AudioRoutePlanCompletionRejection,
+    AudioRoutePlanError, AudioRoutePlanOutcome, AudioRoutePlanSpecification, AudioRoutePlanStage,
+    AudioRoutePlanState, AudioRoutePlanStopReason, AudioRouteSourceRelease,
+    AudioRouteTargetPreparation,
+};
+
+pub mod audio_service;
+pub use audio_service::{
+    AudioService, AudioServiceBackend, AudioServiceClient, AudioServiceConfig, AudioServiceError,
+    AudioServiceFormat, AudioServiceFuture, AudioServiceMixReport, AudioServiceMixer,
+    AudioServiceReply, AudioServiceRequest, AudioServiceStatus, AudioServiceStreamHandle,
+};
+
+pub mod audio_session;
+pub use audio_session::{
+    AudioSession, AudioSessionConfiguration, AudioSessionError, AudioSessionFuture,
+    AudioSessionPcmFailure, AudioSessionPcmFuture, AudioSessionProposal,
+    AudioSessionRecoveryFuture, AudioSessionRecoveryOutcome, AudioSessionRecoveryPolicy,
+    AudioSessionRecoveryStage, AudioSessionRecoveryWouldBlock,
+};
+
+pub mod pulse_audio;
+pub use pulse_audio::PulseSubscription;
+pub use pulse_audio::{
+    MAX_PACTL_VOLUME_CHANNELS, MAX_PULSE_CHANNELS, MAX_PULSE_COMMAND_STDERR_BYTES,
+    MAX_PULSE_COMMAND_STDOUT_BYTES, MAX_PULSE_ENDPOINTS, MAX_PULSE_EVENT_BUFFER_BYTES,
+    MAX_PULSE_PORTS, MAX_PULSE_SUBSCRIPTION_EVENTS, MAX_PULSE_TEXT_BYTES, MAX_PULSE_VOLUME_PERCENT,
+    MAX_PULSE_WORKER_REQUESTS, PROCESS_NO_EXIT_CODE, PULSE_COMMAND_TIMEOUT_MILLIS,
+    PULSE_NORMAL_VOLUME, PulseApplicationStream, PulseApplicationStreamId, PulseAudioAdapter,
+    PulseAvailability, PulseCard, PulseChannel, PulseCommandOutput, PulseCommandRunner,
+    PulseEndpoint, PulseEndpointCommand, PulseEndpointDirection, PulseEndpointId, PulseError,
+    PulseEvent, PulseEventFacility, PulseEventKind, PulseFuture, PulsePort, PulsePortPolicy,
+    PulseProcessStop, PulseProfile, PulseSelection, PulseServerIdentity, PulseServerSession,
+    PulseSink, PulseSnapshot, PulseSoftwareMute, PulseSubscriptionStatus, PulseVolumePercent,
+    PulseWorkerState, PulseWorkerStatus, SystemPactlRunner,
+};
+
+#[cfg(unix)]
+pub mod pulse_native;
+#[cfg(unix)]
+pub use pulse_native::{
+    PULSE_NATIVE_PROTOCOL_VERSION, PulseNativeBufferAttributes, PulseNativeChange,
+    PulseNativeConnection, PulseNativeCookie, PulseNativeDirection, PulseNativeError,
+    PulseNativeEvent, PulseNativePendingPlayback, PulseNativePendingRequest,
+    PulseNativePlaybackRejection, PulseNativePumpReport, PulseNativeQuery, PulseNativeRetired,
+    PulseNativeSampleFormat, PulseNativeSampleSpec, PulseNativeState, PulseNativeStream,
+    PulseNativeStreamConfig, PulseNativeStreamControl, PulseNativeStreamNotice,
+    PulseNativeStreamState, PulseNativeTagReader, PulseNativeValue,
+};
+
+pub mod native_mixer;
+pub use native_mixer::{
+    NativeMixer, NativeMixerApplyReport, NativeMixerBinding, NativeMixerChannelState,
+    NativeMixerControlCommit, NativeMixerControlRole, NativeMixerError, NativeMixerFailure,
+    NativeMixerFuture, NativeMixerGain, NativeMixerMuteCapability, NativeMixerMuteObservation,
+    NativeMixerMuteScope, NativeMixerSnapshot, NativeMixerUpdate, NativeMixerVolumeObservation,
+};
+
+pub mod native_routes;
+pub use native_routes::{
+    NativeRouteBinding, NativeRouteChoice, NativeRouteError, NativeRouteFailure, NativeRouteFuture,
+    NativeRouteObservation, NativeRouteSelection, NativeRoutes,
+};
+pub use font_chooser::{
+    FontButton, FontButtonClass, FontButtonProperty, FontButtonValue, FontChooser,
+    FontChooserBodyError, FontChooserClass, FontChooserDialog, FontChooserError, FontChooserLevel,
+    FontChooserProperty, FontChooserTweakAction, FontChooserValue, FontChooserWidget, FontFace,
+    FontFamily, FontMap, FontPreviewPolicy, FontSelection, FontSelectionDialog, WeakFontButton,
+    WeakFontChooser,
+};
+pub use popover::{PopoverMenu, PopoverMenuChange, PopoverMenuError, PopoverMenuValue};
+
+pub use audio::{
+    AudioBackend, AudioCard, AudioCardId, AudioChange, AudioCommand, AudioController, MixerError,
+    AudioFuture, AudioOutcome, AudioSelection, AudioSnapshot, ChannelControl, ChannelPosition,
+    HDA_SURROUND_51_CHANNELS, HDA_SURROUND_71_CHANNELS, MAX_PCM_FRAMES, SoundMode, VirtualMixer,
+    Volume, WeakAudioController,
+};
+
+#[cfg(target_os = "linux")]
+mod linux_poll;
+
+pub mod dialog_buttons;
+pub use dialog_buttons::{DialogButtons, DialogButtonsError, DialogButtonsKey, WeakDialogButtons};
+pub mod magnifier;
+pub use magnifier::{Magnifier, MagnifierError};
+pub use accelerator::{
+    ShortcutLabel, ShortcutLabelError, ShortcutLabelPart, ShortcutLabelRole, ShortcutsShortcut,
+    ShortcutsShortcutValue, ShortcutDirection, ShortcutType, ShortcutsGroup, ShortcutsGroupValue,
+    ShortcutsSection, ShortcutsSectionValue, ShortcutsSectionPageRequest, WeakShortcutsSection,
+};
+pub use cell_renderer::{CellRendererSpin, CellRendererSpinner, CellSpinnerSnapshot};
+pub use widget_paint::WidgetPaintBatch;
+
+#[cfg(test)]
+mod restored_widgets;

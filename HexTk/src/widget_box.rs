@@ -763,6 +763,14 @@ impl WidgetBox {
         Self::with_widget_policy(widget, orientation, spacing, true)
     }
 
+    // Composite layout retains parent services without GtkBox child-property notices.
+    pub(crate) fn with_internal_widget(
+        widget: WidgetState,
+        orientation: BoxOrientation,
+        spacing: i16,
+    ) -> Self {
+        Self::with_widget_policy(widget, orientation, spacing, false)
+    }
 
     fn with_widget_policy(
         widget: WidgetState,
@@ -1989,6 +1997,15 @@ impl WidgetBoxLayoutCapture {
         measure_box(&snapshot, requests, outer_padding)
     }
 
+    pub(crate) fn preview_allocation(
+        &self,
+        requests: &[WidgetBoxChildRequest],
+        rectangle: PixelRect,
+        outer_padding: u32,
+        baseline: Option<i32>,
+    ) -> Result<WidgetBoxAllocation, WidgetBoxError> {
+        allocate_box(&self.snapshot, requests, rectangle, outer_padding, baseline)
+    }
 
     pub fn measure(
         &self,

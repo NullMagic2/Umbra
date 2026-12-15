@@ -31,8 +31,10 @@ EOF
     esac
 done
 
-# Keep compiler output on native Linux storage for external NTFS/FUSE checkouts.
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/umbra-code-editor/cargo-target}"
+# Use the same target directory as a direct Cargo invocation.
+CARGO_TARGET_DIR="$(cargo metadata --no-deps --locked --format-version 1 |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+export CARGO_TARGET_DIR
 
 if (( SKIP_TESTS == 0 )); then
     printf '[1/3] Running tests...\n'

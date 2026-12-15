@@ -6,12 +6,12 @@
 //! Provenance: GTK3.24.52 deprecated/gtkmisc.c and gtkarrow.c, LGPL-2.0-or-later.
 
 use crate::color::ProfiledColor;
-use crate::widget_layout::FrameShadowType;
 use crate::geometry::GdkRectangle;
 use crate::signal::{HandlerId, Signal};
 use crate::vector_path::{FlattenOptions, PathBuilder, PathCommand, PathFillRule, PathPoint};
 use crate::vector_render::VectorFill;
 use crate::widget::{WidgetClass, WidgetClassError, WidgetState};
+use crate::widget_layout::FrameShadowType;
 use crate::widget_layout::{WidgetAxisSize, WidgetLayoutDirection};
 use crate::widget_object::WidgetObject;
 use std::cell::Cell;
@@ -123,6 +123,32 @@ impl MiscClass {
 }
 
 impl WidgetClass for MiscClass {
+    fn draw_checked(&self, draw: &crate::widget::WidgetDraw) -> Result<bool, WidgetClassError> {
+        let Some(inner) = self.0.upgrade().filter(|i| i.arrow.get().is_some()) else {
+            return Ok(false);
+        };
+        let arrow = Arrow { misc: Misc(inner) };
+        let style = draw
+            .widget
+            .get_style_context()
+            .map_err(|e| WidgetClassError::Style(Box::new(e)))?
+            .capture()
+            .map_err(|e| WidgetClassError::Drawing(Box::new(e)))?;
+        if let Some(fill) = arrow
+            .paint(
+                draw.widget.allocation(),
+                style.computed().color,
+                FlattenOptions::default(),
+            )
+            .map_err(|e| WidgetClassError::Drawing(Box::new(e)))?
+        {
+            draw.context
+                .paint_vector_fills(&[fill.unclipped()])
+                .map_err(|e| WidgetClassError::Drawing(Box::new(e)))?;
+        }
+        Ok(false)
+    }
+
     fn get_preferred_width(&self, _widget: &WidgetState) -> WidgetAxisSize {
         self.measure(true)
     }

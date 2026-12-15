@@ -1330,6 +1330,9 @@ impl RangeModel {
         self.inner.value_changed.disconnect(id)
     }
 
+    pub(crate) fn bind_stop_source(&self, source: Rc<dyn RangeStopSource>) {
+        self.inner.stop_source.replace(Some(source));
+    }
 
     pub fn set_class(&self, class: Option<Rc<dyn RangeClass>>) {
         self.inner.geometry.borrow_mut().take();

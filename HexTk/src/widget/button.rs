@@ -3227,6 +3227,7 @@ struct ButtonLayout {
     managed: bool,
     style: crate::css::CssComputedStyle,
     menu_item: Option<crate::menu::MenuItemLayoutCapture>,
+    model: Option<crate::model_button::ModelButtonLayout>,
     check: Option<crate::check_button::CheckButtonLayout>,
     position: ButtonImagePosition,
     spacing: u32,
@@ -3260,8 +3261,12 @@ impl Button {
             .as_ref()
             .map(crate::menu::MenuItemLayoutCapture::capture)
             .transpose()?;
-        let check = match (&menu_item, self.widget().check_button_owner()) {
-            (None, Some(owner)) => crate::check_button::CheckButtonLayout::capture(&owner)?,
+        let model = match self.widget().model_button_owner() {
+            Some(owner) => crate::model_button::ModelButtonLayout::capture(&owner)?,
+            None => None,
+        };
+        let check = match (&menu_item, &model, self.widget().check_button_owner()) {
+            (None, None, Some(owner)) => crate::check_button::CheckButtonLayout::capture(&owner)?,
             _ => None,
         };
         Ok(ButtonLayout {
@@ -3271,6 +3276,7 @@ impl Button {
             managed,
             style,
             menu_item,
+            model,
             check,
             position: self.image_position(),
             spacing: self.image_spacing(),
@@ -3397,6 +3403,15 @@ impl ButtonLayout {
                 natural: finish(content.natural)?,
             });
         }
+        if let Some(model) = &self.model {
+            let content = model.measure(axis, inner_size(0), self.child_visible, |size| {
+                self.child_measure(axis, size)
+            })?;
+            return Ok(WidgetAxisSize {
+                minimum: finish(content.minimum)?,
+                natural: finish(content.natural)?,
+            });
+        }
         if let Some(check) = &self.check {
             let content = check.measure(axis, inner_size(0), self.child_visible, |size| {
                 self.child_measure(axis, size)
@@ -3488,6 +3503,14 @@ impl ButtonLayout {
             button.widget().set_allocation_clip(clip)?;
             return Ok(());
         }
+        if let Some(model) = &self.model {
+            let child = self
+                .child
+                .as_ref()
+                .filter(|_| self.child_visible)
+                .map(OwnedWidget::widget_state);
+            return model.allocate(&button.widget(), rectangle, inner, baseline, child.as_ref());
+        }
         if let Some(check) = &self.check {
             let child = self
                 .child
@@ -3496,7 +3519,13 @@ impl ButtonLayout {
                 .map(OwnedWidget::widget_state);
             return check.allocate(button.widget(), rectangle, inner, baseline, child.as_ref());
         }
-        if self.managed {
+        // A custom child such as a selector may explicitly request the full
+        // content width. Ordinary captions continue to use button alignment.
+        let fill_child = self.image.is_none()
+            && !button.inner.alignment_set.get()
+            && button.inner.custom_child.borrow().is_some()
+            && self.child.as_ref().is_some_and(|child| child.widget_state().horizontal_expand());
+        if self.managed || fill_child {
             if let Some(child) = self.child.as_ref().filter(|_| self.child_visible) {
                 child
                     .widget_state()
@@ -3606,6 +3635,8 @@ impl ButtonLayout {
         }
         if let Some(menu_item) = &self.menu_item {
             menu_item.draw(&context, allocation)?;
+        } else if let Some(model) = &self.model {
+            model.draw(&context)?;
         } else if let Some(check) = &self.check {
             check.draw(&context)?;
         } else if let Some(image) = &self.image {

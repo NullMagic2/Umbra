@@ -4,8 +4,8 @@
 //! Architecture: Owned Font data supplies spans, metrics and quadratic/cubic curves; scalar mapping
 //! and exact-font Rust shaping share checked profiled curve preparation with per-glyph overlap
 //! compositing. Clustered positions keep signed font-unit motion; tabs, justification and spacing
-//! keep engine units apart from layout. Font options select glyph grid fitting against measured
-//! alignment zones, whole-pixel metrics and center or subpixel coverage. Bidi stays separate.
+//! keep engine units apart from layout. Font options select device-space glyph
+//! hinting, whole-pixel metrics and center or subpixel coverage. Bidi stays separate.
 
 #![deny(unsafe_code)]
 
@@ -15,7 +15,7 @@ use crate::font_kerning::{FontKerningError, LegacyKerning};
 use crate::scaling::ScaleFactor;
 use crate::vector_path::{
     FlattenOptions, FlattenedPath, PathBounds, PathBuilder, PathCommand, PathCoverageMask,
-    PathError, PathFillRule, PathPoint, PathSnapshot, PathSubpixelOrder,
+    PathError, PathFillRule, PathPoint, PathSubpixelOrder,
 };
 use crate::vector_render::VectorFill;
 use crate::vector_transform::{VectorTransform, VectorTransformError};
@@ -26,13 +26,6 @@ use std::sync::Arc;
 
 pub const TEXT_LAYOUT_UNITS: i32 = 1024;
 const LETTER_SPACING_LIGATURE_TAGS: [[u8; 4]; 4] = [*b"liga", *b"clig", *b"dlig", *b"hlig"];
-// Grid fitting: a tangent is aligned with an axis when its cross motion is at most 1/14 of its run
-// (the autohinter's direction test); nearby candidates of one side merge into one edge.
-const ALIGNED_EDGE_RATIO: f64 = 14.0;
-const EDGE_MERGE_PIXELS: f64 = 1.0 / 16.0;
-const MAX_STEM_EM: f64 = 0.25;
-const HINT_ZONE_FUZZ_EM: f64 = 1.0 / 40.0;
-const SUBPIXEL_STRIPES_PER_PIXEL: f64 = 3.0;
 const X_AXIS: usize = 0;
 const Y_AXIS: usize = 1;
 /// The largest 8-bit channel value, mapping colour bytes to unit channels.
@@ -59,8 +52,8 @@ pub(crate) const HEX_BOX_DIGIT_BOTTOM_PADS: f64 = 2.0;
 /// Family Pango requests for the hex box mini font.
 pub const HEX_BOX_MONOSPACE_FAMILY: &str = "monospace";
 
-/// Glyph antialiasing resolved from font options: Gray uses the scene's area sampling, None
-/// samples pixel centers only and Subpixel filters stripe coverage into each color channel.
+/// Screen text uses grayscale coverage for Gray and Subpixel to keep composition
+/// independent of stripe order. None requests a binary mask.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum GlyphAntialias {
     #[default]
@@ -69,8 +62,7 @@ pub enum GlyphAntialias {
     Subpixel(PathSubpixelOrder),
 }
 
-/// Outline grid fitting: Slight fits vertical positions only (FreeType's light target); Medium
-/// and Full fit both axes, and Full fits a subpixel stripe axis in thirds (the LCD target).
+/// Hinted screen text snaps vertically in device space. All styles keep fractional x.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum GlyphHintStyle {
     #[default]
@@ -80,7 +72,7 @@ pub enum GlyphHintStyle {
     Full,
 }
 
-/// Resolved glyph rasterization. hint_metrics rounds advances, horizontal offsets, glyph origins
+/// Resolved glyph rasterization. hint_metrics rounds advances, horizontal offsets
 /// and line metrics to whole output pixels; the default keeps unhinted fractional outlines.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct GlyphRasterOptions {
@@ -96,30 +88,6 @@ impl GlyphRasterOptions {
             GlyphAntialias::None => PathCoverageMask::Center,
             GlyphAntialias::Subpixel(order) => PathCoverageMask::Subpixel(order),
         }
-    }
-
-    // Grid step per fitted axis [x, y]; the monochrome target hints both axes whenever hinting
-    // is enabled, as FreeType's mono target does.
-    fn grids(self) -> [Option<f64>; 2] {
-        let style = match (self.antialias, self.hint_style) {
-            (_, GlyphHintStyle::None) => return [None, None],
-            (GlyphAntialias::None, _) => GlyphHintStyle::Full,
-            (_, style) => style,
-        };
-        let third = 1.0 / SUBPIXEL_STRIPES_PER_PIXEL;
-        let (x_grid, y_grid) = match (style, self.antialias) {
-            (
-                GlyphHintStyle::Full,
-                GlyphAntialias::Subpixel(PathSubpixelOrder::Rgb | PathSubpixelOrder::Bgr),
-            ) => (third, 1.0),
-            (
-                GlyphHintStyle::Full,
-                GlyphAntialias::Subpixel(PathSubpixelOrder::Vrgb | PathSubpixelOrder::Vbgr),
-            ) => (1.0, third),
-            _ => (1.0, 1.0),
-        };
-        let fits_x = matches!(style, GlyphHintStyle::Medium | GlyphHintStyle::Full);
-        [fits_x.then_some(x_grid), Some(y_grid)]
     }
 }
 
@@ -653,7 +621,7 @@ fn glyph_ink_bounds<'a>(
 }
 
 // Each nonempty glyph (its own font and scale) becomes one NonZero fill with the coverage mask;
-// hinting snaps origins to output pixels and fits outlines in that font's zones.
+// the screen renderer applies hinting after the last transform.
 fn prepare_glyph_fills<'a>(
     placements: impl Iterator<Item = (&'a Font, f64, GlyphId, PathPoint, ProfiledColor)>,
     output_scale: f64,
@@ -667,39 +635,14 @@ fn prepare_glyph_fills<'a>(
         tolerance: options.tolerance.min(GLYPH_FLATNESS),
         ..options
     };
-    let screen_grids = raster.grids();
-    let mut fitting: Option<(*const Font, GlyphGridFitting)> = None;
     let mut fills = Vec::new();
     for (font, font_to_logical, glyph, baseline, color) in placements {
         if font_to_logical == 0.0 {
             continue;
         }
-        let grids = if is_bold(font) && raster.antialias == GlyphAntialias::Gray {
-            [None, None]
-        } else {
-            screen_grids
-        };
-        if grids != [None, None]
-            && fitting
-                .as_ref()
-                .is_none_or(|(known, _)| !std::ptr::eq(*known, font))
-        {
-            fitting = Some((
-                font,
-                GlyphGridFitting {
-                    grids,
-                    zones: font.hint_zones(),
-                    em: f64::from(font.units_per_em()),
-                },
-            ));
-        }
         let unit_scale = font_to_logical * output_scale;
-        let mut origin = [baseline.x() * output_scale, baseline.y() * output_scale];
-        for (axis, grid) in grids.iter().enumerate() {
-            if raster.hint_metrics || grid.is_some() {
-                origin[axis] = origin[axis].round();
-            }
-        }
+        // Keep fractional placement until the final device transform is known.
+        let origin = [baseline.x() * output_scale, baseline.y() * output_scale];
         let pixel_size = unit_scale * f64::from(font.units_per_em());
         let layers = match font.color_glyph(glyph, pixel_size)? {
             Some(ColorGlyph::Bitmap(bitmap)) => {
@@ -713,20 +656,7 @@ fn prepare_glyph_fills<'a>(
             None => vec![(glyph, color)],
         };
         for (glyph, color) in layers {
-            // Fitted or not, outlines of one glyph differ only by their pen position.
-            // Decode, fit and flatten each once per size, then move the finished polygon.
-            let Some(shape) = cached_glyph_shape(
-                font,
-                glyph,
-                unit_scale,
-                options,
-                raster,
-                fitting
-                    .as_ref()
-                    .filter(|_| grids != [None, None])
-                    .map(|(_, fitting)| fitting),
-            )?
-            else {
+            let Some(shape) = cached_glyph_shape(font, glyph, unit_scale, options, raster)? else {
                 continue;
             };
             let path = shape.translated(origin[X_AXIS], origin[Y_AXIS])?;
@@ -741,18 +671,6 @@ fn prepare_glyph_fills<'a>(
         }
     }
     Ok(fills)
-}
-
-// Bold text is drawn the macOS way: outlines keep their designed shape (no grid
-// fitting, which squashes the arches of small bold letters) and stems grow by
-// this many pixels per side in x and y, as antialiasing otherwise thins them.
-const BOLD_DARKEN: [f64; 2] = [0.15, 0.05];
-// Pixels per em up to which bold stems get the whole darkening, and where it ends.
-const BOLD_DARKEN_FULL: f64 = 18.0;
-const BOLD_DARKEN_END: f64 = 48.0;
-
-fn is_bold(font: &Font) -> bool {
-    font.weight_class().is_some_and(|weight| weight >= 600)
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -783,7 +701,6 @@ fn cached_glyph_shape(
     unit_scale: f64,
     options: FlattenOptions,
     raster: GlyphRasterOptions,
-    fitting: Option<&GlyphGridFitting>,
 ) -> Result<Option<Arc<FlattenedPath>>, TextRunError> {
     let mask = raster.coverage_mask();
     static NEXT_SHAPE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -800,27 +717,19 @@ fn cached_glyph_shape(
         return Ok(known);
     }
     let outline = font.glyph_outline(glyph)?;
-    let mut path = match fitting {
-        Some(fitting) => fitting.fit(outline.path(), unit_scale, [0.0, 0.0])?,
-        None => outline.path().transformed(VectorTransform::new(
+    let mut path = outline
+        .path()
+        .transformed(VectorTransform::new(
             unit_scale,
             0.0,
             0.0,
             -unit_scale,
             0.0,
             0.0,
-        )?)?,
-    }
-    .flatten(options)?
-    .with_coverage_mask(mask);
-    if raster.antialias == GlyphAntialias::Gray && is_bold(font) {
-        let [dx, dy] = BOLD_DARKEN;
-        let size = unit_scale * f64::from(font.units_per_em());
-        let fade = ((BOLD_DARKEN_END - size) / (BOLD_DARKEN_END - BOLD_DARKEN_FULL)).clamp(0.0, 1.0);
-        if fade > 0.0 && path.fill_edge_count() != 0 {
-            path = path.emboldened(dx * fade, dy * fade)?;
-        }
-    }
+        )?)?
+        .flatten(options)?
+        .with_coverage_mask(mask);
+    path.glyph_hinted = raster.hint_style != GlyphHintStyle::None;
     let shape = if path.fill_edge_count() == 0 {
         None
     } else {
@@ -1011,278 +920,6 @@ fn bitmap_run_fill(
         )?,
         rule: PathFillRule::NonZero,
     })
-}
-
-// One aligned outline edge on a fitting axis in output pixels from the glyph origin, with the
-// glyph's material on the increasing (low edge) or decreasing side of the coordinate.
-#[derive(Clone, Copy)]
-struct GridEdge {
-    position: f64,
-    low: bool,
-}
-
-// Autohinter-style fitting of one glyph: aligned edges snap to the grid, zone edges to rounded
-// zone heights (small overshoots suppressed), stems keep a rounded width of at least one step.
-struct GlyphGridFitting {
-    grids: [Option<f64>; 2],
-    zones: crate::font::FontHintZones,
-    em: f64,
-}
-
-impl GlyphGridFitting {
-    // Every outline point, controls included, moves by the piecewise-linear map through its
-    // axis edges; y is fitted upward from the origin, then flipped to screen-down output.
-    fn fit(
-        &self,
-        outline: &PathSnapshot,
-        scale: f64,
-        origin: [f64; 2],
-    ) -> Result<PathSnapshot, TextRunError> {
-        let mut contours = outline_contours(outline);
-        // Fit side-by-side components independently. For example, the dot in
-        // an fi ligature must not move the inner curve of the f. Overlapping
-        // contours (including counters) still share a grid.
-        let left =
-            |c: &Vec<(PathPoint, bool)>| c.iter().map(|(p, _)| p.x()).fold(f64::INFINITY, f64::min);
-        contours.sort_by(|a, b| left(a).total_cmp(&left(b)));
-        let mut remaining = contours.as_slice();
-        let mut groups = Vec::new();
-        while let Some(first) = remaining.first() {
-            let start = left(first);
-            let mut right = start;
-            let mut count = 0;
-            for contour in remaining {
-                if left(contour) > right {
-                    break;
-                }
-                right = contour
-                    .iter()
-                    .map(|(point, _)| point.x())
-                    .fold(right, f64::max);
-                count += 1;
-            }
-            let (component, rest) = remaining.split_at(count);
-            remaining = rest;
-            let clockwise = contour_area(component) <= 0.0;
-            let fit = |axis: usize| {
-                self.grids[axis].map_or_else(Vec::new, |grid| {
-                    let edges = axis_edges(component, axis, scale, clockwise);
-                    self.fit_axis(&edges, axis, grid, scale)
-                })
-            };
-            groups.push((start, fit(X_AXIS), fit(Y_AXIS)));
-        }
-        let place = |point: PathPoint| {
-            let index = groups.partition_point(|(left, ..)| *left <= point.x());
-            let mut x = point.x() * scale;
-            let mut y = point.y() * scale;
-            if let Some((_, horizontal, vertical)) = groups[..index].last() {
-                x = grid_map(horizontal, x);
-                y = grid_map(vertical, y);
-            }
-            PathPoint::new(origin[X_AXIS] + x, origin[Y_AXIS] - y)
-        };
-        let mut commands = Vec::with_capacity(outline.commands().len());
-        for command in outline.commands() {
-            commands.push(match *command {
-                PathCommand::Move(point) => PathCommand::Move(place(point)?),
-                PathCommand::Line(point) => PathCommand::Line(place(point)?),
-                PathCommand::Quadratic { control, end } => PathCommand::Quadratic {
-                    control: place(control)?,
-                    end: place(end)?,
-                },
-                PathCommand::Cubic {
-                    control_one,
-                    control_two,
-                    end,
-                } => PathCommand::Cubic {
-                    control_one: place(control_one)?,
-                    control_two: place(control_two)?,
-                    end: place(end)?,
-                },
-                PathCommand::Close => PathCommand::Close,
-            });
-        }
-        Ok(PathSnapshot::from_commands(commands)?)
-    }
-
-    // Zones first (vertical axis only), then stems anchored on a fitted edge or their rounded low
-    // edge, then the remaining edges; fitted positions never reverse the original edge order.
-    fn fit_axis(&self, edges: &[GridEdge], axis: usize, grid: f64, scale: f64) -> Vec<(f64, f64)> {
-        let snap = |value: f64| (value / grid).round() * grid;
-        let mut fitted: Vec<Option<f64>> = vec![None; edges.len()];
-        if axis == Y_AXIS {
-            let fuzz = HINT_ZONE_FUZZ_EM * self.em * scale;
-            let zones = [
-                Some((self.zones.baseline, false)),
-                self.zones.x_height.map(|zone| (zone, true)),
-                self.zones.cap_height.map(|zone| (zone, true)),
-            ];
-            for (edge, target) in edges.iter().zip(fitted.iter_mut()) {
-                for (zone, top) in zones.iter().flatten() {
-                    let reference = zone.reference * scale;
-                    let reach = reference + zone.overshoot * scale;
-                    let (low, high) = (reference.min(reach) - fuzz, reference.max(reach) + fuzz);
-                    if edge.low != *top && (low..=high).contains(&edge.position) {
-                        *target = Some(snap(reference) + snap(edge.position - reference));
-                        break;
-                    }
-                }
-            }
-        }
-        let max_stem = MAX_STEM_EM * self.em * scale;
-        for index in 1..edges.len() {
-            let (low, high) = (edges[index - 1], edges[index]);
-            let width = high.position - low.position;
-            if !low.low || high.low || width <= EDGE_MERGE_PIXELS || width > max_stem {
-                continue;
-            }
-            let width = snap(width).max(grid);
-            match (fitted[index - 1], fitted[index]) {
-                (Some(start), None) => fitted[index] = Some(start + width),
-                (None, Some(end)) => fitted[index - 1] = Some(end - width),
-                (None, None) => {
-                    let start = snap(low.position);
-                    fitted[index - 1] = Some(start);
-                    fitted[index] = Some(start + width);
-                }
-                (Some(_), Some(_)) => {}
-            }
-        }
-        let mut pairs = Vec::with_capacity(edges.len());
-        let mut floor = f64::NEG_INFINITY;
-        for (edge, target) in edges.iter().zip(fitted) {
-            let position = target.unwrap_or_else(|| snap(edge.position)).max(floor);
-            floor = position;
-            pairs.push((edge.position, position));
-        }
-        pairs
-    }
-}
-
-// Contours as cyclic point lists with on-curve flags; move-only contours carry no edges.
-fn outline_contours(outline: &PathSnapshot) -> Vec<Vec<(PathPoint, bool)>> {
-    let mut contours = Vec::new();
-    let mut current: Vec<(PathPoint, bool)> = Vec::new();
-    let mut finish = |current: &mut Vec<(PathPoint, bool)>| {
-        if current.len() > 1 {
-            contours.push(std::mem::take(current));
-        } else {
-            current.clear();
-        }
-    };
-    for command in outline.commands() {
-        match *command {
-            PathCommand::Move(point) => {
-                finish(&mut current);
-                current.push((point, true));
-            }
-            PathCommand::Line(point) => current.push((point, true)),
-            PathCommand::Quadratic { control, end } => {
-                current.extend([(control, false), (end, true)]);
-            }
-            PathCommand::Cubic {
-                control_one,
-                control_two,
-                end,
-            } => current.extend([(control_one, false), (control_two, false), (end, true)]),
-            PathCommand::Close => finish(&mut current),
-        }
-    }
-    finish(&mut current);
-    contours
-}
-
-// Shoelace area of the control polygons in y-up font units; negative means clockwise outers.
-fn contour_area(contours: &[Vec<(PathPoint, bool)>]) -> f64 {
-    let mut twice = 0.0;
-    for contour in contours {
-        for (index, (point, _)) in contour.iter().enumerate() {
-            let next = contour[(index + 1) % contour.len()].0;
-            twice += point.x() * next.y() - next.x() * point.y();
-        }
-    }
-    twice / 2.0
-}
-
-// On-curve points whose outgoing or incoming tangent is aligned with the other axis become edge
-// candidates; tangent direction and outline orientation tell which side holds the material.
-fn axis_edges(
-    contours: &[Vec<(PathPoint, bool)>],
-    axis: usize,
-    scale: f64,
-    clockwise: bool,
-) -> Vec<GridEdge> {
-    let coordinate = |point: PathPoint| if axis == X_AXIS { point.x() } else { point.y() };
-    let mut candidates = Vec::new();
-    for contour in contours {
-        let count = contour.len() as isize;
-        for (index, &(point, on_curve)) in contour.iter().enumerate() {
-            if !on_curve {
-                continue;
-            }
-            let neighbour = |step: isize| {
-                (1..count)
-                    .map(|distance| {
-                        contour[(index as isize + step * distance).rem_euclid(count) as usize].0
-                    })
-                    .find(|other| *other != point)
-            };
-            let (Some(previous), Some(next)) = (neighbour(-1), neighbour(1)) else {
-                continue;
-            };
-            let tangents = [
-                [next.x() - point.x(), next.y() - point.y()],
-                [point.x() - previous.x(), point.y() - previous.y()],
-            ];
-            let aligned = tangents.into_iter().find(|tangent| {
-                let run = tangent[1 - axis].abs();
-                run > 0.0 && tangent[axis].abs() * ALIGNED_EDGE_RATIO <= run
-            });
-            let Some(tangent) = aligned else {
-                continue;
-            };
-            let run = tangent[1 - axis];
-            let increasing = if axis == Y_AXIS { run < 0.0 } else { run > 0.0 };
-            candidates.push(GridEdge {
-                position: coordinate(point) * scale,
-                low: increasing == clockwise,
-            });
-        }
-    }
-    candidates.sort_by(|a, b| a.position.total_cmp(&b.position));
-    let mut edges: Vec<GridEdge> = Vec::with_capacity(candidates.len());
-    for candidate in candidates {
-        let duplicate = edges
-            .iter()
-            .rev()
-            .take_while(|edge| candidate.position - edge.position <= EDGE_MERGE_PIXELS)
-            .any(|edge| edge.low == candidate.low);
-        if !duplicate {
-            edges.push(candidate);
-        }
-    }
-    edges
-}
-
-// Piecewise-linear interpolation through fitted edges; outside them the nearest edge's shift
-// applies, and an unfitted axis keeps the value.
-fn grid_map(pairs: &[(f64, f64)], value: f64) -> f64 {
-    let (Some(first), Some(last)) = (pairs.first(), pairs.last()) else {
-        return value;
-    };
-    if value <= first.0 {
-        return value + first.1 - first.0;
-    }
-    if value >= last.0 {
-        return value + last.1 - last.0;
-    }
-    let next = pairs.partition_point(|pair| pair.0 <= value);
-    let (low, high) = (pairs[next - 1], pairs[next]);
-    if high.0 == low.0 {
-        return value + low.1 - low.0;
-    }
-    low.1 + (value - low.0) * (high.1 - low.1) / (high.0 - low.0)
 }
 
 /// Horizontal shaping direction determines the required monotone byte-cluster

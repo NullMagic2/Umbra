@@ -1251,8 +1251,36 @@ impl VulkanWindow {
     pub(super) fn render_draw_list(
         &mut self,
         list: &super::scene::GpuDrawList,
+        present: bool,
     ) -> Result<(), GpuError> {
-        super::vulkan_2d::Vulkan2dState::render(self, list)
+        super::vulkan_2d::Vulkan2dState::render(self, list, present)
+    }
+
+    // An intermediate pass writes only to the persistent image. Reuse the
+    // frame fence for staging lifetime, without acquiring a swapchain image.
+    pub(super) fn submit_offscreen(&self) -> Result<(), GpuError> {
+        unsafe {
+            let end = (self.fns.end_command_buffer)(self.command_buffer);
+            if end != VK_SUCCESS {
+                return Err(GpuError(format!("vkEndCommandBuffer failed ({end})")));
+            }
+            let submit = VkSubmitInfo {
+                s_type: VK_STYPE_SUBMIT_INFO,
+                p_next: ptr::null(),
+                wait_semaphore_count: 0,
+                p_wait_semaphores: ptr::null(),
+                p_wait_dst_stage_mask: ptr::null(),
+                command_buffer_count: 1,
+                p_command_buffers: &self.command_buffer,
+                signal_semaphore_count: 0,
+                p_signal_semaphores: ptr::null(),
+            };
+            let result = (self.fns.queue_submit)(self.queue, 1, &submit, self.in_flight);
+            if result != VK_SUCCESS {
+                return Err(GpuError(format!("vkQueueSubmit failed ({result})")));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn wait_previous_frame(&self) {

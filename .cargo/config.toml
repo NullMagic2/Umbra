@@ -1,0 +1,3 @@
+[profile.release.package.hex-toolkit]
+codegen-units = 256
+opt-level = 1

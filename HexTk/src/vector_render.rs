@@ -1103,9 +1103,32 @@ impl VectorScene {
         if dimensions.pixel_count() > MAX_SURFACE_PIXELS {
             return Err(VectorRenderError::PixelLimit);
         }
-        let fills: Vec<PrepareFill<'_>> = fills.collect();
+        let mut fills: Vec<PrepareFill<'_>> = fills.collect();
         if fills.len() > MAX_VECTOR_FILL_JOBS {
             return Err(VectorRenderError::JobLimit);
+        }
+        // Offscreen scenes (including rich text and transformed labels) use
+        // the same device masks as direct widget draws. Keep the original clips,
+        // compositing and order by submitting each as a nearest-filtered image.
+        let mut glyphs = Vec::new();
+        let mut texels = 0;
+        for (i, fill) in fills.iter().enumerate() {
+            if let PaintRef::Solid(color) = fill.paint
+                && let Some((rect, mask)) = crate::text_renderer::glyph(fill.path, [1.0, 1.0, 0.0, 0.0])
+            {
+                texels += mask.coverage.len();
+                if texels > MAX_VECTOR_IMAGE_TEXELS {
+                    return Err(VectorRenderError::ImageTexelLimit);
+                }
+                let image = glyph_image(rect, color, &mask.coverage)?;
+                let quad = crate::widget_paint::rectangle_fill(rect, color, Default::default())
+                    .map_err(|_| VectorRenderError::CoordinateLimit)?;
+                glyphs.push((i, quad.path, image));
+            }
+        }
+        for (i, path, image) in &glyphs {
+            fills[*i].path = path;
+            fills[*i].paint = PaintRef::Image(image);
         }
         let edges: usize = fills.iter().map(|fill| fill.path.fill_edge_count()).sum();
         if edges > MAX_VECTOR_GPU_EDGES {
@@ -1535,6 +1558,36 @@ fn projection_fits(matrix: [f64; 10], dimensions: PixelDimensions, limit: f64) -
             + translation.abs();
         bound.is_finite() && bound <= limit
     })
+}
+
+fn glyph_image(
+    rect: PixelRect,
+    color: ProfiledColor,
+    coverage: &[u8],
+) -> Result<VectorImagePaint, VectorRenderError> {
+    let size = PixelDimensions::new(rect.width(), rect.height())
+        .map_err(|_| VectorRenderError::PixelLimit)?;
+    let mut pixel = color.to_pixel();
+    let pixels = coverage
+        .iter()
+        .map(|&ink| {
+            pixel.alpha = (f64::from(ink) * color.alpha()).round() as u8;
+            pixel
+        })
+        .collect();
+    let surface = crate::surface::CpuSurface::from_pixels(size, pixels)
+        .map_err(|_| VectorRenderError::PixelLimit)?;
+    let offset = VectorTransform::translation(rect.x() as f64, rect.y() as f64)
+        .map_err(|_| VectorRenderError::CoordinateLimit)?;
+    VectorImagePaint::new(
+        Arc::new(crate::image::ImagePixels::new(surface, color.profile())),
+        size.bounds(),
+        offset,
+        VectorImageExtend::Transparent,
+        VectorImageFilter::Nearest,
+        VectorImageInterpolation::LinearLight,
+    )
+    .map_err(|_| VectorRenderError::PaintUnsupported)
 }
 
 fn prepare_image(

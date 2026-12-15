@@ -9,13 +9,7 @@ use crate::{
 };
 use controls::*;
 use std::cell::RefCell;
-use tk::{
-    gdk_window::GdkGravity,
-    geometry::PixelRect,
-    menu::{Menu, MenuEnvironment, MenuItem},
-    surface::RgbaPixel as Pixel,
-    widget_layout::WidgetMargins,
-};
+use tk::{geometry::PixelRect, surface::RgbaPixel as Pixel, widget_layout::WidgetMargins};
 
 fn line(parent: &WidgetBox) -> Result<WidgetBox> {
     let r = row();
@@ -71,17 +65,9 @@ fn command(parent: &WidgetBox, title: &str, f: impl Fn() + 'static) -> Result {
     Ok(())
 }
 
-fn notebook(root: &WidgetBox, pages: &[WidgetBox; 7], lang: UiLanguage, surface: Pixel) -> Result {
-    let frame = WidgetBox::new(BoxOrientation::Vertical, 0);
-    background(&frame, Pixel::new(199, 199, 199, 255))?;
-    add(root, frame.clone(), true)?;
-    let nav = WidgetBox::new(BoxOrientation::Horizontal, 0);
-    nav.widget().set_margins(margins(1, 1, 1, 1))?;
-    let spacer = row();
-    spacer.widget().set_size_request(4, -1)?;
-    add(&nav, spacer, false)?;
-    background(&nav, Pixel::new(245, 245, 245, 255))?;
-    add(&frame, nav.clone(), false)?;
+fn notebook(root: &WidgetBox, pages: &[WidgetBox; 7], lang: UiLanguage) -> Result {
+    let book = tk::notebook::Notebook::new();
+    book.set_scrollable(true)?;
     let names = [
         "prefs.general",
         "prefs.syntax",
@@ -91,73 +77,19 @@ fn notebook(root: &WidgetBox, pages: &[WidgetBox; 7], lang: UiLanguage, surface:
         "Project access",
         "prefs.embeddings",
     ];
-    let buttons = names.map(|k| {
-        Button::new(if k == "Project access" {
-            k
+    for (page, key) in pages.iter().zip(names) {
+        let tab = Label::new(if key == "Project access" {
+            key
         } else {
-            tr(lang, k)
-        })
-    });
-    for (i, b) in buttons.iter().enumerate() {
-        b.widget().set_size_request(
-            if lang == UiLanguage::English {
-                [133, 141, 134, 124, 110, 117, 155][i]
-            } else {
-                -1
-            },
-            36,
-        )?;
-        if let Some(caption) = b.caption_label() {
-            caption.set_ellipsize(tk::TextEllipsizeMode::End)?;
-            caption.set_max_width_chars(23)?;
-        }
-        b.widget()
-            .set_name(Some(if i == 0 { "currentPrefTab" } else { "prefTab" }))?;
-        b.widget().connect_draw(|d| {
-            if d.widget.name().as_deref() == Some("currentPrefTab") {
-                let a = d.widget.allocation();
-                if let Ok(r) = PixelRect::new(
-                    (a.x + 4).into(),
-                    (a.y + a.height - 2).into(),
-                    (a.width - 8).max(0) as u32,
-                    3,
-                ) {
-                    let _ = d.context.fill(r, Pixel::new(233, 84, 32, 255));
-                }
-            }
-            false
-        })?;
-        let tabs = buttons.each_ref().map(|b| b.widget().downgrade());
-        let pages = pages.each_ref().map(|p| p.widget().downgrade());
-        b.connect_clicked(move |_| {
-            for (j, tab) in tabs.iter().enumerate() {
-                if let Some(tab) = tab.upgrade() {
-                    let target = if j == i { "currentPrefTab" } else { "prefTab" };
-                    if tab.name().as_deref() != Some(target) {
-                        let _ = tab.set_name(Some(target));
-                    }
-                }
-                if let Some(page) = pages[j].upgrade() {
-                    let show = i == j;
-                    if page.is_visible() != show {
-                        let _ = page.set_visible(show);
-                    }
-                }
-            }
-        })?;
-        add(&nav, b.clone(), false)?;
+            tr(lang, key)
+        });
+        tab.widget().set_margins(margins(8, 8, 6, 6))?;
+        tab.widget().show()?;
+        page.widget().set_margins(margins(8, 8, 8, 8))?;
+        page.widget().show()?;
+        book.append_page(&OwnedWidget::new(page.clone()), &OwnedWidget::new(tab))?;
     }
-    let body = column();
-    body.widget().set_margins(margins(1, 1, 0, 1))?;
-    background(&body, surface)?;
-    add(&frame, body.clone(), true)?;
-    for (i, page) in pages.iter().enumerate() {
-        let gap = if i < 2 { 8 } else { 10 };
-        page.widget().set_margins(margins(gap, gap, gap, gap))?;
-        page.set_spacing(gap)?;
-        add(&body, page.clone(), true)?;
-    }
-    Ok(())
+    add(root, book, true)
 }
 
 impl Ui {
@@ -355,23 +287,16 @@ impl Ui {
     ) -> Result<Rc<Cell<usize>>> {
         let selected = Rc::new(Cell::new(index));
         let value = selected.clone();
-        let b = self.picker(items, items[index], move |i| {
+        let b = Selector::new(parent, 80)?;
+        b.set(
+            &items.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            items[index],
+        )?;
+        b.changed(move |i| {
             value.set(i);
             change(i);
-        })?;
-        add(parent, b, true)?;
+        });
         Ok(selected)
-    }
-    fn picker(
-        &self,
-        items: &[&str],
-        title: &str,
-        change: impl Fn(usize) + 'static,
-    ) -> Result<Button> {
-        let options = items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let b = menu_button(&self.runtime, title, move || options.clone(), change)?;
-        b.widget().set_size_request(80, self.field_height())?;
-        Ok(b)
     }
     pub(in crate::interface::hex) fn settings(&mut self) -> Result {
         let s = self.model.settings.clone();
@@ -396,13 +321,13 @@ impl Ui {
         let compact = height < 800;
         root.widget().set_margins(margins(13, 13, 8, 10))?;
         if self.surface.red > 200 {
-            w.widget().set_name(Some("prefWindow"))?;
+            w.window().widget().set_name(Some("prefWindow"))?;
         }
         if compact {
             root.set_spacing(4)?;
         }
         let pages = std::array::from_fn(|_| column());
-        notebook(&root, &pages, lang, self.surface)?;
+        notebook(&root, &pages, lang)?;
         let [general, syntax, system, report, perm, access, emb] = &pages;
         general.set_spacing(if compact { 3 } else { 8 })?;
         let top = line(general)?;
@@ -486,13 +411,7 @@ impl Ui {
             add(grid, cell.clone(), true)?;
             Ok(cell)
         };
-        let providers = grid()?;
-        let provider = cell(&providers, "AI provider:")?;
-        let model = self.input(
-            &cell(&providers, "Model:")?,
-            s.active_model_key().unwrap_or(""),
-            -1,
-        )?;
+        let provider = field_row(&ai, "AI provider:", label_width)?;
         let server = self.input(
             &field_row(&ai, "Server URL:", label_width)?,
             s.active_ai_url(),
@@ -566,22 +485,13 @@ impl Ui {
             .filter(|m| m.qwen4)
             .map(|m| m.id.clone())
             .collect::<Vec<_>>();
-        let model_text = model.downgrade();
-        let show_effort = move || {
-            let Some(input) = model_text.upgrade() else {
-                return;
-            };
-            let id = input.editable().text();
+        let show_effort = move |settings: &Settings| {
+            let id = settings.active_model_key().unwrap_or_default();
             let _ = reasoning
                 .widget()
-                .set_visible(settings::is_qwen4(&id) || aliases.iter().any(|alias| alias == &id));
+                .set_visible(settings::is_qwen4(id) || aliases.iter().any(|alias| alias == id));
         };
-        let update = show_effort.clone();
-        model.connect_property_notify(move |e| {
-            if e.property == tk::entry::EntryProperty::Text {
-                update()
-            }
-        });
+        show_effort(&s);
         let strata = grid()?;
         let (a, b, c) = settings::strata_dry(&s.strata_sampling);
         let strength = self.input(&cell(&strata, "DRY strength:")?, &a.to_string(), -1)?;
@@ -595,7 +505,7 @@ impl Ui {
             .widget()
             .set_visible(s.ai_provider == AiProvider::Strata)?;
         let selected = {
-            let (server, key, model) = (server.clone(), key.clone(), model.clone());
+            let (server, key) = (server.clone(), key.clone());
             let preset = s.clone();
             self.select(
                 &provider,
@@ -613,7 +523,7 @@ impl Ui {
                         let _ = b.set_label("Show");
                     }
                     let _ = key.set_text(active.active_ai_api_key());
-                    let _ = model.set_text(active.active_model_key().unwrap_or(""));
+                    show_effort(&active);
                 },
             )?
         };
@@ -623,7 +533,8 @@ impl Ui {
         label(&compact_row, "Every (k tokens):", false)?;
         let compact_k = self.input(&compact_row, &s.compact_every_k_tokens.to_string(), 58)?;
         label(&compact_row, "Keep turns:", false)?;
-        let compact_keep = self.input(&compact_row, &s.compact_keep_recent_turns.to_string(), 46)?;
+        let compact_keep =
+            self.input(&compact_row, &s.compact_keep_recent_turns.to_string(), 46)?;
         compact_row.widget().set_tooltip_text(Some(
             "Automatically summarizes older conversation turns every N thousand tokens into a structured state ledger while keeping recent turns verbatim.",
         ))?;
@@ -642,20 +553,15 @@ impl Ui {
             review.set_spacing(2)?;
         }
         let criteria = self.criteria(&review, profile.validation_criteria.clone())?;
-        let dialog = Prompt::new(&w, self);
+        let dialog = Prompt::new(&w.window(), self);
         let theme_editor = self.syntax_options(syntax, &dialog)?;
         let prompts = self.prompt_pages(system, report, &dialog)?;
         let permissions = pages::permissions(perm, &s)?;
-        let dirs = self.project_access(access, &w)?;
+        let dirs = self.project_access(access, &w.window())?;
         let saved = self.model.saved_tool_directories();
         let project_key = self.model.directory_permission_key();
         let embeddings = self.embedding_options(emb, &dialog)?;
-        for page in &pages[1..] {
-            page.widget().show_all()?;
-            page.widget().set_no_show_all(true)?;
-            page.widget().hide()?;
-        }
-        show_effort();
+
         self.footer(&w, &root, "OK", move || {
             let mut edited = s.clone();
             edited.smart_indent = if tabs.is_active() {
@@ -698,8 +604,6 @@ impl Ui {
             edited.ai_provider = AiProvider::ALL[selected.get()];
             edited.set_active_ai_url(server.get_text()?.trim().to_string());
             edited.set_active_ai_api_key(key.get_text()?);
-            let id = model.get_text()?.trim().to_owned();
-            edited.set_active_model_key((!id.is_empty()).then_some(id));
             edited.ai_enable_thinking = effort.get() != 0;
             edited.qwen4_effort = match effort.get() {
                 1 => ThinkingEffort::Low,
@@ -719,7 +623,8 @@ impl Ui {
             if !secs.is_finite() {
                 return Err("Check the action bar delay".into());
             }
-            edited.selection_toolbar_delay_ms = (secs * 1000.).round().clamp(250., 10000.) as u64;
+            edited.selection_toolbar_delay_ms = ((secs * 1000.).round() as u64)
+                .clamp(crate::settings::MIN_TOOLBAR_DELAY_MS, 10_000);
             if !(0.0..=2.0).contains(&edited.ai_temperature) {
                 return Err("Use a temperature from 0 to 2".into());
             }
@@ -761,7 +666,7 @@ impl Ui {
         })?;
         Ok(())
     }
-    fn apply_settings(&mut self, s: Settings, theme_changed: bool) -> Result {
+    fn apply_settings(&mut self, mut s: Settings, theme_changed: bool) -> Result {
         let restart = s.appearance != self.model.settings.appearance
             || s.ui_language != self.model.settings.ui_language;
         let changed_provider = s.ai_provider != self.model.settings.ai_provider
@@ -771,14 +676,23 @@ impl Ui {
             self.models.clear();
         }
         self.indent.replace(s.smart_indent.clone());
+        // Model discovery may have completed while preferences were open.
+        // The panel owns the selection for each provider.
+        let live = &self.model.settings;
+        s.unsloth_model = live.unsloth_model.clone();
+        s.strata_model = live.strata_model.clone();
+        s.llama_cpp_model = live.llama_cpp_model.clone();
+        s.model_key = s.active_model_key().map(str::to_owned);
         self.model.settings = s;
+        self.refresh_recent()?;
         self.model.save_settings()?;
         if theme_changed {
             self.refresh_theme()?;
         }
         self.autoscroll.set_active(self.model.settings.autoscroll)?;
         self.caret = None;
-        self.gutter
+        self.page
+            .gutter
             .widget()
             .set_visible(self.model.settings.show_line_numbers)?;
         self.update_model()?;

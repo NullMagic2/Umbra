@@ -40,6 +40,14 @@ const URI_HEX_NIBBLE_BITS: u32 = 4;
 const URI_HEX_NIBBLE_MASK: u8 = 0x0f;
 pub(crate) const FILE_URI_PREFIX: &str = "file://";
 const FILE_CHOOSER_SPACING: i16 = 6;
+const NAVIGATION_STYLE: &str = "
+    button#fileNavigation { font-size: 20px; font-weight: bold; min-width: 22px; padding: 1px 6px; background-color: transparent; border: 0; }
+    button#fileNavigation:disabled { color: #696d75; }
+    button#fileNavigation:hover, button#fileSearch:hover { background-color: rgba(128,128,128,0.22); }
+    button#fileSearch { border: 0; background-color: transparent; }
+    button#fileLocation, entry#fileLocation { border: 1px solid rgba(128,128,128,0.28); background-color: rgba(128,128,128,0.12); padding: 6px 10px; border-radius: 9px; }
+    entry#fileLocation:focus { border: 2px solid #db7042; padding: 5px 9px; }
+";
 const NAME_COLUMN: usize = 0;
 const ICON_COLUMN: usize = 1;
 const LOCATION_COLUMN: usize = 2;
@@ -707,7 +715,35 @@ fn choice_caption(label: &str, options: &[(String, String)], selected: Option<us
     }
 }
 
+#[derive(Default)]
+struct FolderHistory {
+    folders: Vec<FileLocation>,
+    current: usize,
+    requested: Option<usize>,
+}
+
+impl FolderHistory {
+    // Only applied, non-stale listings enter history. A reload preserves Forward.
+    fn visit(&mut self, folder: &FileLocation) {
+        if let Some(i) = self
+            .requested
+            .take()
+            .filter(|&i| self.folders.get(i) == Some(folder))
+        {
+            self.current = i;
+        } else if self.folders.get(self.current) != Some(folder) {
+            self.folders.truncate(self.current + 1);
+            if self.folders.len() >= 100 {
+                self.folders.remove(0);
+            }
+            self.folders.push(folder.clone());
+            self.current = self.folders.len() - 1;
+        }
+    }
+}
+
 struct ChooserState {
+    history: FolderHistory,
     next_request: u64,
     pending: Option<u64>,
     pending_select: Option<(FileLocation, bool)>,
@@ -853,9 +889,12 @@ struct ChooserInner {
     rows: WidgetBox,
     view: FileListView,
     menu: FileContextMenu,
-    path_scroll: crate::scrolled_window::ScrolledWindow,
-    path_box: WidgetBox,
-    path_scroll_to_end: Cell<bool>,
+    back: Button,
+    forward: Button,
+    up: Button,
+    path: Button,
+    cancel_location: Button,
+    search: Button,
     choices_box: WidgetBox,
     preview_box: WidgetBox,
     preview_body: WidgetBox,
@@ -882,7 +921,6 @@ struct ChooserInner {
     refreshing: Cell<bool>,
     filter_handler: Cell<Option<HandlerId>>,
     choices: RefCell<Vec<Choice>>,
-    path_buttons: RefCell<Vec<ChooserButton>>,
     changed: Signal<FileChooserNotification>,
     selection: Signal<FileChooserSelection>,
     folder: Signal<FileLocation>,
@@ -1127,7 +1165,7 @@ impl FileChooser {
         let horizontal = || WidgetBox::new(BoxOrientation::Horizontal, FILE_CHOOSER_SPACING);
         let (rows, choices_box, browse) = (vertical(), vertical(), vertical());
         let (preview_box, preview_body, extra_box) = (vertical(), vertical(), vertical());
-        let (path_box, filter_box, header) = (horizontal(), horizontal(), horizontal());
+        let (filter_box, header) = (horizontal(), horizontal());
         let (save_box, files_box, extra_and_filters) = (horizontal(), horizontal(), horizontal());
         let preview_label = Label::new("");
         let location_entry = Entry::new("")?;
@@ -1142,29 +1180,35 @@ impl FileChooser {
         let filter_combo = crate::combo_box::ComboBoxText::new().map_err(component)?;
         let sidebar =
             crate::places_sidebar::PlacesSidebar::new(Default::default()).map_err(component)?;
-        let path_scroll = crate::scrolled_window::ScrolledWindow::new().map_err(component)?;
-        path_scroll
-            .set_policies(crate::scrolled_window::ScrolledWindowPolicies {
-                horizontal: crate::scrolled_window::ScrolledWindowPolicy::External,
-                vertical: crate::scrolled_window::ScrolledWindowPolicy::Never,
-            })
-            .map_err(component)?;
-        path_scroll.set_min_content_width(120).map_err(component)?;
-        path_scroll
-            .set_propagate_natural_height(true)
-            .map_err(component)?;
-        let _ = path_scroll.widget().set_name(Some("pathBar"));
-        path_box.widget().set_visible(true)?;
-        path_scroll
-            .set_child(Some(OwnedWidget::new(path_box.clone())))
-            .map_err(component)?;
+        let nav = |label: &str, tooltip: &str| -> Result<Button, FileChooserError> {
+            let button = Button::new(label);
+            button.widget().set_name(Some("fileNavigation"))?;
+            button.widget().set_tooltip_text(Some(tooltip))?;
+            button.set_focus_on_click(false)?;
+            Ok(button)
+        };
+        let back = nav("‹", "Back (Alt+Left)")?;
+        let forward = nav("›", "Forward (Alt+Right)")?;
+        let up = nav("↑", "Parent folder (Alt+Up)")?;
+        let path = nav("/", "Edit or copy location (Ctrl+L)")?;
+        path.widget().set_name(Some("fileLocation"))?;
+        path.set_alignment(0.0, 0.5).map_err(component)?;
+        let cancel_location = nav("×", "Cancel editing (Esc)")?;
+        let search = nav("Search", "Search (Ctrl+F)")?;
+        search.widget().set_name(Some("fileSearch"))?;
+        location_entry.widget().set_name(Some("fileLocation"))?;
         let paned = crate::paned::Paned::new(crate::widget_layout::WidgetLayoutAxis::Horizontal);
         pack_visible(
             &header,
             &[
-                (OwnedWidget::new(path_scroll.clone()), true),
+                (OwnedWidget::new(back.clone()), false),
+                (OwnedWidget::new(forward.clone()), false),
+                (OwnedWidget::new(up.clone()), false),
+                (OwnedWidget::new(path.clone()), true),
                 (OwnedWidget::new(location_entry.clone()), true),
+                (OwnedWidget::new(cancel_location.clone()), false),
                 (OwnedWidget::new(search_entry.clone()), true),
+                (OwnedWidget::new(search.clone()), false),
                 (OwnedWidget::new(new_folder.body.clone()), false),
             ],
         )?;
@@ -1234,6 +1278,7 @@ impl FileChooser {
         let chooser = Self(Rc::new(ChooserInner {
             id: OwnerId::new(),
             state: RefCell::new(ChooserState {
+                history: FolderHistory::default(),
                 next_request: 0,
                 pending: None,
                 pending_select: None,
@@ -1269,9 +1314,12 @@ impl FileChooser {
             rows,
             view,
             menu,
-            path_scroll: path_scroll.clone(),
-            path_box,
-            path_scroll_to_end: Cell::new(false),
+            back,
+            forward,
+            up,
+            path,
+            cancel_location,
+            search,
             choices_box,
             preview_box,
             preview_body,
@@ -1298,7 +1346,6 @@ impl FileChooser {
             refreshing: Cell::new(false),
             filter_handler: Cell::new(None),
             choices: RefCell::new(Vec::new()),
-            path_buttons: RefCell::new(Vec::new()),
             changed: Signal::new(),
             selection: Signal::new(),
             folder: Signal::new(),
@@ -1335,17 +1382,7 @@ impl FileChooser {
         chooser.install_context_menu()?;
         chooser.install_sidebar()?;
         chooser.watch_places()?;
-        let weak_path = chooser.downgrade();
-        let hadj = chooser.0.path_scroll.hadjustment();
-        hadj.connect_changed(move |snap| {
-            let Some(chooser) = weak_path.upgrade() else {
-                return;
-            };
-            if chooser.0.path_scroll_to_end.replace(false) {
-                let end = (snap.upper - snap.page_size).max(snap.lower);
-                let _ = chooser.0.path_scroll.hadjustment().set_value(end);
-            }
-        });
+        chooser.install_navigation()?;
         let weak = chooser.downgrade();
         let id = chooser.0.filter_combo.connect_changed(move |_| {
             let Some(chooser) = weak.upgrade().filter(|c| !c.0.syncing_filter.get()) else {
@@ -2367,6 +2404,7 @@ impl FileChooser {
             let mut state = self.0.state.borrow_mut();
             state.next_request += 1;
             state.pending = Some(state.next_request);
+            state.history.requested = None;
             if target.is_some() {
                 state.pending_select = target;
             }
@@ -2535,6 +2573,7 @@ impl FileChooser {
             return Err(FileChooserError::Stale);
         }
         let old_mode = self.operation_mode();
+        let editing_location = self.0.location_entry.widget().has_focus();
         {
             let mut state = self.0.state.borrow_mut();
             state.pending = None;
@@ -2546,6 +2585,7 @@ impl FileChooser {
                 state.path_tip = Some(listing.folder.clone());
             }
             state.operation_mode = FileChooserOperationMode::Browse;
+            state.history.visit(&listing.folder);
             state.folder = Some(listing.folder.clone());
             state.files = listing.files;
             state.selection.clear();
@@ -2553,9 +2593,13 @@ impl FileChooser {
             // GTK leaves the typed-location mode for the path bar on every folder change.
             state.location_visible = false;
         }
-        self.0.location_entry.set_text(&listing.folder.uri)?;
+        let text = listing.folder.path.to_str().unwrap_or(&listing.folder.uri);
+        self.0.path.set_label(text)?;
+        if let Some(label) = self.0.path.caption_label() {
+            label.set_ellipsize(crate::text_layout::TextEllipsizeMode::Start)?;
+        }
+        self.0.location_entry.set_text(text)?;
         self.cancel_search();
-        self.rebuild_path_bar()?;
         self.refresh_widget_chrome()?;
         self.sync_sidebar_location()?;
         if old_mode == FileChooserOperationMode::Search {
@@ -2564,6 +2608,9 @@ impl FileChooser {
         self.0.folder.emit(&listing.folder);
         self.class().current_folder_changed(self, &listing.folder);
         self.refresh_rows()?;
+        if editing_location {
+            self.0.view.tree.widget().grab_focus()?;
+        }
         let pending = self.0.state.borrow_mut().pending_select.take();
         if let Some((target, exclusive)) = pending {
             self.show_and_select(&target, exclusive)?;
@@ -3135,19 +3182,44 @@ impl FileChooser {
         let mode = self.operation_mode();
         let browse = mode == FileChooserOperationMode::Browse;
         let location_visible = self.0.state.borrow().location_visible;
-        let saving = is_saving(self.get_action());
+        let search = mode == FileChooserOperationMode::Search;
+        let (back, forward, up) = {
+            let state = self.0.state.borrow();
+            let h = &state.history;
+            (
+                h.current > 0,
+                h.current + 1 < h.folders.len(),
+                state
+                    .folder
+                    .as_ref()
+                    .is_some_and(|f| f.path.parent().is_some()),
+            )
+        };
+        for (button, enabled) in [
+            (&self.0.back, back),
+            (&self.0.forward, forward),
+            (&self.0.up, up),
+        ] {
+            button.widget().set_sensitive(enabled)?;
+            button.widget().set_visible(browse)?;
+        }
+        self.0.search_entry.widget().set_visible(search)?;
         self.0
-            .search_entry
+            .search
+            .set_label(if search { "Close search" } else { "Search" })?;
+        self.0
+            .path
             .widget()
-            .set_visible(mode == FileChooserOperationMode::Search)?;
-        let show_path = browse && (!location_visible || saving);
-        self.0.path_scroll.widget().set_visible(show_path)?;
-        self.0.path_box.widget().set_visible(show_path)?;
+            .set_visible(browse && !location_visible)?;
         self.0
             .location_entry
             .widget()
-            .set_visible(browse && location_visible && !saving)?;
-        let subtitle = self.subtitle();
+            .set_visible(browse && location_visible)?;
+        self.0
+            .cancel_location
+            .widget()
+            .set_visible(browse && location_visible)?;
+        let subtitle = self.subtitle().filter(|_| !browse);
         self.0
             .subtitle_label
             .set_text(subtitle.as_deref().unwrap_or(""))?;
@@ -3299,62 +3371,39 @@ impl FileChooser {
     }
 
     fn location_popup(&self, path: Option<&str>) -> Result<Option<TaskId>, FileChooserError> {
-        let changed_mode = self.operation_mode() != FileChooserOperationMode::Browse;
-        if changed_mode {
+        if self.operation_mode() != FileChooserOperationMode::Browse {
             self.set_operation_mode(FileChooserOperationMode::Browse)?;
         }
-        let saving = is_saving(self.get_action());
-        if saving || path.is_some() {
-            if !saving {
-                self.0.state.borrow_mut().location_visible = true;
-                self.refresh_widget_chrome()?;
-            }
-            let entry = if saving {
-                &self.0.name_entry
-            } else {
-                &self.0.location_entry
-            };
-            if let Some(path) = path {
-                entry.set_text(path)?;
-                entry.editable().set_position(None);
-            }
-            entry.widget().grab_focus()?;
+        let entry = &self.0.location_entry;
+        if let Some(path) = path {
+            entry.set_text(path)?;
+        } else if let Some(folder) = self.get_current_folder_file() {
+            entry.set_text(folder.path.to_str().unwrap_or(&folder.uri))?;
         }
-        if changed_mode {
-            self.reload_browse_folder()
+        self.0.state.borrow_mut().location_visible = true;
+        self.refresh_widget_chrome()?;
+        entry.widget().grab_focus()?;
+        if path.is_some() {
+            entry.editable().set_position(None);
         } else {
-            Ok(None)
+            entry.editable().select_region(0, None);
         }
+        Ok(None)
+    }
+
+    fn cancel_location(&self) -> Result<(), FileChooserError> {
+        self.0.state.borrow_mut().location_visible = false;
+        self.refresh_widget_chrome()?;
+        self.0.view.tree.widget().grab_focus()?;
+        Ok(())
     }
 
     fn location_toggle_popup(&self) -> Result<(), FileChooserError> {
-        if is_saving(self.get_action()) {
-            self.0.name_entry.widget().grab_focus()?;
-            return Ok(());
-        }
-        if matches!(
-            self.operation_mode(),
-            FileChooserOperationMode::Search | FileChooserOperationMode::Recent
-        ) {
-            self.set_operation_mode(FileChooserOperationMode::Browse)?;
-        }
-        let visible = self.0.state.borrow().location_visible;
-        let hide = visible && self.0.location_entry.widget().has_focus();
-        if visible && !hide {
-            self.0.location_entry.widget().grab_focus()?;
-            return Ok(());
-        }
-        self.0.state.borrow_mut().location_visible = !hide;
-        self.refresh_widget_chrome()?;
-        if hide {
-            self.0
-                .rows
-                .widget()
-                .child_focus(crate::widget::WidgetFocusDirection::TabForward)?;
+        if self.0.state.borrow().location_visible && self.0.location_entry.widget().has_focus() {
+            self.cancel_location()
         } else {
-            self.0.location_entry.widget().grab_focus()?;
+            self.location_popup(None).map(drop)
         }
-        Ok(())
     }
 
     // Pasted file URIs select the file; any other text opens the location entry with it.
@@ -3580,32 +3629,63 @@ impl FileChooser {
         self.launch_listing(folder.clone(), child.map(|child| (child, true)), false)
     }
 
-    // One button per ancestor of the remembered path tip, root first.
-    fn rebuild_path_bar(&self) -> Result<(), FileChooserError> {
-        let old = self.0.path_buttons.take();
-        remove_buttons(&self.0.path_box, old)?;
-        let Some(tip) = self.0.state.borrow().path_tip.clone() else {
-            return Ok(());
-        };
-        let ancestors: Vec<&Path> = tip.path().ancestors().collect();
-        for path in ancestors.into_iter().rev() {
-            let folder = FileLocation::from_path(path)?;
-            let label = path
-                .file_name()
-                .unwrap_or(path.as_os_str())
-                .to_string_lossy()
-                .into_owned();
-            let entry = self.add_button(&self.0.path_box, label, move |chooser| {
-                chooser.set_current_folder_file(&folder).map(drop)
-            })?;
-            self.0.path_buttons.borrow_mut().push(entry);
+    fn install_navigation(&self) -> Result<(), FileChooserError> {
+        let priority = crate::style_context::STYLE_PROVIDER_PRIORITY_APPLICATION;
+        let style = crate::css::CssProvider::new();
+        style
+            .load_from_data(NAVIGATION_STYLE, priority)
+            .map_err(component)?;
+        for widget in [
+            self.0.back.widget(),
+            self.0.forward.widget(),
+            self.0.up.widget(),
+            self.0.path.widget(),
+            self.0.cancel_location.widget(),
+            self.0.search.widget(),
+            &self.0.location_entry.widget(),
+        ] {
+            widget
+                .get_style_context()
+                .map_err(component)?
+                .add_css_provider(&style, priority);
         }
-        // Keep the deepest (current) folder segments visible when a path overflows horizontally.
-        self.0.path_scroll_to_end.set(true);
-        let hadj = self.0.path_scroll.hadjustment();
-        let snap = hadj.snapshot();
-        let end = (snap.upper - snap.page_size).max(snap.lower);
-        let _ = hadj.set_value(end);
+        let bind = |button: &Button,
+                    action: fn(&Self) -> Result<(), FileChooserError>|
+         -> Result<(), FileChooserError> {
+            let weak = self.downgrade();
+            button.connect_clicked(move |_| {
+                if let Some(chooser) = weak.upgrade() {
+                    chooser.store_result(action(&chooser));
+                }
+            })?;
+            Ok(())
+        };
+        bind(&self.0.back, |c| c.navigate_history(-1))?;
+        bind(&self.0.forward, |c| c.navigate_history(1))?;
+        bind(&self.0.up, |c| {
+            c.emit_widget_action(FileChooserWidgetAction::UpFolder)
+                .map(drop)
+        })?;
+        bind(&self.0.path, |c| c.location_popup(None).map(drop))?;
+        bind(&self.0.cancel_location, Self::cancel_location)?;
+        bind(&self.0.search, |c| c.set_search_mode(!c.get_search_mode()))?;
+        self.refresh_widget_chrome()
+    }
+
+    fn navigate_history(&self, offset: isize) -> Result<(), FileChooserError> {
+        let (index, folder) = {
+            let state = self.0.state.borrow();
+            let history = &state.history;
+            let Some(index) = history.current.checked_add_signed(offset) else {
+                return Ok(());
+            };
+            let Some(folder) = history.folders.get(index) else {
+                return Ok(());
+            };
+            (index, folder.clone())
+        };
+        self.set_current_folder_file(&folder)?;
+        self.0.state.borrow_mut().history.requested = Some(index);
         Ok(())
     }
 }
@@ -4823,12 +4903,12 @@ impl crate::event_controller::EventControllerClass for FileChooserWidgetInput {
         use crate::accelerator::{
             ACCEL_ALT, ACCEL_CONTROL, ACCEL_HYPER, ACCEL_META, ACCEL_MOD4, ACCEL_SHIFT, ACCEL_SUPER,
         };
-        use FileChooserWidgetAction as A;
         let Some(chooser) = self.0.upgrade() else {
             return Ok(false);
         };
         // GTK list_button_press_event_cb and the popup-menu keybindings open the context menu.
         if event.get_event_type() == crate::gdk_event::GdkEventType::ButtonPress
+            && !chooser.0.location_entry.widget().has_focus()
             && event.get_button() == Some(CONTEXT_MENU_BUTTON)
         {
             let result = chooser.popup_file_context();
@@ -4851,16 +4931,35 @@ impl crate::event_controller::EventControllerClass for FileChooserWidgetInput {
             return Ok(false);
         };
         let alt = modifiers == ACCEL_ALT;
-        if matches!(
-            (modifiers, name.as_str()),
-            (0, "Menu") | (ACCEL_SHIFT, "F10")
-        ) {
+        let editing = chooser.0.state.borrow().location_visible
+            && chooser.operation_mode() == FileChooserOperationMode::Browse;
+        let navigation = match (modifiers, name.as_str()) {
+            (ACCEL_ALT, "Left" | "KP_Left") => Some(chooser.navigate_history(-1)),
+            (ACCEL_ALT, "Right" | "KP_Right") => Some(chooser.navigate_history(1)),
+            (0, "Escape") if editing => Some(chooser.cancel_location()),
+            (0, "Escape") if chooser.get_search_mode() => Some(chooser.set_search_mode(false)),
+            _ if editing
+                && chooser.0.location_entry.widget().has_focus()
+                && !alt
+                && !(modifiers == ACCEL_CONTROL && name == "l") =>
+            {
+                return Ok(false);
+            }
+            _ => None,
+        };
+        if let Some(result) = navigation {
+            chooser.store_result(result);
+            return Ok(true);
+        }
+        use FileChooserWidgetAction as A;
+        let name = name.as_str();
+        if matches!((modifiers, name), (0, "Menu") | (ACCEL_SHIFT, "F10")) {
             let result = chooser.popup_file_context();
             let handled = result.is_ok();
             chooser.store_result(result);
             return Ok(handled);
         }
-        let action = match (modifiers, name.as_str()) {
+        let action = match (modifiers, name) {
             (ACCEL_CONTROL, "l") => A::LocationTogglePopup,
             (ACCEL_CONTROL, "v") => A::LocationPopupOnPaste,
             (ACCEL_CONTROL, "h") => A::ShowHidden,
@@ -7238,4 +7337,26 @@ fn path_from_bytes(bytes: Vec<u8>) -> Result<PathBuf, FileChooserError> {
     Ok(PathBuf::from(
         String::from_utf8(bytes).map_err(|_| FileChooserError::UnsupportedEncoding)?,
     ))
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+
+    #[test]
+    fn back_then_reload_preserves_forward_and_a_new_visit_branches() {
+        let mut history = FolderHistory::default();
+        let [root, a, b] =
+            ["/", "/a", "/b"].map(|path| FileLocation::from_path(Path::new(path)).unwrap());
+        history.visit(&root);
+        history.visit(&a);
+        history.requested = Some(0);
+        history.visit(&root);
+        history.visit(&root);
+        assert_eq!(history.current, 0);
+        assert_eq!(history.folders[1], a);
+        history.visit(&b);
+        assert_eq!(history.folders, [root, b]);
+        assert_eq!(history.current, 1);
+    }
 }

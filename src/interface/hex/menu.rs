@@ -5,14 +5,13 @@ use tk::text_view::TextViewAction;
 
 pub(super) fn text_menus(
     runtime: &ApplicationRuntime,
-    editor: &TextView,
+    views: &[&TextView],
     prompt: &TextView,
-    transcript: &TextView,
 ) -> Result {
     use TextViewAction::{CopyClipboard, CutClipboard, PasteClipboard, SelectAll};
     let env = MenuEnvironment::default();
     env.set_window_environment(&runtime.window_environment());
-    for view in [editor, prompt, transcript] {
+    for &view in views {
         let menu = Menu::new(&env)?;
         menu.attach_to_widget(&view.widget(), None)?;
         let item = |label: &str, target: &TextView, action| -> Result<MenuItem> {
@@ -38,42 +37,44 @@ pub(super) fn text_menus(
         } else {
             item("Paste into prompt", prompt, PasteClipboard)?;
         }
-        menu.shell().append(&SeparatorMenuItem::new()?.menu_item())?;
+        menu.shell()
+            .append(&SeparatorMenuItem::new()?.menu_item())?;
         item("Select all", view, SelectAll)?;
         menu.widget().show_all()?;
         let weak = view.downgrade();
-        view.widget().connect_specific_event(tk::widget::WidgetEventKind::ButtonPress, move |event| {
-            if !event.event.triggers_context_menu() {
-                return false;
-            }
-            let Some(view) = weak.upgrade() else { return false };
-            let _ = view.widget().grab_focus();
-            let selected = view.get_buffer().get_selection_bounds().selected;
-            let _ = copy.widget().set_sensitive(selected);
-            if let Some(cut) = &cut {
-                let _ = cut.widget().set_sensitive(selected);
-            }
-            menu.popup_at_pointer(Some(&event.event)).is_ok()
-        })?;
+        view.widget().connect_specific_event(
+            tk::widget::WidgetEventKind::ButtonPress,
+            move |event| {
+                if !event.event.triggers_context_menu() {
+                    return false;
+                }
+                let Some(view) = weak.upgrade() else {
+                    return false;
+                };
+                let _ = view.widget().grab_focus();
+                let selected = view.get_buffer().get_selection_bounds().selected;
+                let _ = copy.widget().set_sensitive(selected);
+                if let Some(cut) = &cut {
+                    let _ = cut.widget().set_sensitive(selected);
+                }
+                menu.popup_at_pointer(Some(&event.event)).is_ok()
+            },
+        )?;
     }
     Ok(())
 }
 
 impl Ui {
-    pub(super) fn dropdown(
+    pub(super) fn image_menu(
         &mut self,
         button: Button,
         choices: Vec<String>,
-        separator_at: usize,
         select: fn(&mut Ui, usize) -> Result,
     ) -> Result {
         let env = MenuEnvironment::default();
         env.set_window_environment(&self.runtime.window_environment());
         let popup = Menu::new(&env)?;
         for (i, title) in choices.iter().enumerate() {
-            if i > 0 && i == separator_at {
-                popup.shell().append(&SeparatorMenuItem::new()?.menu_item())?;
-            }
             let tx = self.tx.clone();
             let item = MenuItem::new_with_label(title)?;
             item.connect_activate(move |_| {
@@ -90,83 +91,70 @@ impl Ui {
         self.popup = Some(popup);
         Ok(())
     }
-    pub(super) fn tools_dialog(&mut self) -> Result {
-        self.dropdown(
-            self.tools.clone(),
-            ToolExecutionMode::ALL
-                .iter()
-                .map(|m| m.label().to_owned())
-                .collect(),
-            0,
-            |ui, i| {
-                ui.model.settings.tool_execution_mode = ToolExecutionMode::from_index(i);
-                ui.model.save_settings()?;
-                ui.update_model()
-            },
-        )
-    }
-    pub(super) fn show_model_menu(&mut self, loaded: usize) -> Result {
-        self.dropdown(
-            self.model_button.clone(),
-            self.models.iter().map(|m| m.id.clone()).collect(),
-            loaded,
-            |ui, i| {
-                let model = ui.models.get(i).ok_or("Refresh the model list")?;
-                ui.model
-                    .settings
-                    .set_active_model_key(Some(model.id.clone()));
-                ui.model.save_settings()?;
-                ui.update_model()
-            },
-        )
-    }
 }
 
+pub(super) struct RecentMenus {
+    files: Menu,
+    folders: Menu,
+}
+
+impl Ui {
+    pub(super) fn refresh_recent(&self) -> Result {
+        let s = &self.model.settings;
+        for (menu, paths, empty, folder) in [
+            (&self.recent.files, &s.recent_files, "file.no_recent", false),
+            (
+                &self.recent.folders,
+                &s.recent_folders,
+                "file.no_recent_folders",
+                true,
+            ),
+        ] {
+            for item in menu.shell().items() {
+                menu.shell().remove(&item)?;
+            }
+            for path in paths
+                .iter()
+                .filter(|p| if folder { p.is_dir() } else { p.is_file() })
+                .take(s.max_recent_files)
+            {
+                let item = MenuItem::new_with_label(&path.display().to_string())?;
+                let tx = self.tx.clone();
+                let path = path.clone();
+                item.connect_activate(move |_| {
+                    let path = path.clone();
+                    let _ = tx.send(Box::new(move |ui| ui.open(&path)));
+                });
+                menu.shell().append(&item)?;
+                item.widget().show_all()?;
+            }
+            if menu.shell().items().is_empty() {
+                let item = MenuItem::new_with_label(crate::i18n::tr(s.ui_language, empty))?;
+                item.widget().set_sensitive(false)?;
+                menu.shell().append(&item)?;
+                item.widget().show_all()?;
+            }
+        }
+        Ok(())
+    }
+}
 type Command = fn(&mut Ui) -> Result;
 pub(super) fn bar(
     runtime: &ApplicationRuntime,
     tx: &Sender,
     lang: crate::i18n::UiLanguage,
-) -> Result<WidgetBox> {
+) -> Result<(tk::menu::MenuBar, RecentMenus)> {
     let title = |k| crate::i18n::tr(lang, k).replace('&', "");
     let env = MenuEnvironment::default();
     env.set_window_environment(&runtime.window_environment());
-    let bar = WidgetBox::new(BoxOrientation::Horizontal, 2);
+    let bar = tk::menu::MenuBar::new(&env);
     bar.widget().set_name(Some("menuBar"))?;
     let submenu = |title: &str| -> Result<Menu> {
         let menu = Menu::new(&env)?;
-        let popup = menu.clone();
-        let item = Button::new(title);
-        item.widget().set_name(Some("menuTitle"))?;
-        item.widget().set_focus_on_click(false)?;
-        menu.attach_to_widget(&item.widget(), None)?;
-        let anchor = item.widget().downgrade();
-        // The title of the open menu stays highlighted until the menu closes (including
-        // when switched by hovering another menubar title).
-        let open_title = anchor.clone();
-        menu.connect_popped_up(move |_| {
-            if let Some(w) = open_title.upgrade() {
-                let _ = w.set_name(Some("openMenuTitle"));
-            }
-        });
-        let title = anchor.clone();
-        menu.shell().connect_deactivate(move |_| {
-            if let Some(w) = title.upgrade() {
-                let _ = w.set_name(Some("menuTitle"));
-            }
-        });
-        item.connect_clicked(move |_| {
-            if let Some(w) = anchor.upgrade() {
-                let _ = w.set_name(Some("openMenuTitle"));
-                if let Err(e) =
-                    popup.popup_at_widget(&w, GdkGravity::SouthWest, GdkGravity::NorthWest)
-                {
-                    let _ = w.set_name(Some("menuTitle"));
-                    eprintln!("{e}");
-                }
-            }
-        })?;
-        add(&bar, item, false)?;
+        let item = MenuItem::new_with_label(title)?;
+        item.set_submenu(Some(&menu))?;
+        bar.shell().append(&item)?;
+        item.widget().show_all()?;
         Ok(menu)
     };
     let section = |title: &str, entries: &[(&str, Command)]| -> Result {
@@ -202,16 +190,36 @@ pub(super) fn bar(
             ("Exit                       Ctrl+Q", Ui::quit),
         ],
     )?;
+    let file = bar.shell().items()[0]
+        .get_submenu()
+        .ok_or("Missing File menu")?;
+    let recent = |key, index| -> Result<Menu> {
+        let item = MenuItem::new_with_label(&title(key))?;
+        let menu = Menu::new(&env)?;
+        item.set_submenu(Some(&menu))?;
+        file.shell().insert(&item, index)?;
+        item.widget().show_all()?;
+        menu.widget().show_all()?;
+        Ok(menu)
+    };
+    let recents = RecentMenus {
+        files: recent("file.recent", 6)?,
+        folders: recent("file.recent_folders", 7)?,
+    };
     section(
         &title("menu.edit"),
         &[
             ("Undo", |ui| ui.undo(false)),
             ("Redo", |ui| ui.undo(true)),
             ("Cut", |ui| {
-                Ok(ui.edit_view().emit_action(TextViewAction::CutClipboard, false)?)
+                Ok(ui
+                    .edit_view()
+                    .emit_action(TextViewAction::CutClipboard, false)?)
             }),
             ("Copy", |ui| {
-                Ok(ui.edit_view().emit_action(TextViewAction::CopyClipboard, false)?)
+                Ok(ui
+                    .edit_view()
+                    .emit_action(TextViewAction::CopyClipboard, false)?)
             }),
             ("Paste", |ui| {
                 let target = if ui.transcript.widget().is_focus() {
@@ -223,7 +231,9 @@ pub(super) fn bar(
                 Ok(target.emit_action(TextViewAction::PasteClipboard, false)?)
             }),
             ("Select all", |ui| {
-                Ok(ui.edit_view().emit_action(TextViewAction::SelectAll, true)?)
+                Ok(ui
+                    .edit_view()
+                    .emit_action(TextViewAction::SelectAll, true)?)
             }),
             ("Find and replace…", Ui::find_dialog),
             ("Go to line…", Ui::goto_line),
@@ -237,7 +247,7 @@ pub(super) fn bar(
             ("Line numbers", |ui| {
                 let s = &mut ui.model.settings;
                 s.show_line_numbers = !s.show_line_numbers;
-                ui.gutter.widget().set_visible(s.show_line_numbers)?;
+                ui.page.gutter.widget().set_visible(s.show_line_numbers)?;
                 ui.line_numbers()?;
                 Ok(ui.model.save_settings()?)
             }),
@@ -280,7 +290,6 @@ pub(super) fn bar(
     section(
         &title("menu.agent"),
         &[
-            ("Select model…", Ui::model_dialog),
             ("Refresh models", Ui::refresh_models),
             ("Load model", |ui| ui.model_lifecycle(true)),
             ("Unload model", |ui| ui.model_lifecycle(false)),
@@ -308,11 +317,11 @@ pub(super) fn bar(
                 ),
                 true,
             )?;
-            w.widget().show_all()?;
+            w.window().widget().show_all()?;
             Ok(())
         })],
     )?;
-    Ok(bar)
+    Ok((bar, recents))
 }
 
 #[cfg(test)]

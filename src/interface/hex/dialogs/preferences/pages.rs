@@ -89,10 +89,14 @@ impl Ui {
         let values = presets.clone();
         let custom = profile.system_prompt;
         let keys = names.clone();
-        let choice = menu_button(&self.runtime, "(Active / Custom)", names, move |i| {
-            let _ = buffer.set_text(values.borrow().get(&keys()[i]).unwrap_or(&custom));
-        })?;
-        add(&toolbar, choice.clone(), true)?;
+        let choice = Selector::new(&toolbar, 100)?;
+        choice.set(&names(), "(Active / Custom)")?;
+        choice.changed(move |i| {
+            if let Some(key) = keys().get(i) {
+                let _ = buffer.set_text(values.borrow().get(key).unwrap_or(&custom));
+            }
+        });
+        let saved_names = names.clone();
         let (items, text, selector, ask) = (
             presets.clone(),
             prompt.get_buffer(),
@@ -101,23 +105,26 @@ impl Ui {
         );
         action_button(&toolbar, "Save preset…", 117, move || {
             let (items, text, selector) = (items.clone(), text.text(), selector.clone());
+            let saved_names = saved_names.clone();
             ask.ask("Preset name", Some(""), "Save", move |name| {
                 if name.is_empty() || name == "(Active / Custom)" {
                     return Err("Enter a preset name".into());
                 }
                 items.borrow_mut().insert(name.into(), text.clone());
-                selector.set_label(name)?;
+                selector.set(&saved_names(), name)?;
                 Ok(())
             });
         })?;
         let (items, selector) = (presets.clone(), choice.clone());
         action_button(&toolbar, "Remove preset", 127, move || {
-            items.borrow_mut().remove(&selector.label());
-            let _ = selector.set_label("(Active / Custom)");
+            if let Ok(Some(name)) = selector.combo.get_active_text() {
+                items.borrow_mut().remove(&name);
+            }
+            let _ = selector.set(&names(), "(Active / Custom)");
         })?;
         let buffer = prompt.get_buffer();
         action_button(&toolbar, "Restore default", 129, move || {
-            let _ = choice.set_label("(Active / Custom)");
+            let _ = choice.combo.set_active(Some(0));
             let _ = buffer.set_text(settings::DEFAULT_SYSTEM_PROMPT);
         })?;
         hint(report, tr(s.ui_language, "prefs.report_prompt_hint"), 93)?;
@@ -235,36 +242,15 @@ impl Ui {
         add(page, grid.clone(), false)?;
         let field = |title| field_row(&grid, title, 230);
         let model_row = field("Embedding model:")?;
-        let combo = WidgetBox::new(BoxOrientation::Horizontal, 0);
-        panel::frame(&combo.widget(), panel::Frame::Choice)?;
-        combo.widget().set_size_request(-1, 34)?;
-        let model = self.entry(&combo, &pe.model)?;
-        model.widget().set_name(Some("prefEntry"))?;
-        model.widget().set_margins(margins(5, 0, 2, 2))?;
-        add(&model_row, combo.clone(), true)?;
-        let choices = Rc::new(RefCell::new(Vec::<String>::new()));
-        let (items, values, target) = (choices.clone(), choices.clone(), model.clone());
-        let arrow = Button::new("");
-        bind_menu(
-            &self.runtime,
-            &arrow,
-            move || items.borrow().clone(),
-            move |i| {
-                if let Some(name) = values.borrow().get(i) {
-                    let _ = target.set_text(name);
-                }
-            },
-        )?;
-        arrow.widget().set_name(Some("comboArrow"))?;
-        arrow.widget().set_size_request(34, 34)?;
-        arrow.widget().connect_draw(|d| {
-            let a = d.widget.allocation();
-            if let Ok(rect) = PixelRect::new(a.x.into(), a.y.into(), 1, a.height.max(0) as u32) {
-                let _ = d.context.fill(rect, Pixel::new(199, 199, 199, 255));
-            }
-            false
-        })?;
-        add(&combo, arrow, false)?;
+        let choices = tk::combo_box::ComboBoxText::new_with_entry()?;
+        let model = choices.entry().ok_or("Missing embedding model entry")?;
+        model.set_text(&pe.model)?;
+        model.set_clipboard_services(Some(tk::entry::EntryClipboardServices {
+            clipboard: self.clipboard.clipboard.clone(),
+            context: self.runtime.context(),
+        }))?;
+        picker::entry_menu(&model, &self.window)?;
+        add(&model_row, choices.clone(), true)?;
         let url = self.input(
             &field("Custom URL (blank = Unsloth Studio):")?,
             &pe.custom_url,
@@ -329,7 +315,12 @@ impl Ui {
                         let _ = target.set_text(first);
                     }
                     let msg = format!("Found {} embedding model(s).", list.len());
-                    choices.replace(list);
+                    let text = target.editable().text();
+                    choices.remove_all();
+                    for name in list {
+                        let _ = choices.append_text(&name);
+                    }
+                    let _ = target.set_text(&text);
                     msg
                 },
             );

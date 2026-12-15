@@ -1276,6 +1276,7 @@ struct Inner {
     widget: WidgetState,
     editable: EditableModel,
     class: RefCell<Option<Rc<dyn EntryClass>>>,
+    search_owner: RefCell<Option<crate::search_entry::WeakSearchEntry>>,
     allocation: EntryAllocation,
     display: RefCell<EntryDisplayPolicy>,
     display_changed: Signal<EntryDisplayChange>,
@@ -1451,6 +1452,14 @@ impl Entry {
         Self::with_model_class(editable, |class| class)
     }
 
+    /// Subclass constructor: wrap receives the Entry widget class and returns the installed
+    /// class, which chains to it as a GTK subclass chains to its parent class.
+    pub(crate) fn with_class_wrapper(
+        text: &str,
+        wrap: impl FnOnce(Rc<dyn crate::widget::WidgetClass>) -> Rc<dyn crate::widget::WidgetClass>,
+    ) -> Result<Self, EntryError> {
+        Self::with_model_class(EditableModel::new(text)?, wrap)
+    }
 
     fn with_model_class(
         editable: EditableModel,
@@ -1465,6 +1474,7 @@ impl Entry {
                 ),
                 editable,
                 class: RefCell::new(None),
+                search_owner: RefCell::new(None),
                 allocation: EntryAllocation::default(),
                 display: RefCell::new(EntryDisplayPolicy::default()),
                 display_changed: Signal::new(),
@@ -1670,6 +1680,10 @@ impl Entry {
         }
     }
 
+    /// Keep a subclass failure for take_runtime_error.
+    pub(crate) fn record_error(&self, result: Result<(), EntryError>) {
+        self.record(result);
+    }
 
     pub fn take_runtime_error(&self) -> Option<EntryError> {
         self.inner.runtime_error.take()
@@ -1704,6 +1718,24 @@ impl Entry {
         self.ensure_interactive()?;
         self.get_buffer()?;
         self.ensure_interactive()
+    }
+
+    // A derived SearchEntry shares this exact base body. Its reverse identity is
+    // weak so a retained Entry cannot keep a retired derived class alive.
+    pub(crate) fn bind_search_owner(
+        &self,
+        owner: &crate::search_entry::SearchEntry,
+    ) -> Result<(), EntryError> {
+        if !self.widget().shares_state_with(&owner.widget()) {
+            return Err(EntryError::InvalidProperty);
+        }
+        self.inner.search_owner.replace(Some(owner.downgrade()));
+        Ok(())
+    }
+
+    pub(crate) fn search_owner(&self) -> Option<crate::search_entry::SearchEntry> {
+        let owner = self.inner.search_owner.borrow().clone();
+        owner.and_then(|owner| owner.upgrade())
     }
 
     fn attach_editable_forwarders(&self) {
@@ -6127,43 +6159,12 @@ impl EntryRenderer {
             .clip
             .intersection(bounds)
             .ok_or(EntryRenderError::UnsupportedPolicy("empty paint clip"))?;
-        // The general renderer resolves every fill at every pixel of the box. Glyphs
-        // take the cached coverage masks Label and TextView paint with instead.
-        use crate::vector_render::{VectorClippedFill, VectorFill, VectorPaint};
-        let mut glyphs = Vec::new();
-        let mut chrome = Vec::with_capacity(mixed.paints.len());
-        for paint in std::mem::take(&mut mixed.paints) {
-            match &paint.fill.paint {
-                VectorPaint::Solid(color) if paint.fill.path.glyph_shape != 0 => {
-                    glyphs.push(VectorClippedFill {
-                        fill: VectorFill {
-                            path: paint.fill.path.clone(),
-                            color: *color,
-                            rule: paint.fill.rule,
-                        },
-                        clip: paint.clip,
-                    });
-                }
-                _ => chrome.push(paint),
-            }
-        }
-        let vector = |paints: &[crate::vector_render::VectorClippedPaintFill]| {
-            context
-                .paint_vector_paints_with_compositing(
-                    paints,
-                    crate::vector_render::VectorCompositing::LinearSamples,
-                )
-                .map_err(|error| entry_render_failure("vector output", error))
-        };
-        vector(&chrome)?;
-        if !glyphs.is_empty()
-            && !context
-                .paint_gray_text(&[], &glyphs)
-                .map_err(|error| entry_render_failure("text output", error))?
-        {
-            let glyphs: Vec<_> = glyphs.into_iter().map(Into::into).collect();
-            vector(&glyphs)?;
-        }
+        context
+            .paint_vector_paints_with_compositing(
+                &mixed.paints,
+                crate::vector_render::VectorCompositing::LinearSamples,
+            )
+            .map_err(|error| entry_render_failure("vector output", error))?;
         for (rectangle, caret) in carets {
             if let Some(clip) = context.clip.intersection(rectangle) {
                 let mut narrow = context.clone();
@@ -6704,7 +6705,9 @@ impl crate::widget::WidgetClass for EntryWidgetClass {
         if event.widget.is_destroyed() {
             return false;
         }
-        false
+        self.entry()
+            .and_then(|entry| entry.search_owner())
+            .is_some_and(|search| search.dispatch_binding_event(&event.event))
     }
 }
 

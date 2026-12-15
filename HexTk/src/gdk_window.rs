@@ -1929,6 +1929,15 @@ impl GdkWindow {
         }
     }
 
+    pub(crate) async fn gl_visual_config(
+        &self,
+    ) -> Result<crate::x11::X11GlxVisualConfig, GdkWindowError> {
+        match self.core(X11CoreWindowOperation::GlxVisualConfig).await? {
+            X11CoreWindowResult::GlxVisualConfig(config) => Ok(config),
+            _ => Err(GdkWindowError::WrongReply),
+        }
+    }
+
     pub async fn get_visual(&self) -> Result<crate::x11::X11Visual, GdkWindowError> {
         self.live()?;
         if let Some(visual) = self.0.native_visual.get() {
@@ -4866,6 +4875,12 @@ impl GdkWindow {
                     .collect::<Result<Vec<_>, _>>()
             })
             .transpose()?;
+        if kind == X11ShapeKind::Bounding && self.0.display.0.worker.is_wayland() {
+            self.0.raster.rounded.set([0.0; 4]);
+            *self.0.raster.bounding.borrow_mut() = rectangles.as_ref().map(|rects| {
+                GdkWindowInputShape { rectangles: Some(rects.clone()), x, y }
+            });
+        }
         let input = kind == X11ShapeKind::Input;
         let operation = if input && self.0.pass_through.get() {
             *self.0.pass_through_restore.borrow_mut() =
@@ -4906,6 +4921,10 @@ impl GdkWindow {
         self.live()?;
         let scale = self.get_scale_factor();
         let factor = f64::from(scale.numerator()) / f64::from(scale.denominator());
+        if self.0.display.0.worker.is_wayland() {
+            self.0.raster.bounding.take();
+            self.0.raster.rounded.set(logical_radii);
+        }
         let has_radius = logical_radii
             .iter()
             .any(|radius| radius.is_finite() && *radius * factor > 0.5);
@@ -5999,6 +6018,8 @@ enum GpuWindowSlot {
 
 #[derive(Default)]
 struct GdkWindowRaster {
+    rounded: Cell<[f64; 4]>,
+    bounding: RefCell<Option<GdkWindowInputShape>>,
     backing_epoch: Cell<u64>,
     backing_dimensions: Cell<Option<PixelDimensions>>,
     last_configured: Cell<Option<(X11WindowGeometry, X11Request)>>,
@@ -6058,10 +6079,31 @@ struct GdkFrameUpload {
     complete: bool,
 }
 
+// Keep the last pass for each Wayland surface until all its virtual children
+// have drawn. Earlier passes update only the persistent GPU image. Keeping
+// passes separate preserves their scissors, clears and per-pass atlas limits.
+#[derive(Default)]
+struct GpuFrameBatch(BTreeMap<u32, (GdkWindow, crate::gpu::GpuDrawList)>);
+
+impl GpuFrameBatch {
+    fn record(&mut self, window: &GdkWindow, list: crate::gpu::GpuDrawList) {
+        let key = window.native_window().id();
+        if let Some((previous, pass)) = self.0.insert(key, (window.clone(), list)) {
+            previous.render_gpu_pass(&pass, false);
+        }
+    }
+
+    fn present(self) {
+        for (_, (window, pass)) in self.0 {
+            window.render_gpu_pass(&pass, true);
+        }
+    }
+}
+
 impl GdkFrameUpload {
-    async fn submit(mut self) -> Result<(), GdkWindowError> {
+    async fn submit(mut self, batch: Option<&mut GpuFrameBatch>) -> Result<(), GdkWindowError> {
         let window = &self.context.0.window;
-        let result = window.upload_frame(&self.context).await;
+        let result = window.upload_frame(&self.context, batch).await;
         self.complete = result.is_ok();
         let bounds = self.context.0.surface.borrow().dimensions().bounds();
         if self.complete && self.context.0.clip.rectangles() == [bounds] {
@@ -6585,7 +6627,7 @@ impl GdkWindow {
     /// Revoke paint access, then upload while retaining the backing claim. Failed or canceled
     /// uploads leave full damage; superseded backing identities cannot submit later rectangles.
     pub async fn end_draw_frame(&self, context: GdkDrawingContext) -> Result<(), GdkWindowError> {
-        self.finish_drawing(context)?.submit().await
+        self.finish_drawing(context)?.submit(None).await
     }
 
     fn finish_drawing(&self, context: GdkDrawingContext) -> Result<GdkFrameUpload, GdkWindowError> {
@@ -6817,15 +6859,16 @@ impl GdkWindow {
         }
     }
 
-    fn try_gpu_render_list(&self, list: &crate::gpu::GpuDrawList) -> bool {
+    fn render_gpu_pass(&self, list: &crate::gpu::GpuDrawList, present: bool) -> bool {
         let mut slot = self.0.raster.gpu.borrow_mut();
         let rendered = match slot.as_mut() {
             Some(GpuWindowSlot::Active(presenter)) if presenter.supports_draw_list() => {
-                presenter.render_draw_list(list).is_ok()
+                presenter.render_pass(list, present).is_ok()
             }
             _ => return false,
         };
         if !rendered {
+            self.0.raster.full_damage.set(true);
             *slot = Some(GpuWindowSlot::Disabled);
         }
         rendered
@@ -6899,7 +6942,11 @@ impl GdkWindow {
     /// toplevel is GPU-accelerated (Vulkan/EGL), attaching a `wl_shm` CPU buffer to the same
     /// `wl_surface` violates explicit sync (`wp_linux_drm_syncobj_surface_v1`). Instead, composite
     /// the child's clipped damage rects directly into the toplevel's persistent GPU framebuffer.
-    fn try_wayland_child_gpu_present(&self, context: &GdkDrawingContext) -> bool {
+    fn try_wayland_child_gpu_present(
+        &self,
+        context: &GdkDrawingContext,
+        batch: Option<&mut GpuFrameBatch>,
+    ) -> bool {
         if !self.0.display.0.worker.is_wayland()
             || self.0.window_type.get() == GdkNativeWindowType::Toplevel
         {
@@ -6954,7 +7001,12 @@ impl GdkWindow {
         if !presenter.supports_draw_list() {
             return true;
         }
-        if presenter.needs_full_redraw(top_w, top_h) {
+        // The initial parent pass may be queued in this very frame. Recording
+        // the first child will execute it before any child pixels are drawn.
+        let parent_queued = batch.as_ref()
+            .is_some_and(|b| b.0.contains_key(&toplevel.native_window().id()));
+        if presenter.needs_full_redraw(top_w, top_h) && !parent_queued
+        {
             // Toplevel hasn't painted its initial GPU frame yet; never touch wl_shm on its surface.
             toplevel.0.raster.full_damage.set(true);
             return true;
@@ -7027,6 +7079,7 @@ impl GdkWindow {
             if let Ok(dst_rect) =
                 PixelRect::new(i64::from(dx0), i64::from(dy0), cw as u32, ch as u32)
             {
+                self.clip_wayland_pixels(&mut pixels, sx0 as i64, sy0 as i64, cw);
                 union_x0 = union_x0.min(dx0);
                 union_y0 = union_y0.min(dy0);
                 union_x1 = union_x1.max(dx1);
@@ -7051,14 +7104,46 @@ impl GdkWindow {
         ) {
             list.clip = damage_clip;
         }
-        let _ = presenter.render_draw_list(&list);
+        drop(slot);
+        if let Some(batch) = batch {
+            batch.record(&toplevel, list);
+        } else {
+            toplevel.render_gpu_pass(&list, true);
+        }
         true
     }
 
-    async fn upload_frame(&self, context: &GdkDrawingContext) -> Result<(), GdkWindowError> {
+    async fn upload_frame(
+        &self,
+        context: &GdkDrawingContext,
+        batch: Option<&mut GpuFrameBatch>,
+    ) -> Result<(), GdkWindowError> {
         self.check_upload_backing(context)?;
-        if let Some(list) = context.take_gpu_draw_list() {
-            if self.try_gpu_render_list(&list) {
+        if let Some(mut list) = context.take_gpu_draw_list() {
+            // Recording uses the bounding box of disjoint damage. Clearing
+            // that entire box would erase clean child windows between e.g.
+            // the tab bar and status line. Use one scissor per dirty rect,
+            // keeping all but the final pass offscreen. A fresh framebuffer
+            // still needs the full pass requested by the renderer.
+            let damage = context.0.clip.rectangles();
+            if damage.len() > 1
+                && self.begin_gpu_2d_frame(list.width, list.height, context.0.alpha) == Some(false)
+            {
+                if let Some((last, earlier)) = damage.split_last() {
+                    for &rect in earlier {
+                        list.clip = rect;
+                        if !self.render_gpu_pass(&list, false) {
+                            return Ok(());
+                        }
+                    }
+                    list.clip = *last;
+                }
+            }
+            if let Some(batch) = batch {
+                batch.record(self, list);
+                return Ok(());
+            }
+            if self.render_gpu_pass(&list, true) {
                 return Ok(());
             }
             // GPU rendering failed mid-frame: mark full damage so the next frame repaints
@@ -7099,7 +7184,7 @@ impl GdkWindow {
         if self.try_gpu_present(&context.0.surface.borrow(), context.0.alpha, dirty) {
             return Ok(());
         }
-        if self.try_wayland_child_gpu_present(context) {
+        if self.try_wayland_child_gpu_present(context, batch) {
             return Ok(());
         }
         let graphics = self.graphics_context().await?;
@@ -7120,6 +7205,43 @@ impl GdkWindow {
             self.check_upload_backing(context)?;
         }
         Ok(())
+    }
+
+    // The popup, viewport and scrolling bin all paint into one Wayland surface.
+    // Apply ancestor shapes in window coordinates, including on partial redraws.
+    fn clip_wayland_pixels(&self, pixels: &mut [RgbaPixel], mut x: i64, mut y: i64, stride: usize) {
+        let mut window = self.clone();
+        for _ in 0..64 {
+            let Some((dx, dy, w, h)) = window.cached_physical_bounds() else { break };
+            let radii = window.0.raster.rounded.get();
+            if radii.iter().any(|&r| r > 0.0) {
+                let scale = window.get_scale_factor();
+                let factor = f64::from(scale.numerator()) / f64::from(scale.denominator());
+                clip_rounded_pixels(pixels, stride, x, y, w, h, radii.map(|r| r * factor));
+            }
+            if let Some(GdkWindowInputShape { rectangles: Some(rects), x: sx, y: sy }) =
+                window.0.raster.bounding.borrow().as_ref()
+            {
+                for (row, line) in pixels.chunks_mut(stride).enumerate() {
+                    let py = y + row as i64 - i64::from(*sy);
+                    let spans = rects.iter().filter(|r| r.y() <= py && py < r.bottom())
+                        .map(|r| (r.x(), r.right())).collect::<Vec<_>>();
+                    let mut start = x - i64::from(*sx);
+                    for px in line {
+                        if !spans.iter().any(|&(l, r)| l <= start && start < r) {
+                            *px = RgbaPixel::TRANSPARENT;
+                        }
+                        start += 1;
+                    }
+                }
+            }
+            let Some(id) = window.0.native_parent.get() else { break };
+            let Some(parent) = self.0.display.0.windows.borrow().get(&id).and_then(Weak::upgrade)
+                else { break };
+            x += i64::from(dx);
+            y += i64::from(dy);
+            window = GdkWindow(parent);
+        }
     }
 
     fn surface_upload(
@@ -7150,6 +7272,9 @@ impl GdkWindow {
             } else {
                 pixels.extend(row.iter().map(|pixel| pixel.source_over(clear_bg)));
             }
+        }
+        if self.0.display.0.worker.is_wayland() {
+            self.clip_wayland_pixels(&mut pixels, clip.x(), clip.y(), clip.width() as usize);
         }
         Ok(X11Operation::UploadSurface {
             window: self.native_window(),
@@ -7538,6 +7663,7 @@ impl GdkWindow {
         let registered = update_children
             .then(|| self.0.display.registered())
             .unwrap_or_default();
+        let shared_surface = self.0.display.0.worker.is_wayland();
         let mut affected = Vec::new();
         let mut pending = vec![self.clone()];
         while let Some(window) = pending.pop() {
@@ -7551,14 +7677,13 @@ impl GdkWindow {
                     })
                     .cloned(),
             );
-            // A clean child has no damage to clip, so it needs no geometry round trip.
-            if !window.0.raster.full_damage.get() && window.0.raster.dirty.borrow().is_empty() {
-                continue;
-            }
             affected.push(window);
         }
         let mut uploads = Vec::with_capacity(affected.len());
         for window in affected {
+            if !window.0.raster.full_damage.get() && window.0.raster.dirty.borrow().is_empty() {
+                continue;
+            }
             if window.is_destroyed()
                 || window.0.input_only
                 || window.0.raster.freeze.get() != 0
@@ -7594,12 +7719,96 @@ impl GdkWindow {
                     pending.await;
                 }
             }
+            if shared_surface {
+                // Virtual children have no independent compositor layer. When the
+                // parent clears its backing (including a new GPU framebuffer),
+                // repaint the intersecting child pixels within this same frame.
+                let full = context.0.gpu_draw_list.borrow().as_ref().is_some_and(|list| {
+                    window.begin_gpu_2d_frame(list.width, list.height, context.0.alpha) == Some(true)
+                });
+                let damage = if full {
+                    GdkWindowRegion::new([context.0.surface.borrow().dimensions().bounds()])
+                } else {
+                    region
+                };
+                for child in &registered {
+                    if child.0.native_parent.get() != Some(window.native_window().id())
+                        || child.0.input_only || !child.0.mapped.get() || child.is_destroyed()
+                    {
+                        continue;
+                    }
+                    if let Some((x, y, _, _)) = child.cached_physical_bounds() {
+                        child.commit_invalidation(damage.translated(-i64::from(x), -i64::from(y))?);
+                    }
+                }
+            }
             uploads.push(window.finish_drawing(context)?);
         }
+        #[cfg(target_os = "linux")]
+        let batch = if uploads.len() > 1 {
+            self.0.display.0.worker.begin_wayland_frame()
+        } else {
+            None
+        };
+        let mut gpu = (uploads.len() > 1 && self.0.display.0.worker.is_wayland())
+            .then(GpuFrameBatch::default);
         for upload in uploads {
-            upload.submit().await?;
+            upload.submit(gpu.as_mut()).await?;
+        }
+        if let Some(gpu) = gpu {
+            gpu.present();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(batch) = batch {
+            drop(batch);
+            self.execute(X11Operation::Desktop(X11DesktopOperation::Flush)).await?;
         }
         Ok(())
+    }
+}
+
+fn normalized_corner_radii(w: f64, h: f64, radii: [f64; 4]) -> [f64; 4] {
+    let mut r = radii.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 });
+    let ratio = |extent: f64, sum: f64| {
+        if sum > extent && sum > 0.0 {
+            extent / sum
+        } else {
+            1.0
+        }
+    };
+    let factor = ratio(w, r[0] + r[1])
+        .min(ratio(w, r[3] + r[2]))
+        .min(ratio(h, r[0] + r[3]))
+        .min(ratio(h, r[1] + r[2]));
+    for value in &mut r {
+        *value *= factor;
+    }
+    r
+}
+
+// CSS order is top left, top right, bottom right, bottom left. Cap coverage
+// instead of multiplying it twice when the outer window and bin share an edge.
+fn clip_rounded_pixels(
+    pixels: &mut [RgbaPixel], stride: usize, x: i64, y: i64, w: i32, h: i32, radii: [f64; 4],
+) {
+    let radii = normalized_corner_radii(f64::from(w), f64::from(h), radii);
+    for (corner, r) in radii.into_iter().enumerate() {
+        if r <= 0.0 { continue; }
+        let right = matches!(corner, 1 | 2);
+        let bottom = corner >= 2;
+        let cx = if right { f64::from(w) - r } else { r };
+        let cy = if bottom { f64::from(h) - r } else { r };
+        let cols = if right { (cx.floor() as i64 - x).max(0) as usize..stride }
+            else { 0..stride.min((cx.ceil() as i64 - x).max(0) as usize) };
+        for (row, line) in pixels.chunks_exact_mut(stride).enumerate() {
+            let dy = (y + row as i64) as f64 + 0.5 - cy;
+            if (dy > 0.0) != bottom { continue; }
+            for col in cols.clone() {
+                let dx = (x + col as i64) as f64 + 0.5 - cx;
+                let coverage = (r + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0);
+                line[col].alpha = line[col].alpha.min((255.0 * coverage).round() as u8);
+            }
+        }
     }
 }
 
@@ -12318,21 +12527,7 @@ pub(crate) fn rounded_rect_scanlines(width: u32, height: u32, radii: [f64; 4]) -
     }
     let w = f64::from(width);
     let h = f64::from(height);
-    let mut r = radii.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 });
-    let ratio = |extent: f64, sum: f64| {
-        if sum > extent && sum > 0.0 {
-            extent / sum
-        } else {
-            1.0
-        }
-    };
-    let factor = ratio(w, r[0] + r[1])
-        .min(ratio(w, r[3] + r[2]))
-        .min(ratio(h, r[0] + r[3]))
-        .min(ratio(h, r[1] + r[2]));
-    for value in &mut r {
-        *value *= factor;
-    }
+    let r = normalized_corner_radii(w, h, radii);
     let [tl, tr, br, bl] = r;
     let mut rects: Vec<PixelRect> = Vec::new();
     let corner_inset = |dy_from_edge: f64, radius: f64| -> u32 {
@@ -12375,4 +12570,28 @@ pub(crate) fn rounded_rect_scanlines(width: u32, height: u32, radii: [f64; 4]) -
         }
     }
     rects
+}
+
+#[cfg(test)]
+mod popup_clip_tests {
+    use super::*;
+
+    #[test]
+    fn popup_shape_survives_partial_and_nested_child_updates() {
+        let radii = [6.0, 5.0, 4.0, 3.0];
+        let mut frame = vec![RgbaPixel::BLACK; 20 * 16];
+        clip_rounded_pixels(&mut frame, 20, 0, 0, 20, 16, radii);
+        for corner in [0, 19, 300, 319] {
+            assert_eq!(frame[corner].alpha, 0);
+        }
+        assert_eq!(frame[170].alpha, 255);
+        assert!(frame.iter().any(|p| p.alpha > 0 && p.alpha < 255));
+        let mut child = vec![RgbaPixel::BLACK; 8 * 6];
+        for _ in 0..2 {
+            clip_rounded_pixels(&mut child, 8, 12, 10, 20, 16, radii);
+        }
+        for (row, expected) in frame.chunks_exact(20).skip(10).enumerate() {
+            assert_eq!(&child[row * 8..row * 8 + 8], &expected[12..]);
+        }
+    }
 }

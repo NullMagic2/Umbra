@@ -64,7 +64,7 @@ pub(super) struct Syntax {
     pending: HashMap<PathBuf, ThemeFile>,
     disk_changed: bool,
     choices: Vec<ThemeChoice>,
-    theme: Button,
+    theme: Selector,
     delete: Button,
     colors: [Color; 5],
     flags: [CheckButton; 6],
@@ -165,8 +165,12 @@ impl Syntax {
             .ok_or("Missing syntax theme")?;
         self.base = file.base_path;
         let selected = self.choices.iter().find(|t| t.path == self.base);
-        self.theme
-            .set_label(selected.map_or("Default", |t| t.display_name.as_str()))?;
+        let mut names = vec!["Default".to_string()];
+        names.extend(self.choices.iter().map(|c| c.display_name.clone()));
+        self.theme.set(
+            &names,
+            selected.map_or("Default", |t| t.display_name.as_str()),
+        )?;
         self.delete.widget().set_sensitive(selected.is_some())?;
         self.data = self.pending.get(&self.base).cloned().unwrap_or(file.data);
         ensure_editable_theme_items(&mut self.data);
@@ -287,18 +291,9 @@ impl Ui {
         let toolbar = line(&group_row)?;
         toolbar.set_spacing(8)?;
         label(&toolbar, "Language:", false)?;
-        let choice = |title: &str| -> Result<Button> {
-            let b = Button::new(title);
-            b.widget().set_name(Some("choice"))?;
-            b.widget().set_size_request(155, 34)?;
-            b.set_xalign(0.)?;
-            panel::frame(&b.widget(), panel::Frame::Choice)?;
-            add(&toolbar, b.clone(), true)?;
-            Ok(b)
-        };
-        let language = choice(&active)?;
+        let language = Selector::new(&toolbar, 155)?;
         label(&toolbar, "Theme:", false)?;
-        let theme = choice("Default")?;
+        let theme = Selector::new(&toolbar, 155)?;
         let save = action_face(&toolbar, "Save as theme…", 134)?;
         let delete = action_face(&toolbar, "Delete theme", 120)?;
 
@@ -376,7 +371,7 @@ impl Ui {
         label(&actions, "", true)?;
         let editor = Rc::new(RefCell::new(Syntax {
             store,
-            lang: active,
+            lang: active.clone(),
             settings: self.model.settings.clone(),
             key: String::new(),
             base: Default::default(),
@@ -404,58 +399,36 @@ impl Ui {
         editor.borrow_mut().load()?;
         let options = languages.clone();
         let weak = Rc::downgrade(&editor);
-        bind_menu(
-            &self.runtime,
-            &language,
-            move || options.clone(),
-            move |i| {
-                if let Some(editor) = weak.upgrade() {
-                    let mut d = editor.borrow_mut();
-                    if let Err(e) = d.stash().and_then(|_| {
-                        d.lang = languages[i].clone();
-                        d.load()
-                    }) {
-                        eprintln!("{e}");
-                    }
+        language.set(&options, &active)?;
+        language.changed(move |i| {
+            if let Some(editor) = weak.upgrade() {
+                let mut d = editor.borrow_mut();
+                if let Err(e) = d.stash().and_then(|_| {
+                    d.lang = languages[i].clone();
+                    d.load()
+                }) {
+                    eprintln!("{e}");
                 }
-            },
-        )?;
+            }
+        });
         let weak = Rc::downgrade(&editor);
-        let options = weak.clone();
-        bind_menu(
-            &self.runtime,
-            &theme,
-            move || {
-                let mut names = vec!["Default".into()];
-                if let Some(editor) = options.upgrade() {
-                    names.extend(
-                        editor
-                            .borrow()
-                            .choices
-                            .iter()
-                            .map(|c| c.display_name.clone()),
-                    );
+        theme.changed(move |i| {
+            if let Some(editor) = weak.upgrade() {
+                let mut d = editor.borrow_mut();
+                if let Err(e) = d.stash().and_then(|_| {
+                    let name = if i == 0 {
+                        "default".into()
+                    } else {
+                        d.choices[i - 1].safe_name.clone()
+                    };
+                    let key = d.key.clone();
+                    d.settings.set_theme_for(key, name);
+                    d.load()
+                }) {
+                    eprintln!("{e}");
                 }
-                names
-            },
-            move |i| {
-                if let Some(editor) = weak.upgrade() {
-                    let mut d = editor.borrow_mut();
-                    if let Err(e) = d.stash().and_then(|_| {
-                        let name = if i == 0 {
-                            "default".into()
-                        } else {
-                            d.choices[i - 1].safe_name.clone()
-                        };
-                        let key = d.key.clone();
-                        d.settings.set_theme_for(key, name);
-                        d.load()
-                    }) {
-                        eprintln!("{e}");
-                    }
-                }
-            },
-        )?;
+            }
+        });
         let bind = |b: Button,
                     title: &'static str,
                     initial: Option<&'static str>,

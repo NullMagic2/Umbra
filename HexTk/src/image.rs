@@ -1113,6 +1113,36 @@ impl Image {
         Ok(image)
     }
 
+    // Composite widgets keep the named descriptor even before theme pixels exist; caller resources
+    // fill the raster cache without changing it, and an unresolved request is not a text child.
+    pub(crate) fn new_from_named_resource(
+        name: &str,
+        size: IconSize,
+        pixels: Option<Arc<ImagePixels>>,
+    ) -> Result<Self, ImageError> {
+        validate_image_icon_name(name)?;
+        if size.0 < 0 {
+            return Err(ImageError::InvalidSource);
+        }
+        let storage = pixels.map_or(ImageStorage::Empty, ImageStorage::Pixels);
+        let image = Self::with_content(
+            storage,
+            Some(ImageOrigin::Icon(ImageIcon::Name(Arc::from(name)))),
+        );
+        let dimensions = image
+            .inner
+            .icon_sizes
+            .lookup(size)
+            .map(|(width, height)| icon_dimensions(width, height))
+            .transpose()?;
+        {
+            let mut snapshot = image.inner.snapshot.borrow_mut();
+            let snapshot = Rc::make_mut(&mut *snapshot);
+            snapshot.icon_size = size;
+            snapshot.pending_icon_dimensions = dimensions;
+        }
+        Ok(image)
+    }
 
     pub fn new_from_png(bytes: &[u8], options: PngDecodeOptions) -> Result<Self, ImageError> {
         let pixels = Arc::new(ImagePixels::from_png(bytes, options)?);

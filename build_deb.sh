@@ -97,11 +97,11 @@ install -m 0644 "$SCRIPT_DIR/README.md" \
     "$STAGE_DIR/usr/share/doc/${PKG_NAME}/README.md"
 
 install -m 0644 "$SCRIPT_DIR/LICENSE" "$STAGE_DIR/usr/share/doc/${PKG_NAME}/copyright"
-install -m 0644 "$SCRIPT_DIR/HexTk/COPYING" "$STAGE_DIR/usr/share/doc/${PKG_NAME}/HexTk-LGPL"
+install -m 0644 "$SCRIPT_DIR/HexTk/LICENSE" "$STAGE_DIR/usr/share/doc/${PKG_NAME}/HexTk-LGPL"
 install -m 0644 "$SCRIPT_DIR/HarfRust/LICENSE" "$STAGE_DIR/usr/share/doc/${PKG_NAME}/HarfRust-LICENSE"
 # Ship the exact sources so a user can modify HexTk and relink the static binary.
 tar --exclude=target --exclude=.git --exclude=HexTk/src/bin -czf "$STAGE_DIR/usr/share/doc/${PKG_NAME}/source.tar.gz" \
-    Cargo.toml Cargo.lock LICENSE src CodeGraph HexTk HarfRust bitflags build.sh build_deb.sh clean_build.sh resources README.md syntax_highlight_modules
+    .cargo/config.toml Cargo.toml Cargo.lock LICENSE src CodeGraph HexTk HarfRust bitflags build.sh build_deb.sh clean_build.sh resources README.md syntax_highlight_modules
 
 # Detect exact Ubuntu/Debian runtime shared-library dependencies from the compiled ELF binary.
 DEPENDS=""
@@ -131,12 +131,12 @@ Section: editors
 Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE}
-Depends: ${DEPENDS}, python3, libglib2.0-bin, fonts-dejavu-core
-Suggests: ffmpeg, xwayland
+Depends: ${DEPENDS}, python3, libglib2.0-bin, fonts-dejavu-core, libwayland-client0, libwayland-cursor0, libxkbcommon0, libx11-6
+Suggests: cups-client, libvulkan1, libegl1, libgles2 | libgl1, libwayland-egl1, ffmpeg, xwayland
 Maintainer: Umbra Code Editor Maintainers <umbra@localhost>
 Description: Native Rust code editor with HexTk UI and CodeGraph AI context
  Umbra Code Editor is a native desktop code editor written in Rust using
- bundled HexTk (X11 and XWayland), CodeGraph structural indexing, Python-compatible
+ bundled HexTk (native Wayland and X11), CodeGraph structural indexing, Python-compatible
  syntax themes, and local AI coding assistant support for Unsloth Studio and
  Strata.
 EOF

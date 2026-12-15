@@ -744,6 +744,12 @@ impl Container {
         metadata: ContainerClassMetadata,
     ) -> Self {
         let container = Self::with_body_component(WidgetBox::new(orientation, 0), class, metadata);
+        let style = container.widget().style_class();
+        let accessible_type =
+            crate::accessibility::ContainerAccessible::derive_type(&style.accessible_type());
+        style
+            .set_accessible_type(&accessible_type)
+            .expect("fresh container accessible class");
         let body_source = container.downgrade();
         container
             .widget()
@@ -946,6 +952,13 @@ impl Container {
                 self.inner.class.remove(self, child)
             }
         });
+        if let Some(accessible) = self.widget().peek_accessible() {
+            let _ = if added {
+                accessible.container_child_added(self, child)
+            } else {
+                accessible.container_child_removed(self, child)
+            };
+        }
         result
     }
 
@@ -1654,6 +1667,12 @@ impl Container {
         }
     }
 
+    pub(crate) fn retire_focus_adjustments(&self) {
+        if self.widget().is_destroyed() {
+            self.inner.horizontal.take();
+            self.inner.vertical.take();
+        }
+    }
 
     pub fn focus_hadjustment(&self) -> Option<Adjustment> {
         self.inner.horizontal.borrow().clone()
@@ -2676,3 +2695,29 @@ pub(crate) fn wait_window<T>(
         .map_err(crate::gdk_window::GdkWindowError::Worker)??)
 }
 
+/// Delivers the synthetic configure event GTK windowed widgets send after resizing their
+/// window: the widget allocation on its window, through the widget event signals.
+pub(crate) fn send_configure(
+    widget: &WidgetState,
+    window: &crate::gdk_window::GdkWindow,
+) -> Result<bool, crate::widget::WidgetNativeError> {
+    let event = crate::gdk_event::GdkEvent::native_configure(window, widget.allocation())?;
+    Ok(widget.emit_event(&event, true))
+}
+
+pub(crate) fn draw_css_outline(
+    style: &crate::css::CssComputedStyle,
+    context: &crate::widget::WidgetDrawContext,
+    allocation: GdkRectangle,
+) -> Result<(), crate::widget::WidgetClassError> {
+    if allocation.width <= 0 || allocation.height <= 0 {
+        return Ok(());
+    }
+    let bounds = crate::geometry::PixelRect::new(
+        allocation.x.into(), allocation.y.into(), allocation.width as u32, allocation.height as u32,
+    ).map_err(class_drawing)?;
+    let mut painter = crate::css_paint::CssBoxPainter::new(context.clip, Default::default())
+        .map_err(class_drawing)?;
+    painter.paint_outline(style, bounds).map_err(class_drawing)?;
+    context.paint_vector_paints(&painter.into_fills()).map_err(class_drawing)
+}

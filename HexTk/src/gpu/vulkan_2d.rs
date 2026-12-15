@@ -1247,7 +1247,7 @@ impl Vulkan2dState {
         Ok(())
     }
 
-    pub(super) fn render(win: &mut VulkanWindow, list: &GpuDrawList) -> Result<(), GpuError> {
+    pub(super) fn render(win: &mut VulkanWindow, list: &GpuDrawList, present: bool) -> Result<(), GpuError> {
         let w = list.width.max(1);
         let h = list.height.max(1);
         let wf = w as f32;
@@ -1400,7 +1400,7 @@ impl Vulkan2dState {
                 }
             }
 
-            let (image_index, swap_image) = win.acquire_swap_image(w, h, false)?;
+            let swap = present.then(|| win.acquire_swap_image(w, h, false)).transpose()?;
             let cmd = win.begin_one_time_command();
             let subres = VkImageSubresourceRange {
                 aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
@@ -1746,9 +1746,11 @@ impl Vulkan2dState {
                 win.rgba_image_initialized = true;
             }
 
-            // 5) Blit rgba_image (already TRANSFER_SRC_OPTIMAL from render pass finalLayout) to swapchain & present!
-            win.blit_rgba_and_present(swap_image, image_index, w, h, false)?;
-            Ok(())
+            if let Some((image_index, swap_image)) = swap {
+                win.blit_rgba_and_present(swap_image, image_index, w, h, false)
+            } else {
+                win.submit_offscreen()
+            }
         })();
         win.vk2d = Some(state);
         res

@@ -569,6 +569,7 @@ impl Drop for CellNotificationFreeze {
 
 struct RendererClassTypeInner {
     implementation: Rc<dyn CellRendererClass>,
+    accessible: RefCell<crate::accessibility::CellAccessibleType>,
 }
 
 #[derive(Clone)]
@@ -576,11 +577,23 @@ pub struct CellRendererClassType(Rc<RendererClassTypeInner>);
 
 impl CellRendererClassType {
     pub fn new(implementation: Rc<dyn CellRendererClass>) -> Self {
-        Self(Rc::new(RendererClassTypeInner { implementation }))
+        Self(Rc::new(RendererClassTypeInner {
+            implementation,
+            accessible: RefCell::new(crate::accessibility::CellAccessibleType::renderer()),
+        }))
     }
 
     pub fn same_class(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub fn accessible_type(&self) -> crate::accessibility::CellAccessibleType {
+        self.0.accessible.borrow().clone()
+    }
+
+    pub fn set_accessible_type(&self, accessible: &crate::accessibility::CellAccessibleType) {
+        let retired = self.0.accessible.replace(accessible.clone());
+        drop(retired);
     }
 }
 
@@ -1463,6 +1476,7 @@ fn rectangle_fill(
 enum CellEditorControl {
     Entry,
     Combo(crate::combo_box::ComboBox),
+    Spin(crate::spin_button::SpinButton),
 }
 
 // renderer is set when a renderer starts editing with this editor; completion stops that
@@ -1574,6 +1588,13 @@ impl CellEditable {
     pub fn combo_box(&self) -> Option<crate::combo_box::ComboBox> {
         match &self.inner.control {
             CellEditorControl::Combo(combo) => Some(combo.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn spin_button(&self) -> Option<crate::spin_button::SpinButton> {
+        match &self.inner.control {
+            CellEditorControl::Spin(spin) => Some(spin.clone()),
             _ => None,
         }
     }
@@ -3563,6 +3584,7 @@ const CELL_PROGRESS_ACTIVITY_CYCLE: i64 = 24;
 const CELL_PROGRESS_ACTIVITY_HALF: i64 = 12;
 const CELL_PROGRESS_ACTIVITY_TRAVEL: i64 = 15;
 const CELL_PROGRESS_MIN_ACTIVITY_WIDTH: i64 = 2;
+const CELL_SPINNER_CYCLE_STEPS: u64 = 12;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CellProgressSnapshot {
@@ -3950,6 +3972,175 @@ impl CellRendererClass for ProgressClass {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CellSpinnerSnapshot {
+    pub active: bool,
+    pub pulse: u32,
+    pub size: crate::icon_set::IconSize,
+}
+
+struct SpinnerCellClass {
+    state: Cell<CellSpinnerSnapshot>,
+    sizes: crate::icon_set::IconSizes,
+}
+
+#[derive(Clone)]
+pub struct CellRendererSpinner {
+    renderer: CellRenderer,
+    class: Rc<SpinnerCellClass>,
+}
+
+impl Default for CellRendererSpinner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CellRendererSpinner {
+    pub fn new() -> Self {
+        let class = Rc::new(SpinnerCellClass {
+            state: Cell::new(CellSpinnerSnapshot {
+                active: false,
+                pulse: 0,
+                size: crate::icon_set::IconSize::MENU,
+            }),
+            sizes: crate::icon_set::IconSizes::new(),
+        });
+        Self {
+            renderer: CellRenderer::new(class.clone()),
+            class,
+        }
+    }
+
+    pub fn renderer(&self) -> CellRenderer {
+        self.renderer.clone()
+    }
+
+    pub fn snapshot(&self) -> CellSpinnerSnapshot {
+        self.class.state.get()
+    }
+
+    pub fn icon_sizes(&self) -> crate::icon_set::IconSizes {
+        self.class.sizes.clone()
+    }
+}
+
+impl CellRendererClass for SpinnerCellClass {
+    fn get_size(
+        &self,
+        renderer: &CellRenderer,
+        _context: &CellRenderContext,
+    ) -> Result<CellDimensions, CellRendererError> {
+        let (width, height) = self
+            .sizes
+            .lookup(self.state.get().size)
+            .ok_or(CellRendererError::InvalidMetrics)?;
+        let (xpad, ypad) = renderer.get_padding();
+        Ok(CellDimensions {
+            width: width.max(0) as u32 + u32::from(xpad) * 2,
+            height: height.max(0) as u32 + u32::from(ypad) * 2,
+        })
+    }
+
+    fn render(
+        &self,
+        renderer: &CellRenderer,
+        context: &CellRenderContext,
+        activation: &CellActivation,
+    ) -> Result<CellPaint, CellRendererError> {
+        let state = self.state.get();
+        if !state.active {
+            return Ok(CellPaint::default());
+        }
+        let size = self.get_size(renderer, context)?;
+        let (x, y) = offsets(
+            &renderer.snapshot(),
+            context.direction,
+            activation.cell_area,
+            size,
+        );
+        let (xpad, ypad) = renderer.get_padding();
+        let bounds = PixelRect::new(
+            cell_offset_origin(activation.cell_area.x(), i64::from(x), xpad)?,
+            cell_offset_origin(activation.cell_area.y(), i64::from(y), ypad)?,
+            size.width.saturating_sub(u32::from(xpad) * 2),
+            size.height.saturating_sub(u32::from(ypad) * 2),
+        )
+        .map_err(source)?;
+        let spinner = crate::spinner::Spinner::new();
+        spinner.widget().set_visible(true).map_err(source)?;
+        spinner.start().map_err(source)?;
+        let identity = spinner
+            .animation_id()
+            .ok_or(CellRendererError::InvalidMetrics)?;
+        let phase = u64::from(state.pulse) % CELL_SPINNER_CYCLE_STEPS;
+        spinner.advance_frame(identity, 0).map_err(source)?;
+        spinner
+            .advance_frame(
+                identity,
+                phase * crate::spinner::DEFAULT_SPINNER_PERIOD_NS / CELL_SPINNER_CYCLE_STEPS,
+            )
+            .map_err(source)?;
+        let geometry = spinner
+            .allocate(bounds, crate::spinner::SpinnerLayoutMetrics::unstyled())
+            .map_err(source)?;
+        let color = if context.state.contains(WidgetPathState::INSENSITIVE) {
+            context.style.disabled.text
+        } else {
+            context.style.normal.text
+        };
+        let fills = geometry
+            .primitives(context.flatten)
+            .map_err(source)?
+            .into_iter()
+            .map(|primitive| {
+                Ok(VectorFill {
+                    path: primitive.path,
+                    color: ProfiledColor::new(
+                        color.channels(),
+                        color.alpha() * primitive.opacity,
+                        color.profile(),
+                    )
+                    .map_err(source)?,
+                    rule: PathFillRule::NonZero,
+                })
+            })
+            .collect::<Result<Vec<_>, CellRendererError>>()?;
+        Ok(CellPaint::from_fills(fills))
+    }
+
+    fn get_property(&self, name: &str) -> Result<Option<CellValue>, CellRendererError> {
+        let state = self.state.get();
+        Ok(match name {
+            "active" => Some(CellValue::Bool(state.active)),
+            "pulse" => Some(CellValue::U32(state.pulse)),
+            "size" => Some(CellValue::I32(state.size.0)),
+            _ => None,
+        })
+    }
+
+    fn set_property(
+        &self,
+        _renderer: &CellRenderer,
+        name: &str,
+        value: CellValue,
+    ) -> Result<Option<Vec<&'static str>>, CellRendererError> {
+        let mut state = self.state.get();
+        let properties = match (name, value) {
+            ("active", CellValue::Bool(value)) => update(&mut state.active, value, "active"),
+            ("pulse", CellValue::U32(value)) => update(&mut state.pulse, value, "pulse"),
+            ("size", CellValue::I32(value)) if value >= 0 => {
+                update(&mut state.size, crate::icon_set::IconSize(value), "size")
+            }
+            ("active" | "pulse" | "size", _) => return Err(CellRendererError::InvalidValue),
+            _ => return Ok(None),
+        };
+        self.state.set(state);
+        Ok(Some(properties))
+    }
+}
+
+// Accel, combo and spin renderers measure, draw and report edits through their text renderer.
 macro_rules! text_cell_delegates {
     () => {
         fn get_preferred_width(
@@ -4431,6 +4622,13 @@ fn connect_cell_text_completion(editor: &CellEditable, renderer: &CellRenderer) 
         let Some(renderer) = weak.upgrade().map(|inner| CellRenderer { inner }) else {
             return;
         };
+        if editor
+            .spin_button()
+            .is_some_and(|spin| spin.update().is_err())
+        {
+            editor.set_editing_canceled(true);
+            return;
+        }
         if let Ok(text) = editor.entry().get_text() {
             renderer.inner.class.edited(
                 &renderer,
@@ -4589,6 +4787,152 @@ impl CellRendererClass for ComboCellClass {
     }
 }
 
+struct SpinCellClass {
+    text: CellRendererText,
+    adjustment: RefCell<Option<crate::adjustment::Adjustment>>,
+    climb_rate: Cell<f64>,
+    digits: Cell<u32>,
+}
+
+#[derive(Clone)]
+pub struct CellRendererSpin {
+    renderer: CellRenderer,
+    class: Rc<SpinCellClass>,
+}
+
+impl Default for CellRendererSpin {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CellRendererSpin {
+    pub fn new() -> Self {
+        let class = Rc::new(SpinCellClass {
+            text: CellRendererText::new(),
+            adjustment: RefCell::new(None),
+            climb_rate: Cell::new(0.0),
+            digits: Cell::new(0),
+        });
+        let renderer = CellRenderer::new(class.clone());
+        apply_text_cell_defaults(&renderer);
+        Self { renderer, class }
+    }
+
+    pub fn renderer(&self) -> CellRenderer {
+        self.renderer.clone()
+    }
+
+    pub fn connect_edited(&self, callback: impl Fn(&CellEdited) + 'static) -> HandlerId {
+        self.class.text.connect_edited(callback)
+    }
+
+    pub fn connect_edited_after(&self, callback: impl Fn(&CellEdited) + 'static) -> HandlerId {
+        self.class.text.connect_edited_after(callback)
+    }
+
+    pub fn disconnect_edited(&self, id: HandlerId) -> bool {
+        self.class.text.disconnect_edited(id)
+    }
+}
+
+impl CellRendererClass for SpinCellClass {
+    fn automatic_property_notify(&self, name: &str) -> Option<&'static str> {
+        match name {
+            "adjustment" => Some("adjustment"),
+            "climb-rate" => Some("climb-rate"),
+            _ => self.text.class.automatic_property_notify(name),
+        }
+    }
+
+    text_cell_delegates!();
+
+    fn start_editing(
+        &self,
+        renderer: &CellRenderer,
+        _context: &CellRenderContext,
+        activation: &CellActivation,
+    ) -> Result<Option<CellEditable>, CellRendererError> {
+        if !self.text.snapshot().editable {
+            return Ok(None);
+        }
+        let Some(adjustment) = self.adjustment.borrow().clone() else {
+            return Ok(None);
+        };
+        let spin = crate::spin_button::SpinButton::new(
+            Some(adjustment),
+            self.climb_rate.get(),
+            self.digits.get(),
+        )
+        .map_err(source)?;
+        let text = self.text.snapshot().text.unwrap_or_default();
+        let value = text
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .unwrap_or(0.0);
+        spin.set_value(value).map_err(source)?;
+        spin.entry().set_has_frame(false);
+        spin.widget().set_visible(true).map_err(source)?;
+        let editor = CellEditable::with_control(
+            spin.entry(),
+            crate::widget_object::OwnedWidget::new(spin.clone()),
+            CellEditorControl::Spin(spin),
+            &activation.path,
+        );
+        connect_cell_text_completion(&editor, renderer);
+        Ok(Some(editor))
+    }
+
+    fn get_property(&self, name: &str) -> Result<Option<CellValue>, CellRendererError> {
+        Ok(match name {
+            "adjustment" => Some(CellValue::Resource(CellResource::Adjustment(
+                self.adjustment.borrow().clone(),
+            ))),
+            "climb-rate" => Some(CellValue::F64(self.climb_rate.get())),
+            "digits" => Some(CellValue::U32(self.digits.get())),
+            _ => return self.text.class.get_property(name),
+        })
+    }
+
+    fn set_property(
+        &self,
+        renderer: &CellRenderer,
+        name: &str,
+        value: CellValue,
+    ) -> Result<Option<Vec<&'static str>>, CellRendererError> {
+        match (name, value) {
+            ("adjustment", CellValue::Resource(CellResource::Adjustment(value))) => {
+                if cell_option_same(
+                    &self.adjustment.borrow(),
+                    &value,
+                    crate::adjustment::Adjustment::same_owner,
+                ) {
+                    return Ok(Some(Vec::new()));
+                }
+                let old = self.adjustment.replace(value);
+                drop(old);
+                Ok(Some(vec!["adjustment"]))
+            }
+            ("climb-rate", CellValue::F64(value)) if value.is_finite() && value >= 0.0 => {
+                self.climb_rate.set(value);
+                Ok(Some(vec!["climb-rate"]))
+            }
+            ("digits", CellValue::U32(value))
+                if value <= crate::spin_button::MAX_SPIN_BUTTON_DIGITS =>
+            {
+                Ok(Some(if self.digits.replace(value) == value {
+                    Vec::new()
+                } else {
+                    vec!["digits"]
+                }))
+            }
+            ("adjustment" | "climb-rate" | "digits", _) => Err(CellRendererError::InvalidValue),
+            (name, value) => self.text.class.set_property(renderer, name, value),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum CellPixbufSource {
     Empty,
@@ -4612,6 +4956,7 @@ impl CellPixbufSource {
     }
 }
 
+// Every pixbuf renderer property notifies on each write, as GTK's pixbuf setters do.
 const CELL_PIXBUF_PROPERTIES: [&str; 10] = [
     "pixbuf",
     "pixbuf-expander-open",

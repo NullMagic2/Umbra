@@ -530,7 +530,14 @@ impl ComboBoxText {
         combo.set_entry_text_column(Some(COMBO_TEXT_COLUMN))?;
         combo.set_id_column(Some(COMBO_TEXT_ID_COLUMN))?;
         if !with_entry {
-            let cell = CellRendererText::new();
+            // The closed selector is a button. Keep its caption centered in the
+            // full button, balancing the trailing arrow with the same leading inset.
+            let cell = combo.text_renderer();
+            cell.renderer().set_alignment(0.5, 0.5)?;
+            if let Some(view) = &combo.0.cell_view {
+                view.widget().set_margin_start(crate::misc::MIN_ARROW_SIZE as i16)
+                    .map_err(ColumnComboError::Layout)?;
+            }
             let layout = combo.cell_layout();
             layout.pack_start(&cell.renderer(), true)?;
             layout.add_attribute(&cell.renderer(), "text", COMBO_TEXT_COLUMN)?;
@@ -1242,6 +1249,8 @@ impl ComboBox {
         let content =
             crate::widget_box::WidgetBox::new(crate::box_layout::BoxOrientation::Horizontal, 0);
         if let Some(view) = &combo.0.cell_view {
+            content.widget().set_expand(crate::WidgetLayoutAxis::Horizontal, true)
+                .map_err(ColumnComboError::Layout)?;
             view.set_fit_model(true)?;
             view.set_draw_sensitive(true)?;
             view.widget().show()?;

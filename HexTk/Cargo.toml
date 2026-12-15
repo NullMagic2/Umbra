@@ -3,7 +3,7 @@
 # Created: 2026-10-05
 # Architecture: Safe toolkit modules use Rust std with direct system Vulkan/OpenGL
 # GPU presentation (via libloading, zero shader-compiler crates), CPU fallback, and
-# lightweight PCM audio output. No native GTK dependency.
+# built-in audio playback, capture and mixing. No native GTK dependency.
 [package]
 name = "hex-toolkit"
 autobins = false
@@ -11,9 +11,9 @@ autoexamples = false
 autotests = false
 autobenches = false
 build = false
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "LGPL-2.0-or-later"
 description = "Hex Toolkit: pure Rust GUI toolkit implementing GTK3-style widgets with Vulkan/OpenGL 2D acceleration"
 
@@ -28,7 +28,8 @@ doctest = false
 optical-kerning = []
 
 [dependencies]
-ab_glyph_rasterizer = "=0.1.10"
+# Provided by Ubuntu librust-serde-json-dev. No vendored crate.
+serde_json = { path = "/usr/share/cargo/registry/serde_json-1.0.145" }
 libloading = "=0.8.9"
 
 harfrust = { version = "=0.14.0", default-features = false, features = ["std"] }

@@ -2074,7 +2074,7 @@ pub fn open_preferences_window(
                     &dry_growth_edit.get_value(), &dry_free_edit.get_value());
                 m.settings.selection_toolbar_delay_ms = parse_seconds_to_ms(&idle_edit.get_value())
                     .unwrap_or(m.settings.selection_toolbar_delay_ms)
-                    .clamp(250, 10_000);
+                    .clamp(crate::settings::MIN_TOOLBAR_DELAY_MS, 10_000);
                 m.settings.reopen_session = reopen_check.is_checked();
                 m.settings.autosave_recovery = recovery_check.is_checked();
                 m.settings.detect_external_changes = true;

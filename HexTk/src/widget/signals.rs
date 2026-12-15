@@ -972,6 +972,17 @@ impl WidgetState {
         self.disconnect_notify(handler)
     }
 
+    // Bodies sharing another widget's layout class keep their own notify class closure, run before
+    // blockable observers under the same freeze and dedup authority.
+    pub(crate) fn set_notify_class(
+        &self,
+        callback: Option<Rc<dyn Fn(&WidgetNotifyEvent)>>,
+    ) -> Result<(), WidgetError> {
+        self.ensure_live()?;
+        drop(self.inner.notifications.class.replace(callback));
+        self.inner.notifications.ever_observed.set(true);
+        Ok(())
+    }
 
     pub fn connect_notify(
         &self,
@@ -1677,6 +1688,15 @@ impl WidgetState {
         }
     }
 
+    pub(crate) fn set_action_activation_guard(&self, guard: Rc<dyn Fn() -> bool>) {
+        let old = self
+            .inner
+            .action_binding
+            .borrow_mut()
+            .activation_guard
+            .replace(guard);
+        drop(old);
+    }
 
     pub(crate) fn action_presentation(
         &self,

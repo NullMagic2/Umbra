@@ -1901,7 +1901,7 @@ impl LabelRender {
         }
         if !linear
             && context
-                .paint_gray_text(&fills, text)
+                .paint_text_masks(&fills, text)
                 .map_err(stage("grayscale text"))?
         {
             return Ok(());

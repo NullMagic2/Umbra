@@ -608,6 +608,12 @@ impl ApplicationMenu {
             .find_map(|model| model.find(id))
     }
 
+    pub(crate) fn create_menu(
+        &self,
+        environment: &MenuEnvironment,
+    ) -> Result<crate::menu::Menu, ApplicationError> {
+        crate::menu::Menu::new_from_model(environment, self).map_err(ApplicationError::from)
+    }
 }
 
 /// Overridable startup, command_line, window_added, window_removed and query_end handlers.

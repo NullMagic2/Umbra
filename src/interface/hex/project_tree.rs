@@ -1,0 +1,301 @@
+use super::*;
+use std::any::TypeId;
+use tk::column_store::{ColumnBoxed, ColumnIter, ColumnTreeStore, ColumnType, ColumnValue};
+use tk::tree_view::{TreeRowEvent, TreeView};
+
+#[derive(Clone)]
+enum Target {
+    Directory(PathBuf, bool),
+    More(PathBuf, usize),
+    File(PathBuf),
+    Document(u64),
+    Symbol(String, usize, bool),
+    None,
+}
+
+impl Target {
+    fn handle(self, ui: &mut Ui, expand: Option<bool>) -> Result {
+        match self {
+            Self::Directory(path, root) => {
+                let open = expand.unwrap_or_else(|| root == ui.toggled_dirs.contains(&path));
+                if open != root {
+                    ui.toggled_dirs.insert(path.clone());
+                } else {
+                    ui.toggled_dirs.remove(&path);
+                }
+                ui.folder = path;
+                ui.refresh_files()
+            }
+            Self::More(path, limit) => {
+                ui.directory_rows.insert(path, limit);
+                ui.refresh_files()
+            }
+            Self::File(path) if expand.is_none() => ui.open(&path),
+            Self::Document(id) if expand.is_none() => {
+                if let Some(index) = ui.model.documents().iter().position(|doc| doc.id == id) {
+                    ui.activate(index)?;
+                }
+                Ok(())
+            }
+            Self::Symbol(id, line, branch) => {
+                if let Some(open) = expand {
+                    if open {
+                        ui.expanded.insert(id);
+                    } else {
+                        ui.expanded.remove(&id);
+                    }
+                    return Ok(());
+                }
+                if branch {
+                    if !ui.expanded.remove(&id) {
+                        ui.expanded.insert(id);
+                    }
+                    ui.refresh_files()?;
+                }
+                let editor = &ui.page.editor;
+                let buf = editor.get_buffer();
+                let at = buf.iter_at_line(line);
+                buf.place_cursor(at)?;
+                editor.scroll_to_iter(at, 0.05, true, 0., 0.3)?;
+                editor.widget().grab_focus()?;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+pub(super) struct ProjectTree {
+    pub view: TreeView,
+    restoring: Rc<Cell<bool>>,
+}
+impl ProjectTree {
+    pub fn new(tx: &Sender) -> Result<Self> {
+        let view = TreeView::new()?;
+        view.set_headers_visible(false)?;
+        view.set_activate_on_single_click(true);
+        view.insert_column_with_attributes(
+            -1,
+            "",
+            &tk::cell_renderer::CellRendererText::new().renderer(),
+            &[("text", 0)],
+        )?;
+        view.set_tooltip_column(1)?;
+        let restoring = Rc::new(Cell::new(false));
+        let handler = |expand: Option<bool>| {
+            let guard = restoring.clone();
+            let tx = tx.clone();
+            move |event: &TreeRowEvent| {
+                if guard.get() {
+                    return;
+                }
+                if let Ok(ColumnValue::Boxed {
+                    value: Some(value), ..
+                }) = event.model.get_value(&event.iter, 2)
+                    && let Some(target) = value.downcast_ref::<Target>().cloned()
+                {
+                    let _ = tx.send(Box::new(move |ui| target.handle(ui, expand)));
+                }
+            }
+        };
+        // Navigation in the project pane follows the TreeView cursor. Ignore
+        // the cursor it restores while replacing the backing model.
+        let guard = restoring.clone();
+        view.connect_cursor_changed(move |view| {
+            if !guard.get()
+                && let Ok((Some(path), column)) = view.get_cursor()
+            {
+                let _ = view.row_activated(&path, column.as_ref());
+            }
+        });
+        view.connect_row_activated(handler(None));
+        view.connect_row_expanded(handler(Some(true)));
+        view.connect_row_collapsed(handler(Some(false)));
+        Ok(Self { view, restoring })
+    }
+}
+struct Rows<'a> {
+    ui: &'a Ui,
+    store: ColumnTreeStore,
+    open: Vec<ColumnIter>,
+    active: Option<ColumnIter>,
+}
+impl Rows<'_> {
+    fn add(
+        &self,
+        parent: Option<&ColumnIter>,
+        name: String,
+        tip: Option<String>,
+        target: Target,
+    ) -> Result<ColumnIter> {
+        Ok(self.store.insert_with_values(
+            parent,
+            -1,
+            &[
+                (0, ColumnValue::String(Some(name))),
+                (1, ColumnValue::String(tip)),
+                (
+                    2,
+                    ColumnValue::Boxed {
+                        type_: TypeId::of::<Target>(),
+                        value: Some(ColumnBoxed::new(target)),
+                    },
+                ),
+            ],
+        )?)
+    }
+    fn outline(&mut self, parent: ColumnIter) -> Result {
+        self.active = Some(parent.clone());
+        let doc = self.ui.model.active_document().unwrap();
+        if let Some(path) = doc.path.as_deref()
+            && let Some(tree) =
+                crate::codegraph_service::parse_symbols_for_buffer(path, doc.text.clone())
+        {
+            self.open.push(parent.clone());
+            for node in tree.symbols {
+                self.symbol(&parent, node)?;
+            }
+        }
+        Ok(())
+    }
+    fn symbol(
+        &mut self,
+        parent: &ColumnIter,
+        node: crate::codegraph_service::TreeSymbol,
+    ) -> Result {
+        let open = self.ui.expanded.contains(&node.id);
+        let row = self.add(
+            Some(parent),
+            format!("{} {}", node.kind_label.to_lowercase(), node.name),
+            Some(node.signature),
+            Target::Symbol(
+                node.id,
+                node.start_line.saturating_sub(1),
+                !node.children.is_empty(),
+            ),
+        )?;
+        if open {
+            self.open.push(row.clone());
+        }
+        for child in node.children {
+            self.symbol(&row, child)?;
+        }
+        Ok(())
+    }
+    fn entry(&mut self, parent: Option<&ColumnIter>, path: PathBuf) -> Result {
+        let name = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let tip = Some(path.display().to_string());
+        let root = parent.is_none();
+        if !path.is_dir() {
+            let active = self
+                .ui
+                .model
+                .active_document()
+                .and_then(|d| d.path.as_ref())
+                == Some(&path);
+            let row = self.add(parent, name, tip, Target::File(path))?;
+            if active {
+                self.outline(row)?;
+            }
+            return Ok(());
+        }
+        let row = self.add(parent, name, tip, Target::Directory(path.clone(), root))?;
+        if root == self.ui.toggled_dirs.contains(&path) {
+            // Advertise an expander without walking unopened subdirectories.
+            self.add(Some(&row), "Loading…".into(), None, Target::None)?;
+            return Ok(());
+        }
+        self.open.push(row.clone());
+        let Ok(entries) = std::fs::read_dir(&path) else {
+            self.add(Some(&row), "Unavailable".into(), None, Target::None)?;
+            return Ok(());
+        };
+        let mut files = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| !self.ui.model.settings.project.excludes(p))
+            .collect::<Vec<_>>();
+        files.sort_by_cached_key(|p| {
+            (
+                !p.is_dir(),
+                p.file_name().unwrap_or_default().to_ascii_lowercase(),
+            )
+        });
+        const PAGE: usize = 200;
+        let limit = self.ui.directory_rows.get(&path).copied().unwrap_or(PAGE);
+        let more = files.len() > limit;
+        for file in files.into_iter().take(limit) {
+            self.entry(Some(&row), file)?;
+        }
+        if more {
+            self.add(
+                Some(&row),
+                "Show more…".into(),
+                None,
+                Target::More(path, limit + PAGE),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl Ui {
+    pub(super) fn refresh_files(&self) -> Result {
+        let mut rows = Rows {
+            ui: self,
+            store: ColumnTreeStore::new(&[
+                ColumnType::String,
+                ColumnType::String,
+                ColumnType::Boxed(TypeId::of::<Target>()),
+            ])?,
+            open: Vec::new(),
+            active: None,
+        };
+        let files = self
+            .model
+            .settings
+            .project
+            .enabled_entries()
+            .filter(|e| e.kind == crate::project::ProjectEntryKind::File)
+            .map(|e| e.path.clone());
+        let mut paths = self
+            .model
+            .project_folders()
+            .into_iter()
+            .chain(files)
+            .peekable();
+        if paths.peek().is_none() {
+            for (i, doc) in self.model.documents().iter().enumerate() {
+                let row = rows.add(
+                    None,
+                    doc.display_name(),
+                    doc.path.as_ref().map(|p| p.display().to_string()),
+                    Target::Document(doc.id),
+                )?;
+                if i == self.model.active_index() {
+                    rows.outline(row)?;
+                }
+            }
+        }
+        for path in paths {
+            rows.entry(None, path)?;
+        }
+        let view = &self.sidebar.view;
+        self.sidebar.restoring.set(true);
+        let result = (|| {
+            view.set_model(Some(rows.store.model()))?;
+            for iter in rows.open {
+                view.expand_row(&rows.store.model().get_path(&iter)?, false)?;
+            }
+            if let Some(row) = rows.active {
+                view.get_selection().select_iter(&row)?;
+            }
+            Ok(())
+        })();
+        self.sidebar.restoring.set(false);
+        result
+    }
+}

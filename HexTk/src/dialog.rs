@@ -416,6 +416,9 @@ impl Drop for ResponseFuture {
 }
 
 const MESSAGE_PRIMARY_WEIGHT: i32 = 700;
+/// ATK's alert role, which a message type assigns to the dialog's accessible.
+const MESSAGE_ACCESSIBLE_ROLE_ALERT: crate::accessibility::AccessibleRole =
+    crate::accessibility::AccessibleRole(2);
 const MESSAGE_PRIMARY_SECONDARY_SCALE: f64 = 1.2;
 const MESSAGE_DIALOG_STYLE_CLASS: &str = "message-dialog";
 /// GtkMessageDialog template geometry: content spacing, message row and area spacing and
@@ -536,6 +539,8 @@ struct DialogWindowInner {
     content: crate::widget_box::WidgetBox,
     button_box: crate::button_box::ButtonBox,
     actions: crate::widget_box::WidgetBox,
+    header: Option<crate::header_bar::HeaderBar>,
+    header_size_group: Option<crate::size_group::SizeGroup>,
     class: Rc<dyn DialogClass>,
     items: RefCell<Vec<Rc<WindowAction>>>,
     close: Signal<DialogCloseRequest>,
@@ -753,11 +758,26 @@ impl DialogWindow {
         for widget in [body.widget(), content.widget(), actions.widget()] {
             widget.set_visible(true)?;
         }
-        let _ = use_header_bar;
+        actions.widget().set_visible(!use_header_bar)?;
         window
             .set_child(Some(&OwnedWidget::new(body.clone())))
             .map_err(window_error)?;
         window.set_dialog_action_area(&actions.widget());
+        let (header, header_size_group) = if use_header_bar {
+            let header = crate::header_bar::HeaderBar::new().map_err(window_error)?;
+            header.set_title(title).map_err(window_error)?;
+            header.set_show_close_button(true);
+            header.widget().set_visible(true)?;
+            window
+                .set_titlebar(Some(&OwnedWidget::new(header.clone())))
+                .map_err(window_error)?;
+            let group = crate::size_group::SizeGroupRegistry::new()
+                .create_group(crate::size_group::SizeGroupMode::Horizontal)
+                .map_err(window_error)?;
+            (Some(header), Some(group))
+        } else {
+            (None, None)
+        };
         let owner = Self(Rc::new(DialogWindowInner {
             window,
             model: Dialog::new(),
@@ -765,6 +785,8 @@ impl DialogWindow {
             content,
             button_box,
             actions,
+            header,
+            header_size_group,
             class,
             items: RefCell::new(Vec::new()),
             close: Signal::new(),
@@ -788,6 +810,19 @@ impl DialogWindow {
             }
         })?;
         owner.0.destroy_handler.set(Some(handler));
+        if use_header_bar {
+            let weak = Rc::downgrade(&owner.0);
+            let handler = owner.window().connect_changed(move |change| {
+                if change.kind == crate::window::WindowChangeKind::DefaultButton {
+                    if let Some(inner) = weak.upgrade() {
+                        let dialog = DialogWindow(inner);
+                        let result = dialog.update_suggested_actions();
+                        dialog.record(result);
+                    }
+                }
+            });
+            owner.0.default_handler.set(Some(handler));
+        }
         owner.install_close_inputs()?;
         Ok(owner)
     }
@@ -867,12 +902,19 @@ impl DialogWindow {
         self.0.content.clone()
     }
 
+    pub fn get_header_bar(&self) -> Option<crate::header_bar::HeaderBar> {
+        self.0.header.clone()
+    }
+
     pub fn use_header_bar(&self) -> bool {
-        false
+        self.0.header.is_some()
     }
 
     fn action_parent(&self) -> WidgetState {
-        self.0.actions.widget()
+        self.0.header.as_ref().map_or_else(
+            || self.0.actions.widget(),
+            crate::header_bar::HeaderBar::widget,
+        )
     }
 
     /// GTK finds action widgets among the action area's children, so a destroyed or
@@ -908,13 +950,56 @@ impl DialogWindow {
             return Err(WidgetError::AlreadyParented.into());
         }
         self.route_action_widget(&object, response)?;
-        // GTK packs action children unexpanded and filled; Help is a secondary child.
+        if let (Some(header), Some(group)) = (&self.0.header, &self.0.header_size_group) {
+            let child = header.pack_end(&object).map_err(window_error)?;
+            group.add_widget(&widget).map_err(window_error)?;
+            let pack = if response == ResponseId::CANCEL || response == ResponseId::HELP {
+                crate::header_bar::HeaderBarPack::Start
+            } else {
+                crate::header_bar::HeaderBarPack::End
+            };
+            header.set_child_pack(child, pack).map_err(window_error)?;
+            if response == ResponseId::CANCEL || response == ResponseId::CLOSE {
+                header.set_show_close_button(false);
+            }
+            self.update_suggested_actions()?;
+        } else {
+            // GTK packs action children unexpanded and filled; Help is a secondary child.
+            let child = self
+                .0
+                .actions
+                .pack_start(object, false, true, 0)
+                .map_err(window_error)?;
+            if response == ResponseId::HELP {
+                self.0
+                    .button_box
+                    .set_child_secondary(child, true)
+                    .map_err(window_error)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The action-widgets element for a widget the definition already placed: it gets the
+    /// response and activation routing; a Help child of the action area becomes secondary.
+    pub(crate) fn register_action_widget(
+        &self,
+        object: OwnedWidget,
+        response: ResponseId,
+    ) -> Result<(), DialogWindowError> {
+        let admitted = self.admitted_items();
+        *self.0.items.borrow_mut() = admitted;
+        self.route_action_widget(&object, response)?;
+        let widget = object.widget_state();
         let child = self
             .0
             .actions
-            .pack_start(object, false, true, 0)
-            .map_err(window_error)?;
-        if response == ResponseId::HELP {
+            .snapshot()
+            .children
+            .iter()
+            .find(|child| child.widget.shares_state_with(&widget))
+            .map(|child| child.id);
+        if let (Some(child), true) = (child, response == ResponseId::HELP) {
             self.0
                 .button_box
                 .set_child_secondary(child, true)
@@ -922,7 +1007,6 @@ impl DialogWindow {
         }
         Ok(())
     }
-
 
     // Routes the widget's activation to its response and records it as an action item.
     fn route_action_widget(
@@ -1072,6 +1156,33 @@ impl DialogWindow {
         ))
     }
 
+    /// Header-bar children that are or own the default get the suggested-action style.
+    fn update_suggested_actions(&self) -> Result<(), DialogWindowError> {
+        let Some(header) = &self.0.header else {
+            return Ok(());
+        };
+        let parent = header.widget();
+        for child in &header.snapshot().children {
+            let widget = &child.body.widget;
+            if widget.is_destroyed()
+                || !widget
+                    .container_parent()
+                    .is_some_and(|current| current.shares_state_with(&parent))
+            {
+                continue;
+            }
+            let context = widget.get_style_context().map_err(window_error)?;
+            if widget.has_default() || context.has_class("default") {
+                context
+                    .add_class("suggested-action")
+                    .map_err(window_error)?;
+            } else {
+                context.remove_class("suggested-action");
+            }
+        }
+        Ok(())
+    }
+
     pub fn get_response_for_widget(&self, widget: &WidgetState) -> Option<ResponseId> {
         self.admitted_items()
             .iter()
@@ -1092,12 +1203,19 @@ impl DialogWindow {
                 })
                 .map(|item| item.object.clone())
         };
-        self.0
-            .actions
-            .snapshot()
-            .children
+        if self.0.header.is_none() {
+            return self
+                .0
+                .actions
+                .snapshot()
+                .children
+                .iter()
+                .find_map(|child| answering(&child.widget));
+        }
+        items
             .iter()
-            .find_map(|child| answering(&child.widget))
+            .find(|item| item.response == response)
+            .map(|item| item.object.clone())
     }
 
     pub fn set_response_sensitive(
@@ -1120,7 +1238,7 @@ impl DialogWindow {
                 .set_default_widget(Some(&object))
                 .map_err(window_error)?;
         }
-        Ok(())
+        self.update_suggested_actions()
     }
 
     pub fn response(&self, response: ResponseId) -> Result<(), DialogWindowError> {
@@ -1917,15 +2035,7 @@ impl NativeDialog {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum MessageType {
-    #[default]
-    Info,
-    Warning,
-    Question,
-    Error,
-    Other,
-}
+pub use crate::info_bar::InfoBarMessageType as MessageType;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MessageButtons {
@@ -2414,7 +2524,19 @@ impl MessageDialog {
             return Ok(());
         }
         self.0.state.borrow_mut().kind = kind;
-        let _ = kind;
+        let name = match kind {
+            MessageType::Info => Some("Information"),
+            MessageType::Question => Some("Question"),
+            MessageType::Warning => Some("Warning"),
+            MessageType::Error => Some("Error"),
+            MessageType::Other => None,
+        };
+        if let Ok(accessible) = self.0.dialog.window().widget().get_accessible() {
+            accessible.set_role(MESSAGE_ACCESSIBLE_ROLE_ALERT);
+            if let Some(name) = name {
+                accessible.set_name(Some(name));
+            }
+        }
         self.changed("message-type");
         Ok(())
     }

@@ -9,6 +9,16 @@ apt-get update
 apt-get install -y --no-install-recommends \
     ca-certificates curl build-essential dpkg-dev python3 git
 
+# Only the Rust sources are shared. Compile and link on the target distribution.
+if [[ ! -f /usr/share/cargo/registry/serde_json-1.0.145/Cargo.toml ]]; then
+    pkg=/tmp/serde-json-dev.deb
+    curl -fsSL --retry 3 -o "$pkg" \
+        https://archive.ubuntu.com/ubuntu/pool/universe/r/rust-serde-json/librust-serde-json-dev_1.0.145-2_amd64.deb
+    echo "6d12fa4d007ed16d74412782b85904815380ed6d763001da06cb9f1e406d5070  $pkg" | sha256sum -c -
+    dpkg-deb --fsys-tarfile "$pkg" | tar -x -C / ./usr/share/cargo/registry/serde_json-1.0.145
+fi
+export CARGO_BUILD_JOBS=2
+
 curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
 . "$HOME/.cargo/env"
 

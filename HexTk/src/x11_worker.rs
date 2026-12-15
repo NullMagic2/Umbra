@@ -1605,6 +1605,11 @@ impl X11Worker {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn begin_wayland_frame(&self) -> Option<crate::wayland::WaylandFrameBatch> {
+        self.handle.wayland_surfaces.as_ref()?.begin_frame()
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn wayland_surface(&self, window_id: u32) -> Option<crate::wayland::WaylandSurfaceHandles> {
         self.handle.wayland_surfaces.as_ref()?.get(window_id)
     }

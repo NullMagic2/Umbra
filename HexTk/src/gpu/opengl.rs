@@ -1017,7 +1017,7 @@ impl OpenGlWindow {
 
     /// Executes a `GpuDrawList` directly on the GPU into the persistent window FBO,
     /// blits the FBO to the window surface, and presents via `eglSwapBuffers`.
-    pub(super) fn render_draw_list(&mut self, list: &GpuDrawList) -> Result<(), GpuError> {
+    pub(super) fn render_draw_list(&mut self, list: &GpuDrawList, present: bool) -> Result<(), GpuError> {
         let w = list.width.max(1);
         let h = list.height.max(1);
         let wf = w as f32;
@@ -1165,7 +1165,10 @@ impl OpenGlWindow {
                     self.fbo_valid = true;
                 }
 
-                // Blit persistent FBO to the X11 window default framebuffer and swap.
+                if !present {
+                    return Ok(());
+                }
+                // Only swap once all child passes have updated the persistent FBO.
                 (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
                 (self.gl.disable)(GL_SCISSOR_TEST);
                 (self.gl.disable)(GL_BLEND);

@@ -505,6 +505,13 @@ impl LocaleAliases {
         Self(aliases)
     }
 
+    /// glibc _nl_expand_alias: the value of a case-insensitively matching alias name.
+    pub(crate) fn expand(&self, name: &[u8]) -> Option<&[u8]> {
+        self.0
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_slice())
+    }
 }
 
 #[derive(Debug)]

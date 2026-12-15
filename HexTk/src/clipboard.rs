@@ -563,6 +563,8 @@ pub struct ClipboardRuntime(Rc<RuntimeInner>);
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 pub(crate) struct WaylandClipboardBackend {
+    // Selecting text must never replace the wl_data_device clipboard.
+    primary: Rc<RefCell<Option<ClipboardServer>>>,
     worker: crate::x11_worker::X11Worker,
     bridge: crate::wayland::WaylandClipboardBridge,
 }
@@ -573,7 +575,7 @@ impl WaylandClipboardBackend {
         worker: crate::x11_worker::X11Worker,
         bridge: crate::wayland::WaylandClipboardBridge,
     ) -> Self {
-        Self { worker, bridge }
+        Self { worker, bridge, primary: Rc::default() }
     }
 
     async fn sync_worker(&self) {
@@ -617,12 +619,20 @@ impl WaylandClipboardBackend {
 
 #[cfg(target_os = "linux")]
 impl ClipboardBackend for WaylandClipboardBackend {
-    fn owns(&self, _selection: SelectionTarget) -> ClipboardFuture<bool> {
+    fn owns(&self, selection: SelectionTarget) -> ClipboardFuture<bool> {
+        if selection.name() == "PRIMARY" {
+            let owned = self.primary.borrow().is_some();
+            return Box::pin(async move { Ok(owned) });
+        }
         let owned = self.bridge.owns_selection();
         Box::pin(async move { Ok(owned) })
     }
 
-    fn claim(&self, _selection: SelectionTarget, server: ClipboardServer) -> ClipboardFuture<bool> {
+    fn claim(&self, selection: SelectionTarget, server: ClipboardServer) -> ClipboardFuture<bool> {
+        if selection.name() == "PRIMARY" {
+            self.primary.replace(Some(server));
+            return Box::pin(async { Ok(true) });
+        }
         let backend = self.clone();
         Box::pin(async move {
             let mut entries = std::collections::HashMap::new();
@@ -644,7 +654,11 @@ impl ClipboardBackend for WaylandClipboardBackend {
         })
     }
 
-    fn release(&self, _selection: SelectionTarget) -> ClipboardFuture<()> {
+    fn release(&self, selection: SelectionTarget) -> ClipboardFuture<()> {
+        if selection.name() == "PRIMARY" {
+            self.primary.take();
+            return Box::pin(async { Ok(()) });
+        }
         let backend = self.clone();
         Box::pin(async move {
             backend.bridge.release_local_selection();
@@ -666,6 +680,10 @@ impl ClipboardBackend for WaylandClipboardBackend {
         selection: SelectionTarget,
         target_sel: SelectionTarget,
     ) -> ClipboardFuture<SelectionData> {
+        if selection.name() == "PRIMARY" {
+            let primary = self.primary.borrow().clone();
+            return Box::pin(async move { (primary.ok_or(ClipboardError::Unavailable)?.get)(&target_sel) });
+        }
         let backend = self.clone();
         Box::pin(async move {
             backend.sync_worker().await;
@@ -686,7 +704,11 @@ impl ClipboardBackend for WaylandClipboardBackend {
         })
     }
 
-    fn targets(&self, _selection: SelectionTarget) -> ClipboardFuture<Vec<SelectionTarget>> {
+    fn targets(&self, selection: SelectionTarget) -> ClipboardFuture<Vec<SelectionTarget>> {
+        if selection.name() == "PRIMARY" {
+            let targets = self.primary.borrow().as_ref().map(|s| s.targets.clone()).unwrap_or_default();
+            return Box::pin(async move { Ok(targets) });
+        }
         let backend = self.clone();
         Box::pin(async move {
             backend.sync_worker().await;

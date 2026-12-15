@@ -185,6 +185,10 @@ enum LatchObserver {
         parent: HandlerId,
         no_show_all: HandlerId,
     },
+    Label {
+        label: crate::widget::WeakLabel,
+        changed: HandlerId,
+    },
 }
 
 impl WidgetChangeLatch {
@@ -224,6 +228,32 @@ impl WidgetChangeLatch {
         });
     }
 
+    /// Watch a widget and every container ancestor.
+    pub(crate) fn watch_ancestry(&mut self, widget: &WidgetState) {
+        let mut current = Some(widget.clone());
+        let mut depth = 0;
+        while let Some(member) = current {
+            if depth == MAX_GUARDED_ANCESTRY {
+                self.flag.set(true);
+                return;
+            }
+            self.watch(&member);
+            current = member.container_parent();
+            depth += 1;
+        }
+    }
+
+    /// Watch a Label's widget and its committed text and presentation changes.
+    pub(crate) fn watch_label(&mut self, label: &crate::widget::Label) {
+        self.watch(&label.widget());
+        let flag = self.flag.clone();
+        let changed = label.connect_changed(move |_| flag.set(true));
+        self.observers.push(LatchObserver::Label {
+            label: label.downgrade(),
+            changed,
+        });
+    }
+
     pub(crate) fn flag(&self) -> Rc<Cell<bool>> {
         self.flag.clone()
     }
@@ -252,7 +282,155 @@ impl Drop for WidgetChangeLatch {
                         member.disconnect_no_show_all_changed(*no_show_all);
                     }
                 }
+                LatchObserver::Label { label, changed } => {
+                    if let Some(label) = label.upgrade() {
+                        label.disconnect_changed(*changed);
+                    }
+                }
             }
         }
+    }
+}
+
+/// A value captured from one widget with its guarded ancestry and a shared dirty latch (widget,
+/// children, class source); use refuses other widgets, any later change, reparent or death.
+pub struct WidgetCapture<T> {
+    value: T,
+    guard: WidgetAncestryGuard,
+    latch: Rc<CaptureLatch>,
+    revision: Option<(Rc<RevisionProbe>, u64)>,
+}
+
+// Reads the owning class's current revision; None once the owner is gone.
+type RevisionProbe = dyn Fn() -> Option<u64>;
+
+impl<T: Clone> Clone for WidgetCapture<T> {
+    fn clone(&self) -> Self {
+        Self {
+            value: self.value.clone(),
+            guard: self.guard.clone(),
+            latch: self.latch.clone(),
+            revision: self.revision.clone(),
+        }
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for WidgetCapture<T> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WidgetCapture")
+            .field("value", &self.value)
+            .field("stale", &self.latch.latch.is_latched())
+            .finish()
+    }
+}
+
+type CaptureCleanup = Box<dyn FnOnce()>;
+
+struct CaptureLatch {
+    latch: WidgetChangeLatch,
+    cleanups: std::cell::RefCell<Vec<CaptureCleanup>>,
+}
+
+impl Drop for CaptureLatch {
+    fn drop(&mut self) {
+        for cleanup in self.cleanups.get_mut().drain(..) {
+            cleanup();
+        }
+    }
+}
+
+impl<T> WidgetCapture<T> {
+    /// Capture with observers on the owner widget and the given children.
+    pub(crate) fn new<'a>(
+        owner: &WidgetState,
+        children: impl IntoIterator<Item = &'a WidgetState>,
+        value: T,
+    ) -> Result<Self, WidgetAncestryError> {
+        let guard = WidgetAncestryGuard::capture(owner)?;
+        let mut latch = WidgetChangeLatch::new();
+        latch.watch(owner);
+        for child in children {
+            latch.watch(child);
+        }
+        Ok(Self {
+            value,
+            guard,
+            latch: Rc::new(CaptureLatch {
+                latch,
+                cleanups: std::cell::RefCell::new(Vec::new()),
+            }),
+            revision: None,
+        })
+    }
+
+    /// Also require the owning class's revision to equal its value now.
+    pub(crate) fn with_revision(mut self, probe: impl Fn() -> Option<u64> + 'static) -> Self {
+        let current = probe();
+        match current {
+            Some(revision) => self.revision = Some((Rc::new(probe), revision)),
+            None => self.invalidate(),
+        }
+        self
+    }
+
+    /// Replace the captured value, keeping the guard, latch and revision.
+    pub(crate) fn with_value<U>(self, value: U) -> WidgetCapture<U> {
+        WidgetCapture {
+            value,
+            guard: self.guard,
+            latch: self.latch,
+            revision: self.revision,
+        }
+    }
+
+    /// The captured owner revision, when the class supplies one.
+    pub fn revision(&self) -> Option<u64> {
+        self.revision.as_ref().map(|(_, revision)| *revision)
+    }
+
+    /// Connect the owning class's change source: connect receives the latch setter and returns
+    /// the disconnect to run when the last clone drops.
+    pub(crate) fn connect_source(&self, connect: impl FnOnce(Box<dyn Fn()>) -> CaptureCleanup) {
+        let flag = self.latch.latch.flag();
+        let cleanup = connect(Box::new(move || flag.set(true)));
+        self.latch.cleanups.borrow_mut().push(cleanup);
+    }
+
+    /// Mark the capture stale from inside the owning class.
+    pub(crate) fn invalidate(&self) {
+        self.latch.latch.flag().set(true);
+    }
+
+    /// The captured value, whatever has happened since; it stays owned by the capture.
+    pub fn value(&self) -> &T {
+        &self.value
+    }
+
+    pub fn into_value(self) -> T {
+        self.value
+    }
+
+    pub fn is_stale(&self) -> bool {
+        let revised = self
+            .revision
+            .as_ref()
+            .is_some_and(|(probe, revision)| probe() != Some(*revision));
+        self.latch.latch.is_latched() || revised
+    }
+
+    /// Admit use for this exact widget while nothing changed since the capture.
+    pub fn check(&self, widget: &WidgetState) -> Result<(), WidgetAncestryError> {
+        self.guard.check(widget)?;
+        if self.is_stale() {
+            return Err(WidgetAncestryError::Stale);
+        }
+        Ok(())
+    }
+
+    /// The value, admitted by check.
+    pub fn current(&self, widget: &WidgetState) -> Result<&T, WidgetAncestryError> {
+        self.check(widget)?;
+        Ok(&self.value)
     }
 }

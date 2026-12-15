@@ -7675,7 +7675,7 @@ impl MenuNativePopup {
         current()?;
         let menu = self.0.menu.upgrade().ok_or(MenuError::StaleOperation)?;
         if let Some(parent) = owner.transient_for() {
-            if !parent.is_focused_for_input() {
+            if !self.0.native.native_window().native_display().worker().is_wayland() && !parent.is_focused_for_input() {
                 let _ = menu.popdown();
                 return Ok(());
             }
@@ -7836,9 +7836,13 @@ impl MenuNativePopup {
             menu.widget().realize().map_err(menu_native_error)?;
             self.check_grab(generation, grab_epoch)?;
         }
-        let transfer = self
-            .acquire_grab_transfer(generation, source.as_ref(), retained)
-            .await?;
+        // A Wayland popup receives pointer events on its own surface.
+        // X11's off-screen input-only transfer window has no Wayland role.
+        let transfer = if window.native_display().worker().is_wayland() {
+            None
+        } else {
+            self.acquire_grab_transfer(generation, source.as_ref(), retained).await?
+        };
         let check = || {
             current()?;
             match transfer.as_ref() {
@@ -9789,6 +9793,13 @@ impl Menu {
         ] {
             widget.register_window(window.clone())?;
         }
+        // Initial allocation precedes native window creation. A menu can be
+        // mapped without ever receiving a second size allocation.
+        self.sync_popup_corner_shape(
+            geometry.allocation.width.max(0) as u32,
+            geometry.allocation.height.max(0) as u32,
+            &native.outer.window,
+        );
         self.prepare_native_child_windows(&native)?;
         for window in [&native.bin.window, &native.viewport.window] {
             let worker = window.native_display().worker();
@@ -10630,6 +10641,14 @@ impl Menu {
         self.attach_internal(&item.widget(), Some(attached), None, OwnerId::new())
     }
 
+    pub(crate) fn attach_owned(
+        &self,
+        widget: &WidgetState,
+        detacher: Option<MenuDetacher>,
+        identity: OwnerId,
+    ) -> Result<(), MenuError> {
+        self.attach_internal(widget, None, detacher, identity)
+    }
 
     fn attach_internal(
         &self,
@@ -11664,6 +11683,11 @@ pub struct MenuBar(Rc<MenuBarInner>);
 struct MenuBarClass(Weak<MenuBarInner>);
 
 impl crate::widget::WidgetClass for MenuBarClass {
+    fn draw_checked(&self, draw: &crate::widget::WidgetDraw) -> Result<bool, crate::widget::WidgetClassError> {
+        crate::container::draw_css_box(&draw.widget, &draw.context, draw.widget.allocation())?;
+        crate::container::draw_container_children(draw)
+    }
+
     fn can_draw_directly(&self) -> bool {
         true
     }

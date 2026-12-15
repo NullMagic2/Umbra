@@ -2771,6 +2771,15 @@ impl WidgetState {
         Err(error)
     }
 
+    /// gtk_widget_set_child_visible's synchronous (bounded) map or unmap: the child ends mapped
+    /// exactly when its parent is mapped and it is shown and child-visible.
+    pub(crate) fn finish_child_visibility(&self) -> Result<(), WidgetParentError> {
+        let Some(parent) = self.checked_container_parent()? else {
+            return Ok(());
+        };
+        let target = parent.get_mapped() && self.is_visible() && self.is_child_visible();
+        Ok(self.finish_mapping(target)?)
+    }
 
     /// Maps or unmaps before returning, driven like finish_parent_native. A class error is
     /// returned as is; on timeout the subtree is forced unrealized (so unmapped) first.
