@@ -42,6 +42,23 @@ impl Picker {
         suggested: Option<&Path>,
         apply: impl FnOnce(PathBuf) -> Result + 'static,
     ) -> Result {
+        self.choose_many(title, action, suggested, false, move |mut paths| {
+            if let Some(path) = paths.drain(..).next() {
+                apply(path)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    pub(super) fn choose_many(
+        &self,
+        title: &str,
+        action: FileChooserAction,
+        suggested: Option<&Path>,
+        multiple: bool,
+        apply: impl FnOnce(Vec<PathBuf>) -> Result + 'static,
+    ) -> Result {
         let Some(parent) = self.parent.upgrade() else {
             return Ok(());
         };
@@ -67,6 +84,9 @@ impl Picker {
         window.set_default_size(1080, 680)?;
         window.set_destroy_with_parent(true);
         let chooser = native.chooser();
+        if multiple {
+            chooser.set_select_multiple(true)?;
+        }
         let dialog = native.fallback_dialog().dialog();
         pad(&dialog.get_vbox(), 10)?;
         if let Some(accept) = dialog.get_widget_for_response(ResponseId::ACCEPT) {
@@ -127,14 +147,24 @@ impl Picker {
         self.clipboard.context.spawn_local(async move {
             let accepted = response.await == DialogOutcome::Response(ResponseId::ACCEPT);
             let result = if accepted {
-                native.get_filename()
+                if multiple {
+                    native.get_filenames().and_then(|paths| {
+                        if paths.is_empty() {
+                            native.get_filename().map(|p| p.into_iter().collect())
+                        } else {
+                            Ok(paths)
+                        }
+                    })
+                } else {
+                    native.get_filename().map(|p| p.into_iter().collect())
+                }
             } else {
-                Ok(None)
+                Ok(Vec::new())
             };
             let _ = native.destroy();
             let result = match result {
-                Ok(Some(path)) => apply(path),
-                Ok(None) => Ok(()),
+                Ok(paths) if !paths.is_empty() => apply(paths),
+                Ok(_) => Ok(()),
                 Err(e) => Err(e.into()),
             };
             if let Err(e) = result {

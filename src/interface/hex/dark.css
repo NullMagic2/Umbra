@@ -23,8 +23,11 @@ menuitem:disabled { color: #7c8391; }
 #divider:hover { background-color: #82a6d8; }
 #hdivider { background-color: #50545b; border-color: #272a30; }
 #hdivider:hover { background-color: #82a6d8; }
-#thumb { background-color: #343942; border-color: #4c5361; }
-#thumb:hover { border-color: #ff6b4a; background-color: #4a2a26; }
+#thumbScroll, #thumbScroll viewport { background-color: transparent; }
+#thumbName { color: #eceff4; font-size: 12px; }
+#thumbRemove { background-color: transparent; color: #b5bdc9; border: 0; border-radius: 4px; }
+#thumbRemove:hover { background-color: #5a2a2a; color: #ff8a80; }
+#thumbRemove:active { background-color: #6e3131; color: #ffffff; }
 treeview { background-color: #22252b; color: #eceff4; }
 treeview:selected { background-color: #394961; color: #eceff4; }
 placessidebar button { color: #eceff4; }

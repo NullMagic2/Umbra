@@ -193,6 +193,24 @@ impl Ui {
             _ => (Open, None),
         };
         let tx = self.tx.clone();
+        if title == "Attach image" {
+            return Picker::new(self, &self.window).choose_many(
+                title,
+                action,
+                suggested,
+                true,
+                move |paths| {
+                    let _ = tx.send(Box::new(move |ui| {
+                        let mut attached = Vec::with_capacity(paths.len());
+                        for path in paths {
+                            attached.push(ImageAttachment::from_file(&path)?);
+                        }
+                        ui.attach_pasted_images(attached)
+                    }));
+                    Ok(())
+                },
+            );
+        }
         Picker::new(self, &self.window).choose(title, action, suggested, move |path| {
             let _ = tx.send(Box::new(move |ui| match title {
                 "Open project" if !path.extension().is_some_and(|s| s == "umbra") => {
@@ -214,14 +232,6 @@ impl Ui {
                     })
                 }
                 "Save as" => ui.save_as(path),
-                "Attach image" => {
-                    let att = ImageAttachment::from_file(&path)?;
-                    let label = att.label.clone();
-                    ui.images.push(att);
-                    ui.update_model()?;
-                    ui.status(&format!("Attached image: {label}"));
-                    Ok(())
-                }
                 "Open folder" if !path.is_dir() => Err("Choose a folder".into()),
                 _ => ui.open(&path),
             }));

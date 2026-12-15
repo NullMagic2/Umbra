@@ -1598,6 +1598,16 @@ impl WidgetDrawContext {
             .translated(self.origin[0], self.origin[1])
     }
 
+    fn has_fractional_clip(&self) -> bool {
+        self.sample_clip.is_some()
+            && (self.scale.denominator() != 1
+                || self
+                    .effective_clip()
+                    .bounds
+                    .iter()
+                    .any(|edge| edge.fract() != 0.0))
+    }
+
     pub(crate) fn paint_image(
         &self,
         image: &crate::image::ImageSnapshot,
@@ -1615,7 +1625,7 @@ impl WidgetDrawContext {
         else {
             return Ok(geometry);
         };
-        if self.basis.is_some() || self.sample_clip.is_some() {
+        if self.basis.is_some() || self.has_fractional_clip() {
             let (visited, _) = self.paint_scaled_pixels(pixels, logical_image, logical_clip)?;
             if visited == 0 {
                 geometry.painted = None;
@@ -1629,7 +1639,10 @@ impl WidgetDrawContext {
             return Ok(geometry);
         }
         if let Some(gpu_list) = &self.gpu_list {
-            if let Some(area) = physical_image.intersection(physical_clip) {
+            if let Some(area) = physical_image
+                .intersection(physical_clip)
+                .and_then(|area| area.intersection(dimensions.bounds()))
+            {
                 let dims = crate::geometry::PixelDimensions::new(area.width(), area.height())?;
                 let mut local =
                     crate::surface::CpuSurface::new(dims, crate::surface::RgbaPixel::TRANSPARENT)?;
@@ -1667,7 +1680,7 @@ impl WidgetDrawContext {
         logical_bounds: PixelRect,
     ) -> Result<Option<(crate::scaling::ScaleFactor, PixelRect)>, crate::image::ImageError> {
         if self.basis.is_some()
-            || self.sample_clip.is_some()
+            || self.has_fractional_clip()
             || self.checked_opacity()? != 1.0
         {
             return Ok(None);
@@ -1774,6 +1787,16 @@ impl WidgetDrawContext {
         let offsets = crate::vector_render::VectorCoverage::FourSamples.offsets();
         let weight = opacity / offsets.len() as f64;
         let mut writes = Vec::new();
+        let mut local = if self.gpu_list.is_some() {
+            let dims = crate::geometry::PixelDimensions::new(bounds.width(), bounds.height())?;
+            Some(crate::surface::CpuSurface::new(
+                dims,
+                crate::surface::RgbaPixel::TRANSPARENT,
+            )?)
+        } else {
+            None
+        };
+        let mut any_gpu_pixel = false;
         let mut visited = 0usize;
         let mut gamut_clipped = 0usize;
         for y in bounds.y()..bounds.bottom() {
@@ -1805,6 +1828,20 @@ impl WidgetDrawContext {
                 if alpha == 0.0 {
                     continue;
                 }
+                if let Some(local_surf) = local.as_mut() {
+                    let linear =
+                        std::array::from_fn(|channel| (premultiplied[channel] * weight) / alpha);
+                    let result =
+                        crate::color::ProfiledColor::encode_output(linear, alpha, profile);
+                    local_surf.set_pixel(
+                        (x - bounds.x()) as u32,
+                        (y - bounds.y()) as u32,
+                        result.color.to_pixel(),
+                    )?;
+                    any_gpu_pixel = true;
+                    gamut_clipped += usize::from(result.gamut_clipped);
+                    continue;
+                }
                 let destination = target
                     .pixel(x as u32, y as u32)
                     .ok_or(crate::surface::SurfaceError::OutOfBounds)?;
@@ -1821,6 +1858,18 @@ impl WidgetDrawContext {
             }
         }
         drop(target);
+        if let (Some(gpu_list), Some(local_surf)) = (&self.gpu_list, local) {
+            if any_gpu_pixel {
+                gpu_list.borrow_mut().push(crate::gpu::GpuDrawOp::ImageQuad {
+                    rect: bounds,
+                    clip: bounds,
+                    src_w: bounds.width(),
+                    src_h: bounds.height(),
+                    pixels: local_surf.pixels().to_vec(),
+                });
+            }
+            return Ok((visited, gamut_clipped));
+        }
         let mut target = self.target.borrow_mut();
         for (x, y, pixel) in writes {
             target.set_pixel(x, y, pixel)?;
@@ -2529,17 +2578,11 @@ impl WidgetDrawContext {
     ) -> Result<usize, WidgetError> {
         let opacity = self.checked_opacity()?;
         // A translated native child has a sample clip even when every
-        // boundary falls on a pixel edge. An opaque fill covers all samples
-        // identically in that case, so it can use the ordinary row fill.
-        let aligned_opaque = color.alpha == u8::MAX
-            && opacity == 1.0
-            && self.scale.denominator() == 1
-            && self
-                .effective_clip()
-                .bounds
-                .iter()
-                .all(|edge| edge.fract() == 0.0);
-        if self.basis.is_some() || (self.sample_clip.is_some() && !aligned_opaque) {
+        // boundary falls on a pixel edge. On GPU (or for opaque CPU fills),
+        // all samples inside an integer-aligned rectangle are identical.
+        let aligned = !self.has_fractional_clip()
+            && (self.gpu_list.is_some() || (color.alpha == u8::MAX && opacity == 1.0));
+        if self.basis.is_some() || (self.sample_clip.is_some() && !aligned) {
             let source =
                 crate::color::ProfiledColor::from_pixel(color, crate::color::RgbProfile::Srgb);
             let alpha = source.alpha();

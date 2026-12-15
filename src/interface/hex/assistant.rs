@@ -319,27 +319,72 @@ impl Ui {
     fn rebuild_thumbnails(&self) -> Result {
         editor::clear(&self.thumb_row)?;
         if self.images.is_empty() {
-            self.thumb_row.widget().hide()?;
+            self.thumb_scroll.widget().hide()?;
             return Ok(());
         }
         for (idx, att) in self.images.iter().enumerate() {
-            let b = Button::new("");
-            b.widget().set_name(Some("thumb"))?;
-            b.widget()
-                .set_tooltip_text(Some(&format!("Click to remove: {}", att.label)))?;
-            if let Some(pixels) = thumbnail_image_pixels(&att.data_url, 40) {
-                let dims = pixels.dimensions();
-                b.set_label_option(None)?;
-                b.set_always_show_image(true)?;
-                b.set_image(Some(&tk::image::Image::new_from_pixels(pixels)))?;
-                b.widget()
-                    .set_size_request((dims.width() as i32 + 6).max(32), (dims.height() as i32 + 6).max(32))?;
-            } else {
-                b.set_label(&editor::short(&att.label, 12))?;
-                b.widget().set_size_request(44, 32)?;
+            let chip = WidgetBox::new(BoxOrientation::Horizontal, 4);
+            chip.widget().set_name(Some("thumbChip"))?;
+            chip.widget().set_margins(tk::widget_layout::WidgetMargins {
+                left: 0,
+                right: 0,
+                top: 2,
+                bottom: 2,
+            })?;
+            panel::frame(&chip.widget(), panel::Frame::Chip)?;
+
+            let mut has_thumb = false;
+            if let Some(pixels) = thumbnail_image_pixels(&att.data_url, 32) {
+                let thumb = tk::image::Image::new_from_pixels(pixels);
+                thumb.widget().set_alignment(
+                    tk::widget_layout::WidgetLayoutAxis::Vertical,
+                    tk::widget_layout::WidgetAlignment::Center,
+                )?;
+                thumb.widget().set_margins(tk::widget_layout::WidgetMargins {
+                    left: 5,
+                    right: 0,
+                    top: 3,
+                    bottom: 3,
+                })?;
+                thumb.widget().set_tooltip_text(Some(&att.label))?;
+                add(&chip, thumb, false)?;
+                has_thumb = true;
             }
+
+            let name = Label::new(editor::short(&att.label, 14));
+            name.widget().set_name(Some("thumbName"))?;
+            name.widget().set_alignment(
+                tk::widget_layout::WidgetLayoutAxis::Vertical,
+                tk::widget_layout::WidgetAlignment::Center,
+            )?;
+            name.widget().set_margins(tk::widget_layout::WidgetMargins {
+                left: if has_thumb { 0 } else { 6 },
+                right: 0,
+                top: 3,
+                bottom: 3,
+            })?;
+            name.widget().set_tooltip_text(Some(&att.label))?;
+            add(&chip, name, false)?;
+
+            let remove = Button::new("×");
+            remove.set_focus_on_click(false)?;
+            remove.widget().set_name(Some("thumbRemove"))?;
+            remove.widget().set_alignment(
+                tk::widget_layout::WidgetLayoutAxis::Vertical,
+                tk::widget_layout::WidgetAlignment::Center,
+            )?;
+            remove.widget().set_margins(tk::widget_layout::WidgetMargins {
+                left: 0,
+                right: 3,
+                top: 3,
+                bottom: 3,
+            })?;
+            remove.widget().set_size_request(20, 20)?;
+            remove
+                .widget()
+                .set_tooltip_text(Some(&format!("Remove {}", att.label)))?;
             let tx = self.tx.clone();
-            b.connect_clicked(move |_| {
+            remove.connect_clicked(move |_| {
                 let _ = tx.send(Box::new(move |ui| {
                     if idx < ui.images.len() {
                         let removed = ui.images.remove(idx);
@@ -349,19 +394,50 @@ impl Ui {
                     Ok(())
                 }));
             })?;
-            add(&self.thumb_row, b, false)?;
+            add(&chip, remove, false)?;
+
+            add(&self.thumb_row, chip, false)?;
         }
-        self.thumb_row.widget().show_all()?;
+        self.thumb_scroll.widget().set_no_show_all(false)?;
+        self.thumb_scroll.widget().show_all()?;
+        self.thumb_scroll.widget().set_no_show_all(true)?;
         Ok(())
+    }
+    fn unique_attachment_label(&self, base: &str) -> String {
+        if !self.images.iter().any(|existing| existing.label == base) {
+            return base.to_owned();
+        }
+        let (stem, ext) = match base.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() => (s, Some(e)),
+            _ => (base, None),
+        };
+        for n in 2usize..=999 {
+            let candidate = match ext {
+                Some(e) => format!("{stem}-{n}.{e}"),
+                None => format!("{stem}-{n}"),
+            };
+            if !self.images.iter().any(|existing| existing.label == candidate) {
+                return candidate;
+            }
+        }
+        base.to_owned()
     }
     pub(super) fn attach_pasted_images(&mut self, images: Vec<ImageAttachment>) -> Result {
         if images.is_empty() {
             return Ok(());
         }
-        let labels: Vec<String> = images.iter().map(|img| img.label.clone()).collect();
-        self.images.extend(images);
+        let mut labels = Vec::with_capacity(images.len());
+        for mut img in images {
+            img.label = self.unique_attachment_label(&img.label);
+            labels.push(img.label.clone());
+            self.images.push(img);
+        }
         self.update_model()?;
-        self.status(&format!("Attached image: {}", labels.join(", ")));
+        self.status(&format!(
+            "Attached {}: {}",
+            if labels.len() == 1 { "image" } else { "images" },
+            labels.join(", ")
+        ));
         Ok(())
     }
     pub(super) fn attach_image_action(&mut self) -> Result {
@@ -371,7 +447,7 @@ impl Ui {
                 self.attach.clone(),
                 vec![
                     "Paste image from clipboard".to_owned(),
-                    "Choose image file…".to_owned(),
+                    "Choose image files…".to_owned(),
                 ],
                 0,
                 |ui, i| {

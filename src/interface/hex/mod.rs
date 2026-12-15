@@ -99,6 +99,7 @@ struct Ui {
     caret: Option<(usize, usize)>,
     provider: Label,
     image_status: Label,
+    thumb_scroll: tk::ScrolledWindow,
     thumb_row: WidgetBox,
     attach: Button,
     remove_images: Button,
@@ -496,10 +497,11 @@ impl Ui {
         add(&panel, transcript_scroll.clone(), true)?;
 
         // Horizontal drag divider to resize the AI transcript vs. user prompt area.
-        const HGRIP: i32 = 8;
+        const HGRIP: i32 = 6;
         const MIN_PROMPT_H: i32 = 34;
         const MIN_TRANSCRIPT_H: i32 = 96;
         let hgrip = Button::new("");
+        hgrip.set_label_option(None)?;
         hgrip.set_focus_on_click(false)?;
         hgrip.widget().set_name(Some("hdivider"))?;
         hgrip.widget().set_size_request(-1, HGRIP)?;
@@ -515,9 +517,16 @@ impl Ui {
         image_status.set_width_chars(1)?;
 
         let thumb_row = WidgetBox::new(BoxOrientation::Horizontal, 6);
-        thumb_row.widget().set_no_show_all(true)?;
-        add(&panel, thumb_row.clone(), false)?;
-        thumb_row.widget().hide()?;
+        let thumb_scroll = scrolled(thumb_row.clone())?;
+        thumb_scroll.widget().set_name(Some("thumbScroll"))?;
+        thumb_scroll.set_policies(tk::scrolled_window::ScrolledWindowPolicies {
+            horizontal: tk::scrolled_window::ScrolledWindowPolicy::Automatic,
+            vertical: tk::scrolled_window::ScrolledWindowPolicy::Never,
+        })?;
+        thumb_scroll.set_propagate_natural_height(true)?;
+        thumb_scroll.widget().set_no_show_all(true)?;
+        add(&panel, thumb_scroll.clone(), false)?;
+        thumb_scroll.widget().hide()?;
 
         let controls = WidgetBox::new(BoxOrientation::Horizontal, 4);
         let prompt_box = WidgetBox::new(BoxOrientation::Horizontal, 0);
@@ -685,6 +694,7 @@ impl Ui {
             caret: None,
             provider,
             image_status,
+            thumb_scroll,
             thumb_row,
             attach,
             remove_images,

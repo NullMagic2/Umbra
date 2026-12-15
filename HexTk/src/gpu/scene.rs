@@ -764,5 +764,66 @@ mod tests {
         assert!(rounded >= 3, "custom button frames must emit GPU RoundedBox ops, got {rounded}");
         assert!(glyphs >= 50, "Send/Cancel/image_status must render direct GPU glyph ops, got {glyphs}");
         assert_eq!(images, 3, "only the three 16x16 button icons should emit ImageQuad ops, got {images}");
+
+        // Also verify translated_native() (sets sample_clip = Some(...), as real X11 containers do)
+        // still emits ImageQuad for Image widgets and FillRect for translucent fills at both 1x and fractional scale.
+        let list_native = Rc::new(RefCell::new(GpuDrawList::new(500, 120, dims.bounds())));
+        let target_native = Rc::new(RefCell::new(
+            CpuSurface::new(dims, RgbaPixel::new(237, 238, 240, 255)).unwrap(),
+        ));
+        let native_ctx = WidgetDrawContext::new(target_native, dims.bounds())
+            .with_direct_surface(true)
+            .with_gpu_list(list_native.clone())
+            .translated_native(0, 0, ScaleFactor::default())
+            .unwrap();
+        win.window().widget().draw(&native_ctx).unwrap();
+        native_ctx
+            .fill(PixelRect::new(10, 10, 20, 20).unwrap(), RgbaPixel::new(10, 80, 200, 128))
+            .unwrap();
+        let native_ops = &list_native.borrow().ops;
+        let native_images = native_ops
+            .iter()
+            .filter(|op| matches!(op, GpuDrawOp::ImageQuad { .. }))
+            .count();
+        let native_translucent = native_ops.iter().any(|op| {
+            matches!(
+                op,
+                GpuDrawOp::FillRect { color, .. } if color.alpha == 128 && color.blue == 200
+            )
+        });
+        assert_eq!(
+            native_images, 3,
+            "translated_native context (sample_clip=Some) must still emit all 3 icon ImageQuads, got {native_images}"
+        );
+        assert!(
+            native_translucent,
+            "translated_native context must still emit translucent FillRect ops on GPU"
+        );
+
+        // Fractional DPI (1.5x) exercises paint_affine_pixels -> must also emit ImageQuads on GPU.
+        let frac = ScaleFactor::new(3, 2).unwrap();
+        let frac_phys = PixelDimensions::new(750, 180).unwrap();
+        let list_frac = Rc::new(RefCell::new(GpuDrawList::new(750, 180, frac_phys.bounds())));
+        let target_frac = Rc::new(RefCell::new(
+            CpuSurface::new(frac_phys, RgbaPixel::new(237, 238, 240, 255)).unwrap(),
+        ));
+        let frac_ctx = WidgetDrawContext::new(target_frac, dims.bounds())
+            .with_scale(frac)
+            .unwrap()
+            .with_direct_surface(true)
+            .with_gpu_list(list_frac.clone())
+            .translated_native(0, 0, frac)
+            .unwrap();
+        win.window().widget().draw(&frac_ctx).unwrap();
+        let frac_images = list_frac
+            .borrow()
+            .ops
+            .iter()
+            .filter(|op| matches!(op, GpuDrawOp::ImageQuad { .. }))
+            .count();
+        assert_eq!(
+            frac_images, 3,
+            "fractional-DPI translated_native context must emit all 3 icon ImageQuads, got {frac_images}"
+        );
     }
 }

@@ -77,6 +77,7 @@ pub(super) enum Frame {
     Check,
     Radio,
     Prompt,
+    Chip,
 }
 
 pub(super) fn frame(widget: &WidgetState, style: Frame) -> Result {
@@ -113,7 +114,13 @@ pub(super) fn frame(widget: &WidgetState, style: Frame) -> Result {
                 let c = cap.computed().color.to_pixel();
                 (u16::from(c.red) + u16::from(c.green) + u16::from(c.blue)) > 384
             });
-        let border = if matches!(style, Frame::Prompt) {
+        let border = if matches!(style, Frame::Chip) {
+            if dark {
+                Pixel::new(76, 83, 97, 255)
+            } else {
+                Pixel::new(198, 198, 198, 255)
+            }
+        } else if matches!(style, Frame::Prompt) {
             if state.contains(State::FOCUSED) {
                 Pixel::new(0, 120, 212, 255)
             } else if dark {
@@ -138,7 +145,13 @@ pub(super) fn frame(widget: &WidgetState, style: Frame) -> Result {
         } else {
             Pixel::new(198, 198, 198, 255)
         };
-        let face = if matches!(style, Frame::Prompt) {
+        let face = if matches!(style, Frame::Chip) {
+            if dark {
+                Pixel::new(52, 57, 66, 255)
+            } else {
+                Pixel::new(255, 255, 255, 255)
+            }
+        } else if matches!(style, Frame::Prompt) {
             Pixel::new(32, 36, 42, 255)
         } else if state.contains(State::ACTIVE) {
             if dark {
