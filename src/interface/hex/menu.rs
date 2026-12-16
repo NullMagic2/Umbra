@@ -221,6 +221,7 @@ pub(super) fn bar(
                 ui.refresh_files()
             }),
             ("Save                     Ctrl+S", Ui::save),
+            (&title("file.save_all").replace('\t', "        "), Ui::save_all),
             ("Save as…   Ctrl+Shift+S", |ui| ui.path_dialog("Save as")),
             ("Close                    Ctrl+W", Ui::close_tab),
             ("Exit                       Ctrl+Q", Ui::quit),

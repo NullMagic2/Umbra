@@ -3,6 +3,7 @@ use crate::model_changes::ModelChanges;
 type Snapshot = (String, Arc<ModelChanges>);
 use crate::{app::FindOptions, syntax::SyntaxEngine};
 use std::fmt::Write as _;
+use std::collections::VecDeque;
 
 pub(super) struct Page {
     id: u64,
@@ -195,6 +196,11 @@ pub(super) fn short(s: &str, n: usize) -> String {
         crate::util::truncate_ellipsis(s, n.saturating_sub(1))
     }
 }
+fn tab_caption(doc: &crate::document::EditorDocument) -> String {
+    let name = short(doc.file_name(), 16);
+    if doc.dirty { format!("* {name}") } else { name }
+}
+
 impl Ui {
     pub(super) fn sync(&mut self) -> Result {
         if self.page.changed.replace(false) {
@@ -208,10 +214,9 @@ impl Ui {
                     .push(old.text.clone(), old.model_changes.clone());
                 self.model.sync_active_text(text)?;
                 if update_tabs {
-                    self.refresh_tabs()?;
-                } else {
-                    self.languages.select(&self.model.active_document().unwrap().language)?;
+                    self.refresh_caption(self.model.active_index())?;
                 }
+                self.languages.select(&self.model.active_document().unwrap().language)?;
                 self.line_numbers()?;
                 self.refresh_changes()?;
             }
@@ -320,7 +325,10 @@ impl Ui {
         Ok(())
     }
     pub(super) fn clear_saved_marks(&mut self) -> Result {
-        let id = self.model.active_document().unwrap().id;
+        self.clear_saved_history(self.model.active_document().unwrap().id);
+        self.refresh_changes()
+    }
+    pub(super) fn clear_saved_history(&mut self, id: u64) {
         if let Some(undo) = self.history.get_mut(&id) {
             for (_, marks) in undo.past.iter_mut().chain(&mut undo.future) {
                 if !marks.is_empty() {
@@ -328,32 +336,109 @@ impl Ui {
                 }
             }
         }
-        self.refresh_changes()
     }
-    pub(super) fn save(&mut self) -> Result {
-        let doc = self.model.active_document().unwrap();
-        if doc.path.is_none() {
-            return self.path_dialog("Save as");
+    fn sync_all_pages(&mut self) -> Result {
+        self.sync()?;
+        for page in &self.pages {
+            if page.changed.get()
+                && let Some(index) = self.model.documents().iter().position(|d| d.id == page.id)
+            {
+                self.model.sync_text_at(index, page.editor.get_buffer().text())?;
+                page.changed.set(false);
+            }
         }
-        if doc.changed_externally()
-            || doc.last_disk_modified.is_none() && doc.path.as_ref().unwrap().exists()
-        {
+        Ok(())
+    }
+
+    pub(super) fn save(&mut self) -> Result {
+        self.sync()?;
+        let doc = self.model.active_document().unwrap();
+        if !doc.dirty && doc.path.is_some() {
+            // Explicit Save also acknowledges review marks left by automatic saves.
+            if !doc.model_changes.is_empty() {
+                self.model.save_active()?;
+                self.clear_saved_marks()?;
+            }
+            self.status("No unsaved changes");
+            return Ok(());
+        }
+        self.save_tabs(VecDeque::from([doc.id]), None)
+    }
+
+    pub(super) fn save_all(&mut self) -> Result {
+        self.sync_all_pages()?;
+        let ids: VecDeque<_> = self
+            .model
+            .documents()
+            .iter()
+            .filter(|d| d.dirty)
+            .map(|d| d.id)
+            .collect();
+        if ids.is_empty() {
+            self.status("No unsaved changes");
+            return Ok(());
+        }
+        self.save_tabs(ids, None)
+    }
+
+    // Stop at each modal prompt. Only acceptance continues the queue. Resolve
+    // identities again after a dialog so a tab switch can't redirect a save.
+    pub(super) fn save_tabs(&mut self, mut ids: VecDeque<u64>, confirmed: Option<(u64, PathBuf)>) -> Result {
+        let mut indices = Vec::new();
+        while let Some(&id) = ids.front() {
+            let Some(index) = self.model.documents().iter().position(|d| d.id == id) else {
+                ids.pop_front();
+                continue;
+            };
+            let doc = &self.model.documents()[index];
+            let Some(path) = doc.path.as_ref() else { break };
+            if !doc.dirty {
+                ids.pop_front();
+                continue;
+            }
+            if !confirmed.as_ref().is_some_and(|(key, p)| *key == id && p == path)
+                && doc.needs_overwrite_confirmation()
+            {
+                break;
+            }
+            indices.push(index);
+            ids.pop_front();
+        }
+        if !indices.is_empty() {
+            let recent = self.model.settings.recent_files.clone();
+            let result = self.model.save_user_files(&indices);
+            for &index in &indices {
+                let doc = &self.model.documents()[index];
+                if !doc.dirty {
+                    self.clear_saved_history(doc.id);
+                }
+                self.refresh_caption(index)?;
+            }
+            if recent != self.model.settings.recent_files {
+                self.refresh_recent()?;
+            }
+            if indices.contains(&self.model.active_index()) {
+                self.refresh_changes()?;
+                self.refresh_saved_outline()?;
+            }
+            result?;
+        }
+        if let Some(&id) = ids.front() {
+            let doc = self.model.documents().iter().find(|d| d.id == id).unwrap();
+            let Some(path) = doc.path.clone() else {
+                ids.pop_front();
+                return self.choose_save_path(id, ids);
+            };
             return self.confirm(
                 "File changed on disk",
-                "Overwrite the version on disk?",
-                |ui| ui.save_now(),
+                &format!("Overwrite the version of {} on disk?", path.display()),
+                move |ui| ui.save_tabs(ids, Some((id, path))),
             );
         }
-        self.save_now()
-    }
-    fn save_now(&mut self) -> Result {
-        self.model.save_active()?;
-        self.refresh_recent()?;
-        self.refresh_tabs()?;
-        self.clear_saved_marks()?;
         self.status("Saved");
-        self.refresh_files()
+        Ok(())
     }
+
     pub(super) fn close_tab(&mut self) -> Result {
         self.sync()?;
         let doc = self.model.active_document().unwrap();
@@ -392,16 +477,7 @@ impl Ui {
         {
             return Ok(());
         }
-        self.sync()?;
-        for page in &self.pages {
-            if page.changed.get()
-                && let Some(index) = self.model.documents().iter().position(|d| d.id == page.id)
-            {
-                self.model
-                    .sync_text_at(index, page.editor.get_buffer().text())?;
-                page.changed.set(false);
-            }
-        }
+        self.sync_all_pages()?;
         if !self.model.has_dirty_documents() {
             return self.exit();
         }
@@ -451,6 +527,24 @@ impl Ui {
         self.window.widget().destroy();
         Ok(())
     }
+    // Editing or saving a tab does not change notebook membership.
+    fn refresh_caption(&self, index: usize) -> Result {
+        let doc = &self.model.documents()[index];
+        if index == self.model.active_index() {
+            self.window
+                .set_title(Some(&format!("{} — Umbra Code Editor 0.7", doc.display_name())))?;
+        }
+        let Some(page) = self.pages.get(index).filter(|page| page.id == doc.id) else {
+            return Ok(());
+        };
+        let name = tab_caption(doc);
+        if page.title.text() != name {
+            page.title.set_text(&name)?;
+            self.sidebar.update_document_label(index, doc)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn refresh_tabs(&mut self) -> Result {
         self.syncing_tabs.set(true);
         let result = self.update_pages();
@@ -461,9 +555,6 @@ impl Ui {
         let active = self.model.active_index();
         let docs = self.model.documents();
         self.languages.select(&docs[active].language)?;
-        let title = docs[active].display_name();
-        self.window
-            .set_title(Some(&format!("{title} — Umbra Code Editor 0.7")))?;
         for i in (0..self.pages.len()).rev() {
             if !docs.iter().any(|doc| doc.id == self.pages[i].id) {
                 self.tabs
@@ -492,13 +583,8 @@ impl Ui {
                 )?;
                 self.pages.insert(i, page);
             }
-            let page = &self.pages[i];
-            let mut name = short(&doc.display_name(), 16);
-            if doc.dirty {
-                name.push_str(" *");
-            }
-            page.title.set_text(&name)?;
-            page.title
+            self.refresh_caption(i)?;
+            self.pages[i].title
                 .widget()
                 .set_tooltip_text(doc.path.as_ref().and_then(|p| p.to_str()))?;
         }
@@ -660,5 +746,23 @@ impl Ui {
         }
         self.status(format!("{} matches", hits.len()));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dirty_marker_survives_truncation_and_is_never_duplicated() {
+        let mut doc = crate::document::EditorDocument::untitled(5);
+        for path in [None, Some("main.rs"), Some("éxample_with_a_long_filename.rs")] {
+            doc.path = path.map(PathBuf::from);
+            doc.dirty = false;
+            let clean = tab_caption(&doc);
+            assert!(!clean.contains('*'));
+            doc.dirty = true;
+            assert_eq!(tab_caption(&doc), format!("* {clean}"));
+        }
     }
 }

@@ -2364,21 +2364,56 @@ fn save_umbra_project_flow() {
     }
 }
 
+fn save_all_flow() {
+    if !sync_or_show_error() {
+        return;
+    }
+    let Some((active, dirty)) = with_ui(|ui| {
+        let m = ui.model.lock().ok()?;
+        let dirty = m
+            .documents()
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.dirty)
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>();
+        Some((m.active_index(), dirty))
+    })
+    .flatten() else {
+        return;
+    };
+    for index in dirty {
+        select_tab_flow(index);
+        let selected = with_ui(|ui| ui.model.lock().is_ok_and(|m| m.active_index() == index));
+        if selected != Some(true) || !save_file_flow(false) {
+            return;
+        }
+    }
+    select_tab_flow(active);
+}
+
 fn save_file_flow(force_as: bool) -> bool {
     if !sync_or_show_error() {
         return false;
     }
-    let Some((frame, current)) = with_ui(|ui| {
-        let cur = ui
-            .model
-            .lock()
-            .ok()
-            .and_then(|m| m.active_document().and_then(|d| d.path.clone()));
-        (ui.frame, cur)
-    }) else {
+    let Some((frame, current, conflict, unchanged)) = with_ui(|ui| {
+        let model = ui.model.lock().ok()?;
+        let doc = model.active_document()?;
+        Some((ui.frame, doc.path.clone(), doc.needs_overwrite_confirmation(),
+              !doc.dirty && doc.model_changes.is_empty()))
+    }).flatten() else {
         return false;
     };
+    if !force_as && current.is_some() && unchanged {
+        return true;
+    }
 
+    if !force_as
+        && conflict
+        && !confirm_yes_no(&frame, "File changed on disk", "Overwrite the version on disk?")
+    {
+        return false;
+    }
     let target = if force_as || current.is_none() {
         let suggested = current
             .as_ref()
@@ -4066,6 +4101,7 @@ fn dispatch_menu(id: Id) {
         ID_FILE_SAVE => {
             save_file_flow(false);
         }
+        ID_FILE_SAVE_ALL => save_all_flow(),
         ID_FILE_SAVE_AS => {
             save_file_flow(true);
         }

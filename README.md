@@ -8,6 +8,8 @@ On Linux, Umbra statically links the system HexTk SDK and runs on Wayland, X11 a
 
 The HexTk interface has a project and symbol tree on the left, a tabbed editor in the center and Umbra Agent on the right. It includes closable tabs, line numbers, syntax highlighting, undo and redo, find and replace, folder navigation, session recovery and a streaming assistant. Use **Ctrl+,** for Preferences and **Ctrl+Enter** to send a message. Use **Ctrl++** and **Ctrl+−** to zoom text. In file dialogs, click the location or press **Ctrl+L** to edit or copy it. Use **Alt+Left** and **Alt+Right** to navigate folder history.
 
+An asterisk marks each tab with unsaved changes. Use **Ctrl+S** to save the active file, **Ctrl+Shift+S** for Save As, or **File → Save All** (**Ctrl+Alt+S**) to save every modified tab. Umbra asks for a path for untitled files and confirms before overwriting external edits. Cancelling stops the remaining saves. Files already saved stay saved.
+
 ## Reviewing model edits
 
 A soft green tint marks lines the model added or changed. A red marker shows the gap where it deleted lines. Select **View → Model changes** or use the status bar button to see the previous lines in red alongside their replacements in green. The review is read-only. Typing by hand adds no tints.

@@ -207,10 +207,11 @@ impl Ui {
         let project = Path::new("Project.umbra");
         let (action, suggested) = match title {
             "Open folder" => (SelectFolder, None),
-            "Save as" => (
-                Save,
-                self.model.active_document().and_then(|d| d.path.as_deref()),
-            ),
+            "Save as" => {
+                self.sync()?;
+                let id = self.model.active_document().unwrap().id;
+                return self.choose_save_path(id, Default::default());
+            }
             "Save project as" => (
                 Save,
                 Some(
@@ -257,25 +258,62 @@ impl Ui {
                         Ok(ui.model.save_umbra_project(&path)?)
                     }
                 }
-                "Save as" if path.exists() => {
-                    ui.confirm("Replace file?", &path.display().to_string(), move |ui| {
-                        ui.save_as(path)
-                    })
-                }
-                "Save as" => ui.save_as(path),
                 "Open folder" if !path.is_dir() => Err("Choose a folder".into()),
                 _ => ui.open(&path),
             }));
             Ok(())
         })
     }
-    fn save_as(&mut self, path: PathBuf) -> Result {
-        self.model.save_active_as(path)?;
-        self.refresh_recent()?;
-        self.clear_saved_marks()?;
-        self.refresh_files()?;
-        self.load_tab()
+    pub(super) fn choose_save_path(&mut self, id: u64, rest: std::collections::VecDeque<u64>) -> Result {
+        let index = self
+            .model
+            .documents()
+            .iter()
+            .position(|d| d.id == id)
+            .ok_or("Tab closed")?;
+        let doc = &self.model.documents()[index];
+        let title = format!("Save as — {} (tab {})", doc.file_name(), index + 1);
+        let tx = self.tx.clone();
+        Picker::new(self, &self.window).choose(
+            &title,
+            FileChooserAction::Save,
+            doc.path.as_deref(),
+            move |path| {
+                let _ = tx.send(Box::new(move |ui| {
+                    if path.exists() {
+                        ui.confirm("Replace file?", &path.display().to_string(), move |ui| {
+                            ui.save_as(id, path, rest)
+                        })
+                    } else {
+                        ui.save_as(id, path, rest)
+                    }
+                }));
+                Ok(())
+            },
+        )
     }
+    fn save_as(&mut self, id: u64, path: PathBuf, rest: std::collections::VecDeque<u64>) -> Result {
+        let index = self
+            .model
+            .documents()
+            .iter()
+            .position(|d| d.id == id)
+            .ok_or("Tab closed")?;
+        let result = self.model.save_document_as(index, &path);
+        if !self.model.documents()[index].dirty {
+            self.clear_saved_history(id);
+            self.refresh_recent()?;
+            if self.model.active_index() == index {
+                self.load_tab_inner(true)?;
+            } else {
+                self.refresh_tabs()?;
+                self.refresh_files()?;
+            }
+        }
+        result?;
+        self.save_tabs(rest, None)
+    }
+
     pub(super) fn goto_line(&mut self) -> Result {
         let (w, root) = self.dialog("Go to line", 400, 160)?;
         let input = self.entry(&field(&root, "Line number")?, "")?;

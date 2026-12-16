@@ -67,8 +67,29 @@ impl Target {
 pub(super) struct ProjectTree {
     pub view: TreeView,
     restoring: Rc<Cell<bool>>,
+    shown_outline: std::cell::RefCell<Option<crate::codegraph_service::ModuleTree>>,
 }
 impl ProjectTree {
+    pub(super) fn update_document_label(
+        &self,
+        index: usize,
+        doc: &crate::document::EditorDocument,
+    ) -> Result {
+        let Some(model) = self.view.get_model() else {
+            return Ok(());
+        };
+        let mut row = ColumnIter::invalid();
+        if model.iter_nth_child(&mut row, None, index)?
+            && let ColumnValue::Boxed {
+                value: Some(value), ..
+            } = model.get_value(&row, 2)?
+            && matches!(value.downcast_ref::<Target>(), Some(Target::Document(id)) if *id == doc.id)
+        {
+            model.set_value(&row, 0, ColumnValue::String(Some(doc.display_name())))?;
+        }
+        Ok(())
+    }
+
     pub fn new(tx: &Sender) -> Result<Self> {
         let view = TreeView::new()?;
         view.set_headers_visible(false)?;
@@ -110,7 +131,7 @@ impl ProjectTree {
         view.connect_row_activated(handler(None));
         view.connect_row_expanded(handler(Some(true)));
         view.connect_row_collapsed(handler(Some(false)));
-        Ok(Self { view, restoring })
+        Ok(Self { view, restoring, shown_outline: Default::default() })
     }
 }
 struct Rows<'a> {
@@ -147,29 +168,34 @@ impl Rows<'_> {
     fn outline(&mut self, parent: ColumnIter) -> Result {
         self.active = Some(parent.clone());
         let doc = self.ui.model.active_document().unwrap();
-        if let Some(path) = doc.path.as_deref()
-            && let Some(tree) =
+        let tree = if let Some(source) = self.ui.model.active_graph_source() {
+            source.tree()
+        } else {
+            doc.path.as_deref().and_then(|path| {
                 crate::codegraph_service::parse_symbols_for_buffer(path, doc.text.clone())
-        {
+            })
+        };
+        if let Some(tree) = &tree {
             self.open.push(parent.clone());
-            for node in tree.symbols {
+            for node in &tree.symbols {
                 self.symbol(&parent, node)?;
             }
         }
+        self.ui.sidebar.shown_outline.replace(tree);
         Ok(())
     }
     fn symbol(
         &mut self,
         parent: &ColumnIter,
-        node: crate::codegraph_service::TreeSymbol,
+        node: &crate::codegraph_service::TreeSymbol,
     ) -> Result {
         let open = self.ui.expanded.contains(&node.id);
         let row = self.add(
             Some(parent),
             format!("{} {}", node.kind_label.to_lowercase(), node.name),
-            Some(node.signature),
+            Some(node.signature.clone()),
             Target::Symbol(
-                node.id,
+                node.id.clone(),
                 node.start_line.saturating_sub(1),
                 !node.children.is_empty(),
             ),
@@ -177,7 +203,7 @@ impl Rows<'_> {
         if open {
             self.open.push(row.clone());
         }
-        for child in node.children {
+        for child in &node.children {
             self.symbol(&row, child)?;
         }
         Ok(())
@@ -281,6 +307,30 @@ impl Ui {
             }
         }
         self.rebuild_files(true)
+    }
+
+    pub(super) fn refresh_saved_outline(&self) -> Result {
+        let Some(source) = self.model.active_graph_source() else {
+            return Ok(());
+        };
+        let tx = self.tx.clone();
+        std::thread::Builder::new()
+            .name("umbra-outline".into())
+            .spawn(move || {
+                let tree = source.tree();
+                let _ = tx.send(Box::new(move |ui| {
+                    if ui
+                        .model
+                        .active_graph_source()
+                        .is_some_and(|active| Arc::ptr_eq(&active, &source))
+                        && *ui.sidebar.shown_outline.borrow() != tree
+                    {
+                        ui.refresh_files()?;
+                    }
+                    Ok(())
+                }));
+            })?;
+        Ok(())
     }
 
     pub(super) fn refresh_files(&self) -> Result {

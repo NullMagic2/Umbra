@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 
 const MAX_SOURCE_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -39,22 +39,51 @@ pub enum GraphError {
 
 pub struct CodeGraphService {
     registry: ParserRegistry,
-    modules: HashMap<String, Arc<ModuleSnapshot>>,
-    project: Arc<ProjectIndex>,
+    modules: HashMap<String, Arc<ModuleSource>>,
+    project: Arc<OnceLock<ProjectIndex>>,
     roots: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
 pub struct CodeGraphSnapshot {
     modules: HashMap<String, Arc<ModuleSnapshot>>,
-    project: Arc<ProjectIndex>,
+    project: Arc<OnceLock<ProjectIndex>>,
 }
 
 #[derive(Debug, Clone)]
 struct ModuleSnapshot {
     path: PathBuf,
-    source: String,
+    source: Arc<str>,
     outline: ModuleOutline,
+}
+
+// Saved text is immediately authoritative. The sidebar worker and graph
+// queries share one parse of that exact version, even if another save follows.
+pub(crate) struct ModuleSource {
+    path: PathBuf,
+    source: Arc<str>,
+    parsed: OnceLock<Option<Arc<ModuleSnapshot>>>,
+}
+
+impl ModuleSource {
+    fn parse(&self, registry: &ParserRegistry) -> Result<Arc<ModuleSnapshot>, GraphError> {
+        let document = registry.parse_path(&self.path, self.source.to_string())?;
+        Ok(Arc::new(ModuleSnapshot {
+            path: self.path.clone(),
+            source: self.source.clone(),
+            outline: document.outline().clone(),
+        }))
+    }
+
+    fn parsed(&self) -> Option<&Arc<ModuleSnapshot>> {
+        self.parsed
+            .get_or_init(|| self.parse(&ParserRegistry::with_defaults()).ok())
+            .as_ref()
+    }
+
+    pub(crate) fn tree(&self) -> Option<ModuleTree> {
+        self.parsed().map(|m| module_tree(&m.outline))
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -73,7 +102,7 @@ pub struct SymbolHit {
 }
 
 /// Hierarchical symbol node exposed to the Project Tree UI (straight from CodeGraph's outline).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TreeSymbol {
     pub name: String,
     /// CodeGraph's own kind label ("function", "method", "struct", "local", …).
@@ -91,7 +120,7 @@ pub struct TreeSymbol {
 }
 
 /// One module's CodeGraph outline: its language and top-level symbols.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ModuleTree {
     pub language: String,
     pub symbols: Vec<TreeSymbol>,
@@ -129,14 +158,14 @@ impl CodeGraphService {
         Self {
             registry: ParserRegistry::with_defaults(),
             modules: HashMap::new(),
-            project: Arc::new(ProjectIndex::new()),
+            project: Arc::default(),
             roots: Vec::new(),
         }
     }
 
     pub fn index_workspace(&mut self, config: &ProjectConfig) -> Result<IndexSummary, GraphError> {
         self.modules.clear();
-        self.project = Arc::new(ProjectIndex::new());
+        self.project = Arc::default();
         self.roots.clear();
         let mut summary = IndexSummary::default();
         for entry in config.enabled_entries() {
@@ -158,8 +187,6 @@ impl CodeGraphService {
         if summary.roots.is_empty() {
             return Err(GraphError::EmptyProject);
         }
-        // Resolve cross-file relationships once after the entire folder scan finishes.
-        Arc::make_mut(&mut self.project).resolve_all();
         Ok(summary)
     }
 
@@ -224,7 +251,7 @@ impl CodeGraphService {
             return Ok(());
         }
         match fs::read_to_string(path) {
-            Ok(source) => match self.index_source_inner(path, source, false) {
+            Ok(source) => match self.index_source(path, source) {
                 Ok(true) => summary.indexed_files += 1,
                 Ok(false) => summary.skipped_files += 1,
                 Err(_) => summary.parse_failures += 1,
@@ -250,7 +277,7 @@ impl CodeGraphService {
         }
         let key = self.module_key(path);
         if let Some(existing) = self.modules.get(&key) {
-            if existing.source == source {
+            if existing.source.as_ref() == source {
                 return Ok(false);
             }
         }
@@ -258,45 +285,61 @@ impl CodeGraphService {
     }
 
     pub fn index_source(&mut self, path: impl AsRef<Path>, source: String) -> Result<bool, GraphError> {
-        self.index_source_inner(path.as_ref(), source, true)
-    }
-
-    fn index_source_inner(
-        &mut self,
-        path: &Path,
-        source: String,
-        resolve_now: bool,
-    ) -> Result<bool, GraphError> {
+        let path = path.as_ref();
         if self.registry.language_for_path(path).is_none() {
             return Ok(false);
         }
-        let document = self.registry.parse_path(path, source)?;
-        let key = self.module_key(path);
-        let project = Arc::make_mut(&mut self.project);
-        if resolve_now {
-            project.upsert(key.clone(), &document);
-        } else {
-            project.upsert_outline_deferred(key.clone(), document.outline());
-        }
-        let snapshot = Arc::new(ModuleSnapshot {
-            path: path.to_path_buf(),
-            source: document.source().to_owned(),
-            outline: document.outline().clone(),
-        });
-        self.modules.insert(key, snapshot);
+        let module = ModuleSource {
+            path: path.to_owned(),
+            source: source.into(),
+            parsed: OnceLock::new(),
+        };
+        let parsed = module.parse(&self.registry)?;
+        let _ = module.parsed.set(Some(parsed));
+        self.modules.insert(self.module_key(path), Arc::new(module));
+        self.project = Arc::default();
         Ok(true)
     }
 
+    pub fn record_saved(&mut self, path: &Path, text: &str) {
+        if self.registry.language_for_path(path).is_none() {
+            return;
+        }
+        let key = self.module_key(path);
+        if self.modules.get(&key).is_some_and(|m| m.source.as_ref() == text) {
+            return;
+        }
+        self.modules.insert(
+            key,
+            Arc::new(ModuleSource {
+                path: path.to_owned(),
+                source: text.into(),
+                parsed: OnceLock::new(),
+            }),
+        );
+        self.project = Arc::default();
+    }
+
+    pub(crate) fn matching_source(&self, path: &Path, text: &str) -> Option<Arc<ModuleSource>> {
+        self.modules
+            .get(&self.module_key(path))
+            .filter(|m| m.source.as_ref() == text)
+            .cloned()
+    }
+
     pub fn remove_path(&mut self, path: impl AsRef<Path>) {
-        let key = self.module_key(path.as_ref());
-        if self.modules.remove(&key).is_some() {
-            Arc::make_mut(&mut self.project).remove(&key);
+        if self.modules.remove(&self.module_key(path.as_ref())).is_some() {
+            self.project = Arc::default();
         }
     }
 
     pub fn snapshot(&self) -> CodeGraphSnapshot {
         CodeGraphSnapshot {
-            modules: self.modules.clone(),
+            modules: self
+                .modules
+                .iter()
+                .filter_map(|(key, m)| Some((key.clone(), m.parsed()?.clone())))
+                .collect(),
             project: Arc::clone(&self.project),
         }
     }
@@ -342,6 +385,18 @@ impl Default for CodeGraphService {
 }
 
 impl CodeGraphSnapshot {
+    // Resolve cross-file edges once per graph version, only when queried.
+    fn project(&self) -> &ProjectIndex {
+        self.project.get_or_init(|| {
+            let mut project = ProjectIndex::new();
+            for (name, module) in &self.modules {
+                project.upsert_outline_deferred(name, &module.outline);
+            }
+            project.resolve_all();
+            project
+        })
+    }
+
     pub fn is_empty(&self) -> bool {
         self.modules.is_empty()
     }
@@ -433,7 +488,7 @@ impl CodeGraphSnapshot {
                 out.push_str("\n\n");
             }
         }
-        let relationships = self.project.to_text();
+        let relationships = self.project().to_text();
         if !relationships.is_empty() {
             out.push_str("PROJECT RELATIONSHIPS\n");
             out.push_str(&relationships);
@@ -611,13 +666,13 @@ impl CodeGraphSnapshot {
             .map(|e| format_dependency_with_lines(e, m))
             .collect::<Vec<_>>();
         let cross_outgoing = self
-            .project
+            .project()
             .cross_dependencies_of(&key, &id)
             .into_iter()
             .map(|e| self.format_cross_outgoing(e))
             .collect::<Vec<_>>();
         let cross_incoming = self
-            .project
+            .project()
             .cross_dependents_of(&key, &id)
             .into_iter()
             .map(|e| self.format_cross_incoming(e))
@@ -680,7 +735,7 @@ impl CodeGraphSnapshot {
                             neighbors.push((cur_mod.clone(), tid.as_str().to_owned(), "callee"));
                         }
                     }
-                    for e in self.project.cross_dependencies_of(&cur_mod, &cur_id) {
+                    for e in self.project().cross_dependencies_of(&cur_mod, &cur_id) {
                         neighbors.push((
                             e.to_module.clone(),
                             e.to_symbol.as_str().to_owned(),
@@ -692,7 +747,7 @@ impl CodeGraphSnapshot {
                     for e in cm.outline.dependencies.dependents_of(&cur_id) {
                         neighbors.push((cur_mod.clone(), e.from.as_str().to_owned(), "caller"));
                     }
-                    for e in self.project.cross_dependents_of(&cur_mod, &cur_id) {
+                    for e in self.project().cross_dependents_of(&cur_mod, &cur_id) {
                         neighbors.push((
                             e.from_module.clone(),
                             e.from_symbol.as_str().to_owned(),
@@ -943,7 +998,7 @@ impl CodeGraphSnapshot {
                     kind: "file".to_owned(),
                     start_line: 1,
                     end_line: line_count,
-                    text: m.source.clone(),
+                    text: m.source.to_string(),
                 });
             }
         }
@@ -1413,6 +1468,28 @@ mod tests {
         assert!(ctx.contains("Citation:"));
         assert!(ctx.contains("Adds two numbers"));
         assert!(ctx.contains("trailing note"));
+    }
+
+    #[test]
+    fn saves_defer_parsing_and_reuse_only_matching_graph_versions() {
+        let mut graph = CodeGraphService::new();
+        let file = Path::new("saved.rs");
+        let first = "fn first() {}";
+        graph.record_saved(file, first);
+        let source = graph.matching_source(file, first).unwrap();
+        assert!(source.parsed.get().is_none());
+        let tree = source.tree().unwrap();
+        assert_eq!(tree.symbols[0].name, "first");
+        let old = graph.snapshot();
+        assert!(graph.project.get().is_none());
+        old.project();
+        graph.record_saved(file, first);
+        assert!(Arc::ptr_eq(&old.project, &graph.snapshot().project));
+        graph.record_saved(file, "fn second() {}");
+        assert!(graph.matching_source(file, first).is_none());
+        assert!(graph.project.get().is_none());
+        assert_eq!(graph.snapshot().module_tree_for_path(file).unwrap().symbols[0].name, "second");
+        assert_eq!(old.module_tree_for_path(file).unwrap(), tree);
     }
 
     #[test]

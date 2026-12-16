@@ -114,15 +114,19 @@ impl EditorDocument {
         }
     }
 
-    pub fn save(&mut self) -> io::Result<()> {
+    /// Returns whether the document was written. Save As always writes its target.
+    pub fn save(&mut self) -> io::Result<bool> {
         let path = self
             .path
-            .clone()
+            .as_deref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "document has no path"))?;
-        self.write_to(&path)?;
+        if !self.dirty {
+            return Ok(false);
+        }
+        self.write_to(path)?;
         self.dirty = false;
-        self.last_disk_modified = fs::metadata(&path).and_then(|m| m.modified()).ok();
-        Ok(())
+        self.last_disk_modified = fs::metadata(path).and_then(|m| m.modified()).ok();
+        Ok(true)
     }
 
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
@@ -144,24 +148,36 @@ impl EditorDocument {
             fs::create_dir_all(parent)?;
         }
         let normalized = match self.line_ending {
-            LineEnding::Lf => self.text.clone(),
-            LineEnding::CrLf => self.text.replace('\n', "\r\n"),
+            LineEnding::Lf => std::borrow::Cow::Borrowed(self.text.as_str()),
+            LineEnding::CrLf => std::borrow::Cow::Owned(self.text.replace('\n', "\r\n")),
         };
-        let bytes = encode_text(&normalized, &self.encoding);
+        let bytes = match self.encoding {
+            TextEncoding::Utf8 => std::borrow::Cow::Borrowed(normalized.as_bytes()),
+            _ => std::borrow::Cow::Owned(encode_text(&normalized, &self.encoding)),
+        };
         let mut f = File::create(path)?;
         f.write_all(&bytes)?;
         f.flush()?;
         f.sync_all()
     }
 
-    pub fn display_name(&self) -> String {
-        let base = self
+    pub fn file_name(&self) -> &str {
+        self
             .path
             .as_ref()
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
-            .unwrap_or("Untitled");
+            .unwrap_or("Untitled")
+    }
+
+    pub fn display_name(&self) -> String {
+        let base = self.file_name();
         if self.dirty { format!("{base} *") } else { base.into() }
+    }
+
+    pub fn needs_overwrite_confirmation(&self) -> bool {
+        self.dirty && (self.changed_externally()
+            || self.last_disk_modified.is_none() && self.path.as_ref().is_some_and(|p| p.exists()))
     }
 
     pub fn changed_externally(&self) -> bool {

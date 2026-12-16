@@ -231,47 +231,91 @@ impl AppModel {
         }
     }
 
-    pub fn save_active(&mut self) -> Result<(), AppError> {
-        let path = self.save_document_at(self.active)?;
-        self.documents[self.active].model_changes = Default::default();
-        self.settings.remember_file(path);
-        self.save_settings()
+    pub(crate) fn active_graph_source(
+        &self,
+    ) -> Option<std::sync::Arc<crate::codegraph_service::ModuleSource>> {
+        let doc = self.active_document()?;
+        self.graph.matching_source(doc.path.as_deref()?, &doc.text)
     }
 
-    /// Saves the document at `index` (which must have a path), like `save_active`.
+    pub fn save_active(&mut self) -> Result<(), AppError> {
+        self.save_user_files(&[self.active])
+    }
+
+    /// Write a run of confirmed, named tabs without changing the active tab.
+    /// Persist metadata once, including any successful prefix on failure.
+    pub fn save_user_files(&mut self, indices: &[usize]) -> Result<(), AppError> {
+        let recent = self.settings.recent_files.clone();
+        let mut wrote_any = false;
+        let result = indices.iter().try_for_each(|&index| {
+            let (path, written) = self.write_document_at(index)?;
+            let doc = &mut self.documents[index];
+            if !doc.model_changes.is_empty() {
+                doc.model_changes = Default::default();
+            }
+            if !written {
+                return Ok(());
+            }
+            wrote_any = true;
+            if self.settings.max_recent_files > 0 && self.settings.recent_files.first() != Some(&path) {
+                self.settings.remember_file(path);
+            }
+            Ok(())
+        });
+        if wrote_any {
+            let _ = self.persist_session();
+        }
+        if self.settings.recent_files != recent {
+            let settings = self.save_settings();
+            result?;
+            return settings;
+        }
+        result
+    }
+
     pub fn save_document_at(&mut self, index: usize) -> Result<PathBuf, AppError> {
-        let (path, source, id) = {
-            let doc = self.documents.get_mut(index).ok_or(AppError::NoActiveDocument)?;
-            doc.save()?;
-            (doc.path.clone(), doc.text.clone(), doc.id)
-        };
-        let path = path.ok_or(AppError::NoActiveDocument)?;
-        let _ = self.graph.index_source(&path, source);
-        let _ = session::clear_recovery(id);
-        let _ = self.persist_session();
+        let (path, written) = self.write_document_at(index)?;
+        if written {
+            let _ = self.persist_session();
+        }
         Ok(path)
     }
 
-    pub fn save_active_as(&mut self, path: impl AsRef<Path>) -> Result<(), AppError> {
-        let path = path.as_ref().to_path_buf();
-        let old = self.active_document().and_then(|d| d.path.clone());
-        let (source, id) = {
-            let doc = self.active_document_mut().ok_or(AppError::NoActiveDocument)?;
-            doc.save_as(&path)?;
-            doc.model_changes = Default::default();
-            (doc.text.clone(), doc.id)
-        };
-        if let Some(old) = old {
-            if !same_path(&old, &path) {
-                self.graph.remove_path(old);
-            }
+    fn write_document_at(&mut self, index: usize) -> Result<(PathBuf, bool), AppError> {
+        let doc = self.documents.get_mut(index).ok_or(AppError::NoActiveDocument)?;
+        let path = doc.path.clone().ok_or(AppError::NoActiveDocument)?;
+        let written = doc.save()
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+        if written {
+            self.graph.record_saved(&path, &doc.text);
+            let _ = session::clear_recovery(doc.id);
         }
-        self.settings.remember_file(path.clone());
-        let _ = self.graph.index_source(&path, source);
-        self.save_settings()?;
-        let _ = session::clear_recovery(id);
+        Ok((path, written))
+    }
+
+    pub fn save_active_as(&mut self, path: impl AsRef<Path>) -> Result<(), AppError> {
+        self.save_document_as(self.active, path.as_ref())
+    }
+
+    pub fn save_document_as(&mut self, index: usize, path: &Path) -> Result<(), AppError> {
+        if self.open_index(path).is_some_and(|other| other != index) {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "File is open in another tab").into());
+        }
+        let doc = self
+            .documents
+            .get_mut(index)
+            .ok_or(AppError::InvalidDocument(index))?;
+        let old = doc.path.clone();
+        doc.save_as(path)?;
+        doc.model_changes = Default::default();
+        if let Some(old) = old.filter(|old| !same_path(old, path)) {
+            self.graph.remove_path(old);
+        }
+        self.settings.remember_file(path.to_owned());
+        self.graph.record_saved(path, &doc.text);
+        let _ = session::clear_recovery(doc.id);
         let _ = self.persist_session();
-        Ok(())
+        self.save_settings()
     }
 
     pub fn close_active(&mut self) -> Result<(), AppError> {
@@ -1178,6 +1222,49 @@ mod tests {
     }
 
     #[test]
+    fn clean_saves_preserve_timestamps_and_external_edits() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("original.txt");
+        fs::write(&path, "original").unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
+        let mut app = model();
+        app.open_document(&path).unwrap();
+        app.sync_active_text("original".into()).unwrap();
+        app.save_active().unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), old);
+
+        fs::write(&path, "external").unwrap();
+        assert!(!app.active_document().unwrap().needs_overwrite_confirmation());
+        app.save_active().unwrap();
+        app.save_document_at(0).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "external");
+        app.sync_active_text("edited".into()).unwrap();
+        assert!(app.active_document().unwrap().needs_overwrite_confirmation());
+    }
+
+    #[test]
+    fn mixed_save_skips_clean_file_and_save_as_still_copies_it() {
+        let dir = tempdir().unwrap();
+        let mut app = model();
+        let first = dir.path().join("first.txt");
+        let second = dir.path().join("second.txt");
+        let copy = dir.path().join("copy.txt");
+        fs::write(&first, "first").unwrap();
+        fs::write(&second, "second").unwrap();
+        app.open_document(&first).unwrap();
+        app.open_document(&second).unwrap();
+        fs::remove_file(&second).unwrap();
+        app.sync_text_at(0, "updated".into()).unwrap();
+        app.save_user_files(&[0, 1]).unwrap();
+        assert_eq!(fs::read_to_string(first).unwrap(), "updated");
+        assert!(!second.exists());
+        assert!(!app.has_dirty_documents());
+        app.save_active_as(&copy).unwrap();
+        assert_eq!(fs::read_to_string(copy).unwrap(), "second");
+    }
+
+    #[test]
     fn save_without_a_path_fails_without_clearing_dirty_state() {
         let mut m = model();
         m.sync_active_text("changed".into()).unwrap();
@@ -1209,5 +1296,54 @@ mod tests {
         let n = m.replace_all(r"([a-z]+)-(\d+)", "$2:$1", FindOptions { case_sensitive: true, regex: true, whole_word: false }).unwrap();
         assert_eq!(n, 1);
         assert_eq!(m.active_document().unwrap().text, "123:abc");
+    }
+
+    #[test]
+    fn saving_multiple_tabs_preserves_selection_and_graph_snapshots() {
+        let dir = tempdir().unwrap();
+        let mut m = model();
+        let first = dir.path().join("a.rs");
+        let second = dir.path().join("b.rs");
+        fs::write(&first, "fn first() {}").unwrap();
+        fs::write(&second, "fn second() {}").unwrap();
+        m.open_document(&first).unwrap();
+        m.open_document(&second).unwrap();
+        m.refresh_graph_buffers();
+        let old = m.graph_snapshot();
+        m.sync_text_at(0, "fn changed() {}".into()).unwrap();
+        m.sync_text_at(1, "fn other() {}".into()).unwrap();
+        m.save_user_files(&[0, 1]).unwrap();
+        assert_eq!(m.active_index(), 1);
+        assert!(!m.has_dirty_documents());
+        assert_eq!(fs::read_to_string(&first).unwrap(), "fn changed() {}");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "fn other() {}");
+        assert_eq!(old.find_definitions("first").len(), 1);
+        assert!(old.find_definitions("changed").is_empty());
+        let new = m.graph_snapshot();
+        assert_eq!(new.find_definitions("changed").len(), 1);
+        assert_eq!(new.find_definitions("other").len(), 1);
+        assert!(new.find_definitions("first").is_empty());
+    }
+
+    #[test]
+    fn failed_batch_keeps_unwritten_tabs_dirty() {
+        let dir = tempdir().unwrap();
+        let mut m = model();
+        let first = dir.path().join("a.txt");
+        m.save_active_as(&first).unwrap();
+        m.sync_active_text("written".into()).unwrap();
+        m.new_document();
+        m.active_document_mut().unwrap().path = Some(dir.path().to_owned());
+        m.sync_active_text("unsaved".into()).unwrap();
+        m.new_document();
+        m.sync_active_text("untitled".into()).unwrap();
+        assert!(m.save_user_files(&[0, 1, 2]).is_err());
+        assert_eq!(fs::read_to_string(&first).unwrap(), "written");
+        assert!(!m.documents()[0].dirty);
+        assert!(m.documents()[1].dirty && m.documents()[2].dirty);
+        assert!(m.save_document_as(2, &first).is_err());
+        assert_eq!(fs::read_to_string(&first).unwrap(), "written");
+        m.save_document_as(2, &dir.path().join("new.txt")).unwrap();
+        assert!(!m.documents()[2].dirty);
     }
 }

@@ -9,6 +9,7 @@ pub const ID_FILE_OPEN_FOLDER: Id = 1008;
 pub const ID_FILE_OPEN_PROJECT: Id = 1009;
 pub const ID_FILE_CLOSE_FOLDER: Id = 1012;
 pub const ID_FILE_SAVE: Id = 1002;
+pub const ID_FILE_SAVE_ALL: Id = 1013;
 pub const ID_FILE_SAVE_AS: Id = 1003;
 pub const ID_FILE_SAVE_PROJECT: Id = 1010;
 pub const ID_FILE_CLOSE: Id = 1004;
@@ -149,6 +150,7 @@ pub fn build_menu_bar(model: &AppModel) -> MenuBar {
         )
         .append_separator()
         .append_item(ID_FILE_SAVE, tr(lang, "file.save"), "Save the active document")
+        .append_item(ID_FILE_SAVE_ALL, tr(lang, "file.save_all"), "Save all modified documents")
         .append_item(
             ID_FILE_SAVE_AS,
             tr(lang, "file.save_as"),

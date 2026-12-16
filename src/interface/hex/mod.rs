@@ -742,6 +742,7 @@ impl Ui {
             }
             let shift = e.state & tk::accelerator::ACCEL_SHIFT != 0;
             let job: fn(&mut Ui) -> Result = match e.keyval {
+                0x73 | 0x53 if e.state & tk::accelerator::ACCEL_ALT != 0 => Ui::save_all,
                 0x73 | 0x53 if shift => |ui| ui.path_dialog("Save as"),
                 0x73 | 0x53 => Ui::save,
                 0x6f | 0x4f => |ui| ui.path_dialog("Open file"),
