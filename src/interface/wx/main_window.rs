@@ -3129,48 +3129,28 @@ fn ask_agent_flow() {
     if !sync_or_show_error() {
         return;
     }
-    let gathered = with_ui(|ui| {
-        if ui.agent.busy && ui.agent.queued_messages.is_none() {
-            ui.set_status("The agent is busy; wait for the current answer or cancel it");
-            return None;
-        }
-        let prompt = ui.agent.input.get_value().trim().to_owned();
-        let images = if ui.current_model_supports_vision() {
-            ui.agent.take_images()
-        } else {
-            Vec::new()
-        };
-        if prompt.is_empty() && images.is_empty() {
-            return None;
-        }
-        let effective_prompt = if prompt.is_empty() {
-            "Describe and analyze the attached image(s).".to_owned()
-        } else {
-            prompt
-        };
-        Some((effective_prompt, images))
-    })
-    .flatten();
-    if let Some((prompt, images)) = gathered {
-        run_agent_prompt(prompt.clone(), prompt, images, true);
-    }
-}
-
-fn force_send_agent_flow() {
-    if !sync_or_show_error() {
-        return;
-    }
     let action = with_ui(|ui| {
+        if ui.agent.busy && ui.agent.queued_messages.is_none() {
+            ui.set_status("Wait for the selection action to finish or cancel it first.");
+            return None;
+        }
         let typed = ui.agent.input.get_value().trim().to_owned();
         let typed_images = if ui.current_model_supports_vision() {
             ui.agent.take_images()
         } else {
             Vec::new()
         };
+        if typed.is_empty() && typed_images.is_empty() {
+            return None;
+        }
         let queued = ui.agent.take_queued_messages();
 
         let mut parts: Vec<String> = Vec::new();
         let mut images: Vec<ImageAttachment> = Vec::new();
+        if let Some((previous, _, attached)) = ui.pending_force_send.take() {
+            parts.push(previous);
+            images.extend(attached);
+        }
         for q in queued {
             if !q.prompt.trim().is_empty() {
                 parts.push(q.prompt.trim().to_owned());
@@ -4766,7 +4746,6 @@ pub fn run(model: Arc<Mutex<AppModel>>) -> Result<(), Box<dyn std::error::Error>
         let agent_output = agent.output;
         let input_edit = agent.input;
         let send_btn = agent.send_btn;
-        let send_now_btn = agent.send_now_btn;
         let stop_btn = agent.stop_btn;
 
         let tick_timer = Timer::new(&frame);
@@ -5160,7 +5139,7 @@ pub fn run(model: Arc<Mutex<AppModel>>) -> Result<(), Box<dyn std::error::Error>
                 // Ctrl+Enter force-sends immediately (interrupts the active step/tool when busy).
                 if ctrl && (code == 13 || code == 370) {
                     handled = true;
-                    run_on_ui(|| force_send_agent_flow());
+                    run_on_ui(|| ask_agent_flow());
                 } else if ctrl && (code == b'C' as i32 || code == b'c' as i32) {
                     handled = true;
                     with_ui(|ui| {
@@ -5202,7 +5181,6 @@ pub fn run(model: Arc<Mutex<AppModel>>) -> Result<(), Box<dyn std::error::Error>
             input_edit.popup_menu(&mut menu, None);
         });
         send_btn.on_click(|_| ask_agent_flow());
-        send_now_btn.on_click(|_| force_send_agent_flow());
         input_edit.on_text_enter(|_| ask_agent_flow());
         stop_btn.on_click(|_| {
             with_ui(|ui| {

@@ -275,23 +275,7 @@ fn thumbnail_image_pixels(data_url: &str, max_side: u32) -> Option<Arc<tk::image
     use base64::prelude::{BASE64_STANDARD, Engine};
     let (_, b64) = data_url.split_once(";base64,")?;
     let bytes = BASE64_STANDARD.decode(b64).ok()?;
-    let img = image::load_from_memory(&bytes).ok()?;
-    let thumb = img.thumbnail(max_side.max(16), max_side.max(16)).to_rgba8();
-    let (w, h) = thumb.dimensions();
-    let dims = tk::geometry::PixelDimensions::new(w.max(1), h.max(1)).ok()?;
-    let mut surface =
-        tk::surface::CpuSurface::new(dims, tk::surface::RgbaPixel::TRANSPARENT).ok()?;
-    for (x, y, px) in thumb.enumerate_pixels() {
-        let _ = surface.set_pixel(
-            x,
-            y,
-            tk::surface::RgbaPixel::new(px[0], px[1], px[2], px[3]),
-        );
-    }
-    Some(Arc::new(tk::image::ImagePixels::new(
-        surface,
-        tk::color::RgbProfile::Srgb,
-    )))
+    image_pixels(&bytes, max_side)
 }
 
 impl Ui {
@@ -628,7 +612,6 @@ impl Ui {
         match event {
             AgentEvent::Reasoning(text) => self.log.reasoning(&text),
             AgentEvent::Delta(text) => self.log.delta(&text),
-            AgentEvent::QueuedMessageDelivered { count } => self.log.delivered(count),
             AgentEvent::Progress(msg) => self.status(msg),
             AgentEvent::ToolStarted { name, args } => self.log.tool_started(&name, &args),
             AgentEvent::ToolFinished {
@@ -679,72 +662,22 @@ impl Ui {
         if self.model.settings.active_model_key().is_none() {
             return self.settings();
         }
-        if self.cancel.is_some() && self.queue.is_none() {
+        if self.cancel.is_some() && !self.agent_running {
             return Err("Wait for the selection action to finish or cancel it first.".into());
         }
         let images = std::mem::take(&mut self.images);
         self.update_model()?;
         self.prompt.get_buffer().set_text("")?;
-        self.log.user(&prompt, images.len(), self.cancel.is_some());
-        if let Some(queue) = &self.queue {
-            queue
-                .lock()
-                .unwrap()
-                .push_back(agent::QueuedUserMessage { prompt, images });
-            self.status("Follow-up queued (click Steer to interrupt now)");
-            return Ok(());
-        }
-        self.start_agent_turn(prompt, images)
-    }
-
-    /// Interrupts an active streaming/reasoning turn immediately and starts a steered turn
-    /// with the current prompt (plus any already-queued follow-up messages), preserving all
-    /// completed tool calls and results in conversation history.
-    pub(super) fn steer(&mut self) -> Result {
-        if self.cancel.is_none() {
-            return self.send();
-        }
-        if self.queue.is_none() {
-            return Err("Wait for the selection action to finish or cancel it first.".into());
-        }
-        if self.model.settings.active_model_key().is_none() {
-            return self.settings();
-        }
-        let mut parts = Vec::new();
-        let mut combined_images = Vec::new();
-        if let Some(queue) = &self.queue {
-            if let Ok(mut guard) = queue.lock() {
-                for queued in guard.drain(..) {
-                    if !queued.prompt.trim().is_empty() {
-                        parts.push(queued.prompt);
-                    }
-                    combined_images.extend(queued.images);
-                }
-            }
-        }
-        let raw_prompt = self.prompt.get_buffer().text();
-        let typed_images = std::mem::take(&mut self.images);
-        if !raw_prompt.trim().is_empty() {
-            parts.push(raw_prompt);
-        }
-        combined_images.extend(typed_images);
-        if parts.is_empty() && combined_images.is_empty() {
-            self.status("Type a steering message first");
-            return Ok(());
-        }
-        let prompt = if parts.is_empty() {
-            "Please inspect the attached image(s).".to_owned()
-        } else {
-            parts.join("\n\n")
-        };
-        self.update_model()?;
-        self.prompt.get_buffer().set_text("")?;
-        self.pending_steer = Some((prompt, combined_images));
         if let Some(cancel) = &self.cancel {
+            // A worker can still be winding down when Send is pressed again.
+            // Preserve every instruction and attachment until history is returned.
+            append_steer(&mut self.pending_steer, prompt, images);
             cancel.store(true, Ordering::Relaxed);
+            self.status("Interrupting current step to steer…");
+            return Ok(());
         }
-        self.status("Interrupting current step to steer…");
-        Ok(())
+        self.log.user(&prompt, images.len());
+        self.start_agent_turn(prompt, images)
     }
 
     fn start_agent_turn(&mut self, prompt: String, images: Vec<ImageAttachment>) -> Result {
@@ -756,6 +689,7 @@ impl Ui {
         let m = &mut self.model;
         m.refresh_graph_buffers();
         let mut client = m.make_agent_client()?;
+        client.set_context_window(info.as_ref().and_then(|m| m.context_window));
         client.qwen4_alias = info.filter(|m| m.qwen4).map(|m| m.id);
         let mode = settings.tool_execution_mode;
         let model = settings.active_model_key().unwrap().to_owned();
@@ -771,8 +705,7 @@ impl Ui {
         let cancel = agent::shared_cancel_flag();
         self.cancel = Some(cancel.clone());
         let queue = agent::shared_message_queue();
-        self.queue = Some(queue.clone());
-        let _ = self.steer_button.widget().set_visible(true);
+        self.agent_running = true;
         let tx = self.tx.clone();
         thread::spawn(move || {
             let result = client.ask_streaming(
@@ -828,13 +761,12 @@ impl Ui {
             );
             let _ = tx.send(Box::new(move |ui| {
                 ui.model.conversation = history;
-                ui.queue = None;
+                ui.agent_running = false;
                 ui.cancel = None;
-                let _ = ui.steer_button.widget().set_visible(false);
                 ui.log.finish();
                 ui.grants.clear();
                 if let Some((steer_prompt, steer_images)) = ui.pending_steer.take() {
-                    ui.log.user(&steer_prompt, steer_images.len(), false);
+                    ui.log.user(&steer_prompt, steer_images.len());
                     ui.status("Steering…");
                     return ui.start_agent_turn(steer_prompt, steer_images);
                 }
@@ -953,7 +885,10 @@ impl Ui {
         Ok(self.model.resolve_build_scope(target)?.1)
     }
     fn stage(&mut self, path: &Path, text: String, save: bool) -> Result<Value> {
+        self.sync_all_pages()?;
         let old = self.current(path).unwrap_or_default();
+        let dirty = self.model.open_index(path)
+            .map_or_else(|| !path.exists(), |i| self.model.documents()[i].dirty);
         let marks = self
             .model
             .open_index(path)
@@ -963,7 +898,11 @@ impl Ui {
         let i = self.model.open_index(path).ok_or("Missing tab")?;
         let doc = &self.model.documents()[i];
         if old != doc.text {
-            self.history.entry(doc.id).or_default().push(old, marks);
+            let history = self.history.entry(doc.id).or_default();
+            history.push(old, marks, dirty);
+        }
+        if save && !doc.dirty {
+            self.mark_history_saved(i);
         }
         if i == self.model.active_index() {
             self.load_tab()?;
@@ -1015,7 +954,11 @@ impl Ui {
             Request::PrepareBuild { target, save } => {
                 let (target, scope, root) = self.model.resolve_build_scope(target.as_deref())?;
                 let saved = if save {
-                    let (saved, _) = self.model.save_dirty_in_scope(&scope)?;
+                    self.sync_all_pages()?;
+                    let (saved, updated) = self.model.save_dirty_in_scope(&scope)?;
+                    for (index, _) in updated {
+                        self.mark_history_saved(index);
+                    }
                     self.refresh_tabs()?;
                     saved
                 } else {
@@ -1035,12 +978,13 @@ impl Ui {
                 json!({"text":text.lines().skip(start-1).take(end_line.unwrap_or(usize::MAX).saturating_sub(start-1)).collect::<Vec<_>>().join("\n")})
             }
             Request::SetText { text } => {
+                self.sync()?;
                 let doc = self.model.active_document().unwrap();
                 if text != doc.text {
                     self.history
                         .entry(doc.id)
                         .or_default()
-                        .push(doc.text.clone(), doc.model_changes.clone());
+                        .record(doc);
                     self.model
                         .update_text_at(self.model.active_index(), text, true)?;
                     self.load_tab()?;
@@ -1048,6 +992,7 @@ impl Ui {
                 json!({"ok":true,"saved":false})
             }
             Request::SaveFile => {
+                self.sync()?;
                 self.model.save_active()?;
                 self.clear_saved_marks()?;
                 self.refresh_tabs()?;
@@ -1204,7 +1149,7 @@ impl Ui {
         let cancel = agent::shared_cancel_flag();
         self.cancel = Some(cancel.clone());
         let tx = self.tx.clone();
-        self.log.user(title, 0, false);
+        self.log.user(title, 0);
         self.status(format!("{title}…"));
         thread::spawn(move || {
             let lang = context.active_language.as_deref().unwrap_or("Plain text");
@@ -1305,7 +1250,7 @@ impl Ui {
                     ui.history
                         .entry(id)
                         .or_default()
-                        .push(doc.text.clone(), doc.model_changes.clone());
+                        .record(doc);
                     ui.model
                         .update_text_at(ui.model.active_index(), next, true)?;
                     ui.load_tab()?;
@@ -1334,4 +1279,31 @@ impl Ui {
         });
         Ok(())
     }
+}
+
+fn append_steer(
+    pending: &mut Option<(String, Vec<ImageAttachment>)>,
+    prompt: String,
+    images: Vec<ImageAttachment>,
+) {
+    if let Some((text, attachments)) = pending {
+        text.push_str("\n\n");
+        text.push_str(&prompt);
+        attachments.extend(images);
+    } else {
+        *pending = Some((prompt, images));
+    }
+}
+
+#[test]
+fn repeated_send_during_interruption_preserves_messages_and_images() {
+    let mut pending = None;
+    for label in ["First", "Second"] {
+        let image = ImageAttachment::from_bytes(label, "image/png", &[1]).unwrap();
+        append_steer(&mut pending, label.into(), vec![image]);
+    }
+    let (text, images) = pending.unwrap();
+    assert_eq!(text, "First\n\nSecond");
+    assert_eq!(images[0].label, "First");
+    assert_eq!(images[1].label, "Second");
 }

@@ -32,6 +32,10 @@ fn band(left: f64, top: f64, right: f64, bottom: f64, color: GdkRgba) -> Result<
 }
 
 impl TextViewClass for Tints {
+    fn focus_affects_layers(&self) -> bool {
+        false
+    }
+
     fn scrolls_with_text(&self) -> bool {
         self.changes.borrow().is_empty()
     }
@@ -57,8 +61,7 @@ impl TextViewClass for Tints {
                 .map_err(|e| TextViewError::Source(e.to_string()))?;
         }
         let marks = self.changes.borrow();
-        let selection = view.get_buffer().get_selection_bounds();
-        if marks.is_empty() && !selection.selected {
+        if marks.is_empty() {
             return Ok(());
         }
         let rect = view.get_visible_rect()?;
@@ -98,33 +101,6 @@ impl TextViewClass for Tints {
         for &i in marks.removed.keys() {
             if self.preview || !marks.added.contains(&i) {
                 paint(i, false)?;
-            }
-        }
-        if selection.selected {
-            // HexTk fills individual glyph clusters. Back them with continuous
-            // bands, including the line breaks, without changing the copied range.
-            let [start, top, _, height] = layout.iter_rectangle(selection.start)?;
-            let [end, last, _, last_height] = layout.iter_rectangle(selection.end)?;
-            let left = f64::from(view.get_left_margin());
-            let color =
-                GdkRgba::parse("#bfd6fb").map_err(|e| TextViewError::Source(e.to_string()))?;
-            let mut fill = |x: f64, y: f64, right: f64, bottom: f64| {
-                let y = y.round().max(f64::from(rect.y));
-                let bottom = bottom.round().min(f64::from(rect.y + rect.height));
-                if right > x && bottom > y {
-                    fills.push(
-                        band(x, y, right, bottom, color)
-                            .map_err(|e| TextViewError::Source(e.to_string()))?,
-                    );
-                }
-                Ok::<_, TextViewError>(())
-            };
-            if top == last {
-                fill(start.min(end), top, start.max(end), top + height)?;
-            } else {
-                fill(start, top, width, top + height)?;
-                fill(left, top + height, width, last)?;
-                fill(left, last, end, last + last_height)?;
             }
         }
         Ok(())

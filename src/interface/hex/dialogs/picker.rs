@@ -23,6 +23,13 @@ impl Picker {
         }
     }
 
+    pub(super) fn in_folder(mut self, folder: &Path) -> Self {
+        if folder.is_dir() {
+            self.folder = folder.to_owned();
+        }
+        self
+    }
+
     pub(super) fn prompt(
         &self,
         title: &str,

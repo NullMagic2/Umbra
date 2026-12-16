@@ -47,7 +47,13 @@ pub(super) fn setup(views: &[(&TextView, bool)], tx: &Sender) -> Result<Vec<Gest
                 view.get_iter_at_location(x, y),
                 buf.iter_at_offset(offset as i64),
             ) {
-                let _ = buf.select_range(end, anchor);
+                // Motion over the same character does not change the range.
+                let image = buf.snapshot();
+                if image.iter_at_mark(image.insert_mark()).ok() != Some(end)
+                    || image.iter_at_mark(image.selection_bound_mark()).ok() != Some(anchor)
+                {
+                    let _ = buf.select_range(end, anchor);
+                }
             }
         });
         if chat {

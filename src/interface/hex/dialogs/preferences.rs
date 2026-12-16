@@ -38,13 +38,14 @@ fn group(surface: Pixel, parent: &WidgetBox, name: &str, expand: bool) -> Result
     let cap = line(&outer)?;
     let title = row();
     background(&title, surface)?;
-    label(&title, &format!("{name}  "), false)?;
+    title.widget().set_margin_left(8)?;
+    label(&title, name, false)?.widget().set_margins(margins(5, 5, 0, 0))?;
     add(&cap, title, false)?;
     let content = WidgetBox::new(BoxOrientation::Vertical, 6);
     content.widget().set_margins(WidgetMargins {
-        left: 7,
-        right: 7,
-        bottom: 7,
+        left: 12,
+        right: 12,
+        bottom: 9,
         top: 0,
     })?;
     add(&outer, content.clone(), true)?;
@@ -65,24 +66,11 @@ fn command(parent: &WidgetBox, title: &str, f: impl Fn() + 'static) -> Result {
     Ok(())
 }
 
-fn notebook(root: &WidgetBox, pages: &[WidgetBox; 7], lang: UiLanguage) -> Result {
+fn notebook(root: &WidgetBox, pages: &[(&WidgetBox, &str)]) -> Result {
     let book = tk::notebook::Notebook::new();
     book.set_scrollable(true)?;
-    let names = [
-        "prefs.general",
-        "prefs.syntax",
-        "prefs.system_prompt",
-        "prefs.report_prompt",
-        "prefs.permissions",
-        "Project access",
-        "prefs.embeddings",
-    ];
-    for (page, key) in pages.iter().zip(names) {
-        let tab = Label::new(if key == "Project access" {
-            key
-        } else {
-            tr(lang, key)
-        });
+    for &(page, title) in pages {
+        let tab = Label::new(title);
         tab.widget().set_margins(margins(8, 8, 6, 6))?;
         tab.widget().show()?;
         page.widget().set_margins(margins(8, 8, 8, 8))?;
@@ -98,21 +86,12 @@ impl Ui {
         parent: &WidgetBox,
         initial: Vec<ValidationCriterion>,
     ) -> Result<Rc<RefCell<Vec<ValidationCriterion>>>> {
-        let list = WidgetBox::new(
-            BoxOrientation::Vertical,
-            if self
-                .window
-                .get_screen()
-                .is_some_and(|s| s.get_height() < 890.)
-            {
-                0
-            } else {
-                5
-            },
-        );
-        pad(&list, 3)?;
-        let viewport = tk::ScrolledWindow::new()?;
-        viewport.set_child(Some(OwnedWidget::new(list.clone())))?;
+        const ROW_HEIGHT: i32 = 26;
+        let list = WidgetBox::new(BoxOrientation::Vertical, 0);
+        background(&list, Pixel::new(255, 255, 255, 255))?;
+        let viewport = scrolled(list.clone())?;
+        // Keep all five default criteria visible, even with Strata's extra row.
+        viewport.set_min_content_height(5 * ROW_HEIGHT)?;
         framed(parent, viewport)?;
         let data = Rc::new(RefCell::new(initial));
         let selection = Rc::new(Cell::new(None));
@@ -122,10 +101,12 @@ impl Ui {
                 editor::clear(&list)?;
                 let rows = Rc::new(RefCell::new(Vec::new()));
                 for (i, c) in data.borrow().iter().enumerate() {
-                    let r = WidgetBox::new(BoxOrientation::Horizontal, 3);
+                    let r = WidgetBox::new(BoxOrientation::Horizontal, 6);
+                    r.widget().set_size_request(-1, ROW_HEIGHT)?;
+                    r.widget().set_margin_left(5)?;
                     add(&list, r.clone(), false)?;
                     let check = tick(&r, "", c.enabled)?;
-                    check.widget().set_size_request(17, 20)?;
+                    check.widget().set_size_request(18, ROW_HEIGHT)?;
                     check.widget().set_name(Some("criterion"))?;
                     let criteria = data.clone();
                     let weak = check.downgrade();
@@ -137,6 +118,7 @@ impl Ui {
                     let text = format!("[{}] {} — {}", c.severity.label(), c.name, c.description);
                     let option = Button::new(editor::short(&text, 124));
                     option.set_xalign(0.)?;
+                    option.widget().set_tooltip_text(Some(&text))?;
                     option
                         .widget()
                         .set_name(Some(if selection.get() == Some(i) {
@@ -254,7 +236,7 @@ impl Ui {
         if self
             .window
             .get_screen()
-            .is_some_and(|s| s.get_height() < 854.)
+            .is_some_and(|s| s.get_height() < 974.)
         {
             28
         } else {
@@ -306,7 +288,7 @@ impl Ui {
             .get_screen()
             .map_or(800, |s| s.get_height() as i32)
             - 54)
-            .clamp(680, 850);
+            .clamp(680, 940);
         let width = if lang == UiLanguage::English {
             1040
         } else {
@@ -318,7 +300,7 @@ impl Ui {
             .map_or(width, |s| width.min((s.get_width() as i32 - 24).max(960)));
         let (w, root) = self.dialog_shell(tr(lang, "prefs.title"), width, height)?;
         root.widget().set_name(Some("preferences"))?;
-        let compact = height < 800;
+        let compact = height < 920;
         root.widget().set_margins(margins(13, 13, 8, 10))?;
         if self.surface.red > 200 {
             w.window().widget().set_name(Some("prefWindow"))?;
@@ -326,24 +308,38 @@ impl Ui {
         if compact {
             root.set_spacing(4)?;
         }
-        let pages = std::array::from_fn(|_| column());
-        notebook(&root, &pages, lang)?;
-        let [general, syntax, system, report, perm, access, emb] = &pages;
+        let [general, syntax, system, report, perm, access, emb] = &std::array::from_fn(|_| column());
+        // On short displays keep the criteria and their actions on General
+        // without nesting another scrolling area above them.
+        let ai_page = (height < 846).then(column);
+        let mut pages = vec![(general, tr(lang, "prefs.general"))];
+        if let Some(page) = &ai_page {
+            pages.push((page, tr(lang, "prefs.local_ai")));
+        }
+        pages.extend([
+            (syntax, tr(lang, "prefs.syntax")),
+            (system, tr(lang, "prefs.system_prompt")),
+            (report, tr(lang, "prefs.report_prompt")),
+            (perm, tr(lang, "prefs.permissions")),
+            (access, "Project access"),
+            (emb, tr(lang, "prefs.embeddings")),
+        ]);
+        notebook(&root, &pages)?;
         general.set_spacing(if compact { 3 } else { 8 })?;
         let top = line(general)?;
         top.set_homogeneous(true)?;
-        top.set_spacing(8)?;
+        top.set_spacing(12)?;
         let field = |group: &WidgetBox, title: &str| -> Result<WidgetBox> {
             let r = line(group)?;
             label(&r, title, false)?
                 .widget()
-                .set_size_request(125, 28)?;
+                .set_size_request(137, 28)?;
             Ok(r)
         };
-        let indent = group(self.surface, &top, "Indentation Behavior", true)?;
-        let spaces = tk::radio_button::RadioButton::new(" Use Spaces");
-        let tabs = tk::radio_button::RadioButton::new(" Use Tabs");
-        let off = tk::radio_button::RadioButton::new(" Disable Smart Indent");
+        let indent = group(self.surface, &top, "Indentation", true)?;
+        let spaces = tk::radio_button::RadioButton::new(" Use spaces");
+        let tabs = tk::radio_button::RadioButton::new(" Use tabs");
+        let off = tk::radio_button::RadioButton::new(" Disable smart indent");
         tabs.join_group(Some(&spaces))?;
         off.join_group(Some(&spaces))?;
         for b in [&spaces, &tabs, &off] {
@@ -351,15 +347,26 @@ impl Ui {
             b.widget().set_name(Some("indentRadio"))?;
             panel::frame(&b.widget(), panel::Frame::Radio)?;
         }
-        indent.set_spacing(if compact { 3 } else { 10 })?;
+        indent.set_spacing(if compact { 3 } else { 6 })?;
+        for b in [&spaces, &tabs, &off] {
+            b.widget().set_size_request(-1, self.field_height())?;
+        }
         add(&indent, spaces.clone(), false)?;
-        let count = field_row(&indent, "     Number of spaces:", 135)?;
+        let count = field_row(&indent, "Number of spaces", 117)?;
+        count.widget().set_margin_left(20)?;
         let n = if let IndentMode::Spaces(n) = s.smart_indent {
             n
         } else {
             4
         };
         let spaces_count = self.input(&count, &n.to_string(), 64)?;
+        count.widget().set_sensitive(matches!(s.smart_indent, IndentMode::Spaces(_)))?;
+        let enabled = spaces.downgrade();
+        spaces.connect_toggled(move |_| {
+            if let Some(b) = enabled.upgrade() {
+                let _ = count.widget().set_sensitive(b.is_active());
+            }
+        })?;
         add(&indent, tabs.clone(), false)?;
         add(&indent, off.clone(), false)?;
         match s.smart_indent {
@@ -370,26 +377,32 @@ impl Ui {
         let display = group(
             self.surface,
             &top,
-            "Appearance, language, and display",
+            "Appearance and display",
             true,
         )?;
         let appearance = self.select(
-            &field(&display, "UI appearance:")?,
+            &field(&display, "UI appearance")?,
             &UiAppearance::ALL.map(|a| a.label()),
             s.appearance.index(),
             |_| {},
         )?;
         let language = self.select(
-            &field(&display, "Interface language:")?,
+            &field(&display, "Interface language")?,
             &UiLanguage::ALL.map(|l| l.label()),
             lang.index(),
             |_| {},
         )?;
-        let lines = tick(&display, "Show line numbers", s.show_line_numbers)?;
-        let recents = field_row(&display, "Max recent files:", 102)?;
+        let recents = field_row(&display, "Max recent files", 137)?;
         let recent = self.input(&recents, &s.max_recent_files.to_string(), 64)?;
-        label(&recents, "0 = Off", false)?;
-        let ai = group(self.surface, general, "Local AI and session", false)?;
+        label(&recents, "0 disables history", false)?.widget().set_margin_left(6)?;
+        let lines = tick(&display, "Show line numbers", s.show_line_numbers)?;
+        lines.widget().set_size_request(-1, self.field_height())?;
+        let ai = group(
+            self.surface,
+            ai_page.as_ref().unwrap_or(general),
+            "Local AI and session",
+            false,
+        )?;
         if compact {
             display.set_spacing(3)?;
             ai.set_spacing(3)?;
@@ -398,7 +411,7 @@ impl Ui {
         // numeric controls share a three-column grid across both rows.
         let grid = || -> Result<WidgetBox> {
             let r = line(&ai)?;
-            r.set_spacing(24)?;
+            r.set_spacing(18)?;
             r.set_homogeneous(true)?;
             Ok(r)
         };
@@ -411,13 +424,13 @@ impl Ui {
             add(grid, cell.clone(), true)?;
             Ok(cell)
         };
-        let provider = field_row(&ai, "AI provider:", label_width)?;
+        let provider = field_row(&ai, "AI provider", label_width)?;
         let server = self.input(
-            &field_row(&ai, "Server URL:", label_width)?,
+            &field_row(&ai, "Server URL", label_width)?,
             s.active_ai_url(),
             -1,
         )?;
-        let api = field_row(&ai, "API key:", label_width)?;
+        let api = field_row(&ai, "API key", label_width)?;
         let key = self.input(&api, s.active_ai_api_key(), -1)?;
         key.set_visibility(false);
         let reveal = key.clone();
@@ -437,30 +450,30 @@ impl Ui {
         add(&api, panel::control(show, "compact", 62, None)?, false)?;
         let params = grid()?;
         let limit = self.input(
-            &cell(&params, "Lines per file read:")?,
+            &cell(&params, "Lines per file read")?,
             &s.read_file_max_lines.to_string(),
             -1,
         )?;
         let temp = self.input(
-            &cell(&params, "Temperature:")?,
+            &cell(&params, "Temperature")?,
             &format!("{:.2}", s.ai_temperature),
             -1,
         )?;
         let delay = self.input(
-            &cell(&params, "Action bar delay (s):")?,
+            &cell(&params, "Action bar delay (s)")?,
             &(s.selection_toolbar_delay_ms as f64 / 1000.).to_string(),
             -1,
         )?;
         let options = grid()?;
         let save = self.select(
-            &cell(&options, "AI edits:")?,
+            &cell(&options, "AI edits")?,
             &SaveMode::LABELS,
             s.ai_save_mode as usize,
             |_| {},
         )?;
         let right = row();
         add(&options, right.clone(), true)?;
-        let reasoning = cell(&right, "Thinking effort:")?;
+        let reasoning = cell(&right, "Thinking effort")?;
         reasoning.widget().set_no_show_all(true)?;
         let effort = self.select(
             &reasoning,
@@ -494,9 +507,9 @@ impl Ui {
         show_effort(&s);
         let strata = grid()?;
         let (a, b, c) = settings::strata_dry(&s.strata_sampling);
-        let strength = self.input(&cell(&strata, "DRY strength:")?, &a.to_string(), -1)?;
-        let growth = self.input(&cell(&strata, "Growth:")?, &b.to_string(), -1)?;
-        let free = self.input(&cell(&strata, "Free tokens:")?, &c.to_string(), -1)?;
+        let strength = self.input(&cell(&strata, "DRY strength")?, &a.to_string(), -1)?;
+        let growth = self.input(&cell(&strata, "Growth")?, &b.to_string(), -1)?;
+        let free = self.input(&cell(&strata, "Free tokens")?, &c.to_string(), -1)?;
         strata.widget().set_tooltip_text(Some(
             "Strata repetition penalty. Set strength to 0 to turn it off.",
         ))?;
@@ -527,21 +540,23 @@ impl Ui {
                 },
             )?
         };
-        let compact_row = line(&ai)?;
-        compact_row.set_spacing(10)?;
+        let compact_row = grid()?;
         let auto_compact = tick(&compact_row, "Auto-compact conversation", s.auto_compact)?;
-        label(&compact_row, "Every (k tokens):", false)?;
-        let compact_k = self.input(&compact_row, &s.compact_every_k_tokens.to_string(), 58)?;
-        label(&compact_row, "Keep turns:", false)?;
-        let compact_keep =
-            self.input(&compact_row, &s.compact_keep_recent_turns.to_string(), 46)?;
+        let compact_k = self.input(
+            &cell(&compact_row, "Every (k tokens)")?,
+            &s.compact_every_k_tokens.to_string(), -1,
+        )?;
+        let compact_keep = self.input(
+            &cell(&compact_row, "Keep turns")?,
+            &s.compact_keep_recent_turns.to_string(), -1,
+        )?;
         compact_row.widget().set_tooltip_text(Some(
-            "Automatically summarizes older conversation turns every N thousand tokens into a structured state ledger while keeping recent turns verbatim.",
+            "Summarize older messages after this many thousand tokens and keep the most recent turns.",
         ))?;
-        let session = line(&ai)?;
-        session.set_spacing(20)?;
+        let session = grid()?;
         let reopen = tick(&session, "Reopen previous session", s.reopen_session)?;
         let recover = tick(&session, "Recovery snapshots", s.autosave_recovery)?;
+        add(&session, row(), true)?;
         let review = group(
             self.surface,
             general,

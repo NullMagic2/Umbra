@@ -17,6 +17,8 @@ pub fn normalize_build_target(target: Option<&str>) -> Option<&str> {
     target.map(str::trim).filter(|target| !target.is_empty() && !target.eq_ignore_ascii_case("project"))
 }
 
+pub mod editor;
+
 const MAX_OUTPUT_CHARS: usize = 14_000;
 const MAX_DIAGNOSTICS: usize = 60;
 const DEFAULT_MAX_STOPS: u64 = 25;
@@ -176,12 +178,24 @@ pub fn run_process(cmd: Command, stdin: Option<&str>, timeout: Duration) -> Proc
 /// Runs `cmd` with an optional timeout, live cancellation checks, and periodic progress updates from
 /// stdout/stderr so long builds, profiles, or debug sessions never appear stuck or ignore Cancel.
 pub fn run_process_with_progress(
+    cmd: Command,
+    stdin: Option<&str>,
+    timeout: Option<Duration>,
+    cancel: &AtomicBool,
+    progress_label: &str,
+    on_progress: &mut dyn FnMut(String),
+) -> ProcResult {
+    run_process_streamed(cmd, stdin, timeout, cancel, progress_label, on_progress, &mut None)
+}
+
+fn run_process_streamed(
     mut cmd: Command,
     stdin: Option<&str>,
     timeout: Option<Duration>,
     cancel: &AtomicBool,
     progress_label: &str,
     on_progress: &mut dyn FnMut(String),
+    stream: &mut Option<&mut dyn FnMut(&str)>,
 ) -> ProcResult {
     if cancel.load(Ordering::Relaxed) {
         return ProcResult { cancelled: true, ..Default::default() };
@@ -269,6 +283,25 @@ pub fn run_process_with_progress(
     let started = Instant::now();
     let deadline = timeout.map(|t| started + t);
     let mut last_tick = started;
+    // Batch UI updates on the process worker. Reader threads only drain pipes.
+    let mut last_flush = started;
+    let mut positions = [0, 0];
+    let mut flush = |final_chunk: bool| {
+        let Some(send) = stream.as_deref_mut() else { return };
+        for (buf, pos) in [&out_buf, &err_buf].into_iter().zip(&mut positions) {
+            let Ok(bytes) = buf.lock() else { continue };
+            let tail = &bytes[*pos..];
+            if tail.is_empty() { continue; }
+            let len = match std::str::from_utf8(tail) {
+                Err(e) if !final_chunk && e.error_len().is_none() => e.valid_up_to(),
+                _ => tail.len(),
+            };
+            if len > 0 {
+                send(&String::from_utf8_lossy(&tail[..len]));
+                *pos += len;
+            }
+        }
+    };
     if !progress_label.is_empty() {
         on_progress(format!("{progress_label}…"));
     }
@@ -288,6 +321,10 @@ pub fn run_process_with_progress(
                 break wait_briefly(&mut child, Duration::from_millis(300));
             }
             Ok(None) => {
+                if last_flush.elapsed() >= Duration::from_millis(120) {
+                    flush(false);
+                    last_flush = Instant::now();
+                }
                 if !progress_label.is_empty() && last_tick.elapsed() >= Duration::from_secs(1) {
                     last_tick = Instant::now();
                     let secs = started.elapsed().as_secs();
@@ -319,6 +356,7 @@ pub fn run_process_with_progress(
     {
         std::thread::sleep(Duration::from_millis(10));
     }
+    flush(true);
     let grab = |buf: Arc<Mutex<Vec<u8>>>| {
         buf.lock()
             .map(|g| String::from_utf8_lossy(&g).into_owned())
@@ -1102,6 +1140,7 @@ fn run_build(
     cancel: &AtomicBool,
     progress_label: &str,
     on_progress: &mut dyn FnMut(String),
+    mut stream: Option<&mut dyn FnMut(&str)>,
 ) -> BuildOutcome {
     let mut report = Vec::new();
     let mut all_output = String::new();
@@ -1123,6 +1162,7 @@ fn run_build(
         if last && plan.runs_itself && !program_args.is_empty() {
             if plan.kind == "cargo" {
                 cmd.arg("--");
+                shown.push_str(" --");
             }
             cmd.args(program_args);
             shown.push_str(&format!(" {}", program_args.join(" ")));
@@ -1134,13 +1174,17 @@ fn run_build(
         } else {
             progress_label.to_owned()
         };
-        let r = run_process_with_progress(
+        if let Some(send) = stream.as_deref_mut() {
+            send(&format!("$ {shown}\n"));
+        }
+        let r = run_process_streamed(
             cmd,
             if last && plan.runs_itself { stdin } else { None },
             left,
             cancel,
             &step_label,
             on_progress,
+            &mut stream,
         );
         all_output.push_str(&r.stderr);
         all_output.push('\n');
@@ -1310,7 +1354,7 @@ pub fn compile_with_progress(
         }
     };
     let label = format!("Compiling ({} {mode_name})", plan.kind);
-    let built = run_build(&plan, deadline, &program_args, stdin, cancel, &label, on_progress);
+    let built = run_build(&plan, deadline, &program_args, stdin, cancel, &label, on_progress, None);
     let errors = built.diagnostics.iter().filter(|d| d["severity"] == "error").count();
     let warnings = built.diagnostics.iter().filter(|d| d["severity"] == "warning").count();
     let mut out = json!({
@@ -1548,7 +1592,7 @@ pub fn debug_with_progress(
             if matches!(plan.kind, "python" | "node" | "java" | "tsc") {
                 return json!({"ok": false, "status": "failed", "elapsed_secs": round_secs(started.elapsed()), "error": format!("The debug tool drives native debuggers (gdb/lldb); {} code isn't supported. Use compile with mode \"run\" instead.", plan.kind)});
             }
-            let built = run_build(&plan, deadline, &[], None, cancel, "Debugging (building)", on_progress);
+            let built = run_build(&plan, deadline, &[], None, cancel, "Debugging (building)", on_progress, None);
             out["build"] = json!({"ok": built.ok, "steps": built.report, "diagnostics": built.diagnostics});
             if built.cancelled {
                 let elapsed = round_secs(started.elapsed());
@@ -1989,7 +2033,7 @@ pub fn profile_with_progress(
             if matches!(plan.kind, "node" | "java" | "tsc") {
                 return json!({"ok": false, "status": "failed", "elapsed_secs": round_secs(started.elapsed()), "error": format!("Profiling {} code isn't supported by this tool; use run_command with that runtime's profiler.", plan.kind)});
             }
-            let built = run_build(&plan, deadline, &[], None, cancel, "Profiling (building)", on_progress);
+            let built = run_build(&plan, deadline, &[], None, cancel, "Profiling (building)", on_progress, None);
             out["build"] = json!({
                 "ok": built.ok,
                 "commands": built.report.iter().map(|s| s["command"].clone()).collect::<Vec<_>>(),

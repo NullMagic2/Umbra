@@ -1,6 +1,6 @@
 // The on-screen transcript is separate from the messages sent to a provider.
 use super::markdown::Formatting;
-use std::{collections::VecDeque, ops::Range};
+use std::ops::Range;
 
 #[derive(Default)]
 struct Turn {
@@ -16,7 +16,6 @@ struct Turn {
 #[derive(Default)]
 pub(super) struct Transcript {
     turns: Vec<Turn>,
-    queued: VecDeque<String>,
     headers: Vec<(std::ops::Range<usize>, usize)>,
     pub format: Formatting,
     pub dirty: bool,
@@ -74,29 +73,17 @@ impl Turn {
 }
 
 impl Transcript {
-    pub fn user(&mut self, prompt: &str, images: usize, queued: bool) {
+    pub fn user(&mut self, prompt: &str, images: usize) {
         let text = if images == 0 {
             prompt.to_owned()
         } else {
             format!("[{images} image(s)] {prompt}")
         };
-        if queued {
-            self.queued.push_back(text);
-        } else {
-            self.turns.push(Turn {
-                prompt: text,
-                ..Default::default()
-            });
-            self.dirty = true;
-        }
-    }
-    pub fn delivered(&mut self, count: usize) {
-        self.finish_round();
-        for _ in 0..count {
-            if let Some(prompt) = self.queued.pop_front() {
-                self.user(&prompt, 0, false);
-            }
-        }
+        self.turns.push(Turn {
+            prompt: text,
+            ..Default::default()
+        });
+        self.dirty = true;
     }
     pub fn finish_round(&mut self) {
         if let Some(t) = self.turns.last_mut() {
@@ -112,7 +99,6 @@ impl Transcript {
     }
     pub fn finish(&mut self) {
         self.finish_round();
-        self.queued.clear();
     }
     pub fn reasoning(&mut self, text: &str) {
         if let Some(t) = self.turns.last_mut() {
@@ -231,7 +217,7 @@ mod tests {
     #[test]
     fn notes_can_be_opened_while_streaming() {
         let mut chat = Transcript::default();
-        chat.user("Olá!", 0, false);
+        chat.user("Olá!", 0);
         chat.reasoning("one");
         let collapsed = chat.render("Thinking", true);
         assert_eq!(collapsed, "[User]: Olá!\n\n[▸ Thinking…]\n");
@@ -250,12 +236,12 @@ mod tests {
     #[test]
     fn inline_split_tags_and_followup() {
         let mut chat = Transcript::default();
-        chat.user("a", 0, false);
+        chat.user("a", 0);
         for part in ["<thi", "nk>note</th", "ink>\nHi"] {
             chat.delta(part);
         }
-        chat.user("b", 0, true);
-        chat.delivered(1);
+        chat.finish();
+        chat.user("b", 0);
         chat.delta("x <");
         chat.finish();
         assert_eq!(
@@ -267,7 +253,7 @@ mod tests {
     #[test]
     fn tool_pairs_have_one_blank_line_on_each_side() {
         let mut chat = Transcript::default();
-        chat.user("Check", 0, false);
+        chat.user("Check", 0);
         chat.reasoning("Inspect the file.\n");
         let collapsed = chat.render("Thinking", true);
         chat.toggle(collapsed.find('▸').unwrap());
@@ -284,7 +270,7 @@ mod tests {
     #[test]
     fn formatted_references_use_rendered_byte_ranges() {
         let mut chat = Transcript::default();
-        chat.user("Olá", 0, false);
+        chat.user("Olá", 0);
         chat.delta("## Notes\n\n**See** `uri_launcher.rs:446` and [the guard](src/check.rs#L12).\n\n```rust\nlet x = a * b;\n```");
         let text = chat.render("Thinking", false);
         assert!(

@@ -15,7 +15,7 @@ The agent appends this instruction to both the default and custom system prompts
 
 ## Linux build and relinking
 
-Umbra statically links the system HexTk SDK on Linux x86-64. Install libhextk-dev 0.6.0-10 or later before building. The SDK includes HexTk and its dependency sources in `/usr/share/hextk/rust-vendor/`. Keep the toolkit outside Umbra.
+Umbra statically links the system HexTk SDK on Linux x86-64. Install libhextk-dev 0.6.0-18 or later before building. The SDK includes HexTk and its dependency sources in `/usr/share/hextk/rust-vendor/`. Keep the toolkit outside Umbra.
 
 `build.rs` checks the native compiler against `/usr/lib/x86_64-linux-gnu/hextk/rustc.txt` and points Rust at the installed static library and its dependencies. The Windows build skips this step. The installed editor can run without the SDK.
 

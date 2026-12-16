@@ -1,9 +1,22 @@
-use super::*;
-use crate::model_changes::ModelChanges;
-type Snapshot = (String, Arc<ModelChanges>);
 use crate::{app::FindOptions, syntax::SyntaxEngine};
 use std::fmt::Write as _;
 use std::collections::VecDeque;
+
+use super::*;
+use crate::model_changes::ModelChanges;
+use crate::document::EditorDocument;
+
+struct Snapshot {
+    text: String,
+    marks: Arc<ModelChanges>,
+    dirty: bool,
+}
+
+impl From<&EditorDocument> for Snapshot {
+    fn from(doc: &EditorDocument) -> Self {
+        Self { text: doc.text.clone(), marks: doc.model_changes.clone(), dirty: doc.dirty }
+    }
+}
 
 pub(super) struct Page {
     id: u64,
@@ -36,10 +49,16 @@ impl Page {
         buf.place_cursor(buf.iter_at_line(0))?;
         let changed = self.changed.clone();
         let tx = tx.clone();
-        buf.connect_changed(move |c| {
-            if c.before.text() != c.after.text() {
-                changed.set(true);
-                tx.wake();
+        buf.connect_committed(move |c| {
+            use tk::text_buffer::TextBufferChangeKind;
+            match c.kind {
+                TextBufferChangeKind::TextEdited { .. } if c.before.text() != c.after.text() => {
+                    changed.set(true);
+                    tx.wake();
+                }
+                // Coalesce the position label with the pending selection redraw.
+                TextBufferChangeKind::SelectionChanged => tx.wake(),
+                _ => {}
             }
         });
         self.editor.set_buffer(Some(buf))?;
@@ -173,14 +192,44 @@ pub(super) struct Undo {
     future: Vec<Snapshot>,
 }
 impl Undo {
-    pub fn push(&mut self, text: String, marks: Arc<ModelChanges>) {
+    pub fn record(&mut self, doc: &EditorDocument) {
+        self.push(doc.text.clone(), doc.model_changes.clone(), doc.dirty);
+    }
+
+    pub fn push(&mut self, text: String, marks: Arc<ModelChanges>, dirty: bool) {
         self.future.clear();
-        self.past.push((text, marks));
-        if self.past.len() > 80
-            || self.past.iter().map(|s| s.0.len()).sum::<usize>() > 16 * 1024 * 1024
+        // Always keep the most recent edit, even when one file exceeds the budget.
+        while !self.past.is_empty() && (self.past.len() >= 80
+            || self.past.iter().map(|s| s.text.len()).sum::<usize>() + text.len() > 16 * 1024 * 1024)
         {
             self.past.remove(0);
         }
+        self.past.push(Snapshot { text, marks, dirty });
+    }
+
+    pub(super) fn saved(&mut self, saved_text: &str) {
+        // A file can return to the same content through different edits.
+        for state in self.past.iter_mut().chain(&mut self.future) {
+            state.dirty = state.text != saved_text;
+            if !state.marks.is_empty() {
+                state.marks = Default::default();
+            }
+        }
+    }
+
+    fn step(&mut self, doc: &mut EditorDocument, redo: bool) -> Option<usize> {
+        let (from, to) = if redo {
+            (&mut self.future, &mut self.past)
+        } else {
+            (&mut self.past, &mut self.future)
+        };
+        let state = from.pop()?;
+        let offset = doc.text.chars().zip(state.text.chars()).take_while(|(a, b)| a == b).count();
+        to.push(Snapshot::from(&*doc));
+        doc.set_text(state.text);
+        doc.model_changes = state.marks;
+        doc.dirty = state.dirty;
+        Some(offset)
     }
 }
 pub(super) fn clear(parent: &WidgetBox) -> Result {
@@ -211,7 +260,7 @@ impl Ui {
                 self.history
                     .entry(old.id)
                     .or_default()
-                    .push(old.text.clone(), old.model_changes.clone());
+                    .record(old);
                 self.model.sync_active_text(text)?;
                 if update_tabs {
                     self.refresh_caption(self.model.active_index())?;
@@ -224,19 +273,22 @@ impl Ui {
         Ok(())
     }
     pub(super) fn undo(&mut self, redo: bool) -> Result {
-        let doc = self.model.active_document().unwrap();
-        let undo = self.history.entry(doc.id).or_default();
-        let (from, to) = if redo {
-            (&mut undo.future, &mut undo.past)
-        } else {
-            (&mut undo.past, &mut undo.future)
+        self.sync()?;
+        let recovery = self.model.settings.autosave_recovery;
+        let doc = self.model.active_document_mut().unwrap();
+        let Some(offset) = self.history.entry(doc.id).or_default().step(doc, redo) else {
+            return Ok(());
         };
-        if let Some((text, marks)) = from.pop() {
-            to.push((doc.text.clone(), doc.model_changes.clone()));
-            self.model.sync_active_text(text)?;
-            self.model.active_document_mut().unwrap().model_changes = marks;
-            self.load_tab()?;
+        if !doc.dirty {
+            let _ = crate::session::clear_recovery(doc.id);
+        } else if recovery {
+            let _ = crate::session::write_recovery(doc);
         }
+        self.load_tab()?;
+        let buf = self.page.editor.get_buffer();
+        let pos = buf.iter_at_offset(offset as i64)?;
+        buf.place_cursor(pos)?;
+        self.page.editor.scroll_to_iter(pos, 0.05, false, 0., 0.)?;
         Ok(())
     }
     pub(super) fn new_tab(&mut self) -> Result {
@@ -325,25 +377,27 @@ impl Ui {
         Ok(())
     }
     pub(super) fn clear_saved_marks(&mut self) -> Result {
-        self.clear_saved_history(self.model.active_document().unwrap().id);
+        self.mark_history_saved(self.model.active_index());
         self.refresh_changes()
     }
-    pub(super) fn clear_saved_history(&mut self, id: u64) {
-        if let Some(undo) = self.history.get_mut(&id) {
-            for (_, marks) in undo.past.iter_mut().chain(&mut undo.future) {
-                if !marks.is_empty() {
-                    *marks = Default::default();
-                }
-            }
+    pub(super) fn mark_history_saved(&mut self, index: usize) {
+        let doc = &self.model.documents()[index];
+        if let Some(undo) = self.history.get_mut(&doc.id) {
+            undo.saved(&doc.text);
         }
     }
-    fn sync_all_pages(&mut self) -> Result {
+    pub(super) fn sync_all_pages(&mut self) -> Result {
         self.sync()?;
         for page in &self.pages {
             if page.changed.get()
                 && let Some(index) = self.model.documents().iter().position(|d| d.id == page.id)
             {
-                self.model.sync_text_at(index, page.editor.get_buffer().text())?;
+                let text = page.editor.get_buffer().text();
+                let doc = &self.model.documents()[index];
+                if text != doc.text {
+                    self.history.entry(doc.id).or_default().record(doc);
+                    self.model.sync_text_at(index, text)?;
+                }
                 page.changed.set(false);
             }
         }
@@ -410,7 +464,7 @@ impl Ui {
             for &index in &indices {
                 let doc = &self.model.documents()[index];
                 if !doc.dirty {
-                    self.clear_saved_history(doc.id);
+                    self.mark_history_saved(index);
                 }
                 self.refresh_caption(index)?;
             }
@@ -523,6 +577,7 @@ impl Ui {
         self.model.settings.window_width = Some(size.width);
         self.model.settings.window_height = Some(size.height);
         self.model.save_settings()?;
+        self.stop_project()?;
         self.model.flush_on_exit();
         self.window.widget().destroy();
         Ok(())
@@ -640,10 +695,7 @@ impl Ui {
         language: &str,
         theme: &crate::syntax::Theme,
     ) -> Result {
-        let spans: Vec<_> = SyntaxEngine::highlight_with_theme(language, text, theme)
-            .into_iter()
-            .take(1200)
-            .collect();
+        let spans = SyntaxEngine::highlight_with_theme(language, text, theme);
         if spans.is_empty() {
             return Ok(());
         }
@@ -667,29 +719,34 @@ impl Ui {
             byte_pos = clamped;
             char_pos
         };
+        // Register each style once. Apply all ranges, including those past the
+        // initial viewport, in tag order so HexTk receives sorted intervals.
+        let mut tags = HashMap::new();
+        let mut ranges = Vec::with_capacity(spans.len());
         for span in spans {
-            let name = format!("{:?}", span.kind);
-            if buf.tag_table().lookup(&name).is_none() {
-                let style = theme.style(span.kind);
-                let color = style.foreground;
-                if let Ok(c) = tk::color::GdkRgba::parse(&color) {
-                    buf.create_tag(
-                        Some(&name),
+            let handle = match tags.entry(span.kind) {
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let style = theme.style(span.kind);
+                    let Ok(color) = tk::color::GdkRgba::parse(&style.foreground) else {
+                        continue;
+                    };
+                    let tag = buf.create_tag(
+                        Some(&format!("{:?}", span.kind)),
                         tk::text_tag::TextTagProperties {
                             font_weight: style.bold.then_some(700),
-                            foreground: Some(c.to_profiled(tk::color::RgbProfile::Srgb)?),
+                            foreground: Some(color.to_profiled(tk::color::RgbProfile::Srgb)?),
                             ..Default::default()
                         },
                     )?;
-                } else {
-                    continue;
+                    *entry.insert(tag.admission().ok_or("Missing syntax tag")?)
                 }
-            }
-            let start = byte_to_char(span.start);
-            let end = byte_to_char(span.end);
-            if let (Ok(a), Ok(b)) = (buf.iter_at_offset(start), buf.iter_at_offset(end)) {
-                buf.apply_tag_by_name(&name, a, b)?;
-            }
+            };
+            ranges.push((handle, byte_to_char(span.start), byte_to_char(span.end)));
+        }
+        ranges.sort_unstable();
+        for (tag, start, end) in ranges {
+            buf.apply_tag_default(tag, buf.iter_at_offset(start)?, buf.iter_at_offset(end)?)?;
         }
         Ok(())
     }
@@ -752,6 +809,67 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_ai_edits_round_trip_without_writing_during_undo() -> Result {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("demo.rs");
+        std::fs::write(&path, "// café\nfn before() {}")?;
+        let mut doc = EditorDocument::open(1, &path)?;
+        let mut undo = Undo::default();
+        undo.record(&doc);
+        doc.update_text("// café\nfn after() {}".into(), true);
+        doc.save()?;
+        undo.saved(&doc.text);
+        assert_eq!(undo.step(&mut doc, false), Some("// café\nfn ".chars().count()));
+        assert!(doc.dirty && doc.text.contains("before"));
+        assert!(std::fs::read_to_string(&path)?.contains("after"));
+        assert!(undo.step(&mut doc, true).is_some());
+        assert!(!doc.dirty && doc.text.contains("after"));
+        undo.step(&mut doc, false).unwrap();
+        doc.save()?;
+        undo.saved(&doc.text);
+        undo.step(&mut doc, true).unwrap();
+        assert!(doc.dirty && doc.text.contains("after"));
+        assert!(std::fs::read_to_string(&path)?.contains("before"));
+        Ok(())
+    }
+
+    #[test]
+    fn ai_edit_preserves_user_draft_and_branches_after_undo() {
+        let mut doc = EditorDocument::untitled(1);
+        let mut undo = Undo::default();
+        doc.set_text("user draft".into());
+        undo.record(&doc);
+        doc.update_text("AI revision".into(), true);
+        undo.step(&mut doc, false).unwrap();
+        assert_eq!(doc.text, "user draft");
+        assert!(doc.dirty && doc.model_changes.is_empty());
+        undo.step(&mut doc, true).unwrap();
+        assert_eq!(doc.text, "AI revision");
+        assert!(!doc.model_changes.is_empty());
+        undo.step(&mut doc, false).unwrap();
+        undo.record(&doc);
+        doc.set_text("different revision".into());
+        assert_eq!(undo.step(&mut doc, true), None);
+        assert_eq!(doc.text, "different revision");
+    }
+
+    #[test]
+    fn rust_highlighting_reaches_the_last_line_after_many_tokens() -> Result {
+        let mut code = "let x = 42; // café λ\n".repeat(500);
+        let offset = code.chars().count();
+        code.push_str("let folder_chip = Button::new_with_label(\"Archbuilder ▾\");");
+        let buf = tk::text_buffer::TextBuffer::new();
+        buf.set_text(&code)?;
+        Ui::apply_syntax_tags(&buf, &code, "Rust", &Default::default())?;
+        let image = buf.snapshot();
+        for (name, index) in [("Keyword", offset), ("String", code.chars().count() - 4)] {
+            let tag = buf.tag_table().lookup(name).unwrap();
+            assert!(image.has_tag(buf.iter_at_offset(index as i64)?, tag)?);
+        }
+        Ok(())
+    }
 
     #[test]
     fn dirty_marker_survives_truncation_and_is_never_duplicated() {

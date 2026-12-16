@@ -175,6 +175,25 @@ impl Ui {
     }
 }
 type Command = fn(&mut Ui) -> Result;
+pub(super) const LANGUAGES: &[&str] = &[
+        "Plain Text",
+        "Rust",
+        "Python",
+        "C",
+        "C++",
+        "C#",
+        "Java",
+        "JavaScript",
+        "TypeScript",
+        "JSON",
+        "TOML",
+        "YAML",
+        "HTML",
+        "CSS",
+        "Markdown",
+        "Pascal",
+    ];
+
 pub(super) fn bar(
     runtime: &ApplicationRuntime,
     tx: &Sender,
@@ -246,8 +265,8 @@ pub(super) fn bar(
     section(
         &title("menu.edit"),
         &[
-            ("Undo", |ui| ui.undo(false)),
-            ("Redo", |ui| ui.undo(true)),
+            ("Undo              Ctrl+Z", |ui| ui.undo(false)),
+            ("Redo              Ctrl+Y", |ui| ui.undo(true)),
             ("Cut", |ui| {
                 Ok(ui
                     .edit_view()
@@ -293,27 +312,21 @@ pub(super) fn bar(
     )?;
     let language = submenu(&title("menu.language"))?;
     let mut languages = LanguageMenu::default();
-    for name in [
-        "Plain text",
-        "Rust",
-        "Python",
-        "C",
-        "C++",
-        "C#",
-        "Java",
-        "JavaScript",
-        "TypeScript",
-        "JSON",
-        "TOML",
-        "YAML",
-        "HTML",
-        "CSS",
-        "Markdown",
-        "Pascal",
-    ] {
+    for &name in LANGUAGES {
         languages.append(&language, name, tx)?;
     }
     language.widget().show_all()?;
+    section(
+        "Build",
+        &[
+            ("Build", Ui::build_project),
+            ("Run", Ui::run_project),
+            ("Stop", Ui::stop_project),
+            ("Show output…", Ui::command_output),
+            ("Build and Run Settings…", Ui::command_settings),
+            ("Cargo Targets and Profiles…", Ui::cargo_settings),
+        ],
+    )?;
     section(
         &title("menu.agent"),
         &[

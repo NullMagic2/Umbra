@@ -10,9 +10,31 @@ The HexTk interface has a project and symbol tree on the left, a tabbed editor i
 
 An asterisk marks each tab with unsaved changes. Use **Ctrl+S** to save the active file, **Ctrl+Shift+S** for Save As, or **File → Save All** (**Ctrl+Alt+S**) to save every modified tab. Umbra asks for a path for untitled files and confirms before overwriting external edits. Cancelling stops the remaining saves. Files already saved stay saved.
 
+While Umbra Agent is working, **Send** or **Ctrl+Enter** steers the current task with your new instructions.
+
+## Building and running on Linux
+
+Use **Build → Build and Run Settings…** to select a language. Set the default commands and flags for your user account in **System defaults**. Each nonempty **This project** field overrides the corresponding default. Settings stay in your local configuration.
+
+For a Cargo project, select **Rust** in **Build and Run Settings** to choose the **Build profile** and **Build folder**. The same settings appear in **Build → Cargo Targets and Profiles…**, which lists workspace libraries, binaries, examples, tests and benchmarks from offline Cargo metadata. Check the targets you want or leave them unchecked for Cargo defaults. Select **Debug**, **Release** or **Both**. Both builds Debug first and asks which profile to use every time you run. When several executable targets are checked, choose one at launch.
+
+Set **Build folder** to an absolute path or a project-relative path such as `Linux_target`. An empty field uses an unambiguous literal target directory from `build.sh`, then Cargo's configured directory. Detection never runs the script. Custom scripts manage their own profiles and folders.
+
+For Cargo projects, leave **Run command** empty to launch the existing executable from the selected build folder and profile. Run reads offline workspace metadata and never compiles. Use **Build** after source changes or if the executable is missing. An explicit Run command takes precedence, including `cargo run` if you want Cargo to rebuild as needed.
+
+The **Build and Run** window shows live output. You can close it and rebuild while a program is running. Clicking **Build** while the compiler is busy queues one follow-up build. **Build → Show output…** and **Build → Stop** target the active build first, then the running program. Stopping a build also clears its queued rebuild.
+
+Click **Browse…** beside **Build command** or **Run command** to pick any script or executable. Choose each independently. System defaults keep the absolute path. Project commands use a relative path for files inside the project. Selecting a file only fills the field. You can edit the command, including its interpreter, before saving.
+
+For example, choose a Rust project's `scripts/compile.sh` for Build and `scripts/start.py` for Run. Save modified files, then choose **Build → Build** or **Build → Run**. Commands start in the project folder. Executable files run directly. For non-executable scripts, Umbra uses the interpreter on the first `#!` line or recognizes common extensions such as `.sh` and `.py`. Use **Stop** to cancel or **Show output…** to inspect the results.
+
+Use `{file}` or `{root}` as a separate argument for the current file or project directory. Quote arguments containing spaces. Commands run directly. Use a script for shell operators such as pipes.
+
 ## Reviewing model edits
 
 A soft green tint marks lines the model added or changed. A red marker shows the gap where it deleted lines. Select **View → Model changes** or use the status bar button to see the previous lines in red alongside their replacements in green. The review is read-only. Typing by hand adds no tints.
+
+Use **Ctrl+Z** to undo an AI edit and **Ctrl+Y** or **Ctrl+Shift+Z** to redo it. Each open tab keeps its own history through **Ctrl+S**. Undo changes the editor buffer. Save again if you want to write the restored text to disk. A new edit after undo starts a new history branch.
 
 The marks stay visible after an automatic save. Explicitly saving or closing the tab clears them.
 
@@ -49,7 +71,7 @@ To build the package yourself, run `./build_deb.sh`. A package only installs on 
 
 ### Linux
 
-Install libhextk-dev 0.6.0-10 or later, the Rust compiler listed in `/usr/lib/x86_64-linux-gnu/hextk/rustc.txt`, Cargo and a linker. Debian packaging also requires `dpkg-dev`. Release containers prepare the system SDK for their own toolchain before building Umbra. Running the installed editor requires neither Rust nor the SDK.
+Install libhextk-dev 0.6.0-18 or later, the Rust compiler listed in `/usr/lib/x86_64-linux-gnu/hextk/rustc.txt`, Cargo and a linker. Debian packaging also requires `dpkg-dev`. Release containers prepare the system SDK for their own toolchain before building Umbra. Running the installed editor requires neither Rust nor the SDK.
 
 Then:
 

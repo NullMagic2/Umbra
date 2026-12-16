@@ -126,9 +126,9 @@ struct Ui {
     models: Vec<ModelInfo>,
     model_refresh: u64,
     cancel: Option<Arc<AtomicBool>>,
-    queue: Option<agent::SharedMessageQueue>,
+    agent_running: bool,
+    commands: dialogs::CommandState,
     pending_steer: Option<(String, Vec<ImageAttachment>)>,
-    steer_button: Button,
     images: Vec<ImageAttachment>,
     grants: Vec<PathBuf>,
     log: transcript::Transcript,
@@ -281,6 +281,12 @@ impl Ui {
         styles: tk::css::CssProvider,
     ) -> Result<Self> {
         let window = Window::with_environment(&runtime.window_environment())?;
+        if let Some(icon) = application_icon() {
+            runtime.context().wait_future(
+                window.set_icon(Some(icon)),
+                Duration::from_secs(2),
+            )??;
+        }
         window.set_wmclass(Some("umbra-code-editor"), Some("Umbra"))?;
         let width = model
             .settings
@@ -482,7 +488,7 @@ impl Ui {
         markdown::init(&transcript)?;
         transcript.get_buffer().set_text("Agent ready.")?;
         let transcript_scroll = scrolled(transcript.clone())?;
-        const MIN_PROMPT_H: i32 = 34;
+        const MIN_PROMPT_H: i32 = 56;
         transcript_scroll.widget().set_size_request(-1, 96)?;
         let split = tk::paned::Paned::vertical();
         let compose = WidgetBox::new(BoxOrientation::Vertical, 6);
@@ -503,10 +509,8 @@ impl Ui {
         add(&compose, thumb_scroll.clone(), false)?;
         thumb_scroll.widget().hide()?;
 
-        let controls = WidgetBox::new(BoxOrientation::Horizontal, 4);
         let prompt_box = WidgetBox::new(BoxOrientation::Horizontal, 0);
         prompt_box.widget().set_size_request(-1, MIN_PROMPT_H)?;
-        prompt_box.widget().set_margin_right(2)?;
         panel::frame(&prompt_box.widget(), panel::Frame::Prompt)?;
         let prompt = text_view(&clipboard, false, true)?;
         prompt.widget().set_name(Some("prompt"))?;
@@ -521,8 +525,13 @@ impl Ui {
             })?;
         prompt.set_left_margin(2)?;
         add(&prompt_box, prompt_scroll, true)?;
-        add(&controls, prompt_box.clone(), true)?;
+        add(&compose, prompt_box, true)?;
 
+        let controls = WidgetBox::new(BoxOrientation::Horizontal, 4);
+        controls.widget().set_alignment(
+            tk::widget_layout::WidgetLayoutAxis::Horizontal,
+            tk::widget_layout::WidgetAlignment::End,
+        )?;
         let attach = control(
             action(&controls, "▧", &tx, Ui::attach_image_action)?,
             "icon",
@@ -563,17 +572,8 @@ impl Ui {
             "compact",
             75,
             Some("mail-send"),
-        )?;
-        let steer_button = control(
-            action(&controls, "Steer", &tx, Self::steer)?,
-            "compact",
-            72,
-            Some("go-next"),
-        )?;
-        steer_button.widget().set_no_show_all(true)?;
-        steer_button.widget().set_visible(false)?;
-        steer_button.widget().set_tooltip_text(Some(
-            "Interrupt current reasoning/step and send immediately (Ctrl+Shift+Enter)",
+        )?.widget().set_tooltip_text(Some(
+            "Send a message or interrupt the current reply and steer it (Ctrl+Enter)",
         ))?;
         control(
             action(&controls, "Cancel", &tx, |ui| {
@@ -587,7 +587,7 @@ impl Ui {
             84,
             Some("process-stop"),
         )?;
-        add(&compose, controls, true)?;
+        add(&compose, controls, false)?;
         split.pack_first(OwnedWidget::new(transcript_scroll), true, false)?;
         split.pack_second(OwnedWidget::new(compose), false, false)?;
         add(&panel, split, true)?;
@@ -680,9 +680,9 @@ impl Ui {
             cancel: None,
             models: vec![],
             model_refresh: 0,
-            queue: None,
+            agent_running: false,
+            commands: Default::default(),
             pending_steer: None,
-            steer_button,
             images: vec![],
             grants: vec![],
             log: transcript::Transcript::default(),
@@ -751,7 +751,6 @@ impl Ui {
                 0x2c => Ui::settings,
                 0x67 | 0x47 => Ui::goto_line,
                 0x66 | 0x46 | 0x68 | 0x48 => Ui::find_dialog,
-                0xff0d if shift => Ui::steer,
                 0xff0d => Ui::send,
                 0x7a | 0x5a if shift => |ui| ui.undo(true),
                 0x7a | 0x5a => |ui| ui.undo(false),
@@ -965,4 +964,36 @@ pub fn run(model: AppModel) -> Result {
     PUMP.with(|slot| slot.take());
     result?;
     Ok(())
+}
+
+// Keep the window hint well below the X11 request limit, even with its
+// property header. The desktop launcher still gets the full 256 px icon.
+fn application_icon() -> Option<Arc<tk::image::ImagePixels>> {
+    image_pixels(include_bytes!("../../../resources/windows/umbra-icon.png"), 48)
+}
+
+fn image_pixels(bytes: &[u8], max_side: u32) -> Option<Arc<tk::image::ImagePixels>> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let thumb = img.thumbnail(max_side.max(16), max_side.max(16)).to_rgba8();
+    let (w, h) = thumb.dimensions();
+    let dims = tk::geometry::PixelDimensions::new(w.max(1), h.max(1)).ok()?;
+    let mut surface =
+        tk::surface::CpuSurface::new(dims, tk::surface::RgbaPixel::TRANSPARENT).ok()?;
+    for (x, y, px) in thumb.enumerate_pixels() {
+        let _ = surface.set_pixel(
+            x,
+            y,
+            tk::surface::RgbaPixel::new(px[0], px[1], px[2], px[3]),
+        );
+    }
+    Some(Arc::new(tk::image::ImagePixels::new(
+        surface,
+        tk::color::RgbProfile::Srgb,
+    )))
+}
+#[test]
+fn packaged_window_icon_decodes() {
+    let size = application_icon().unwrap().dimensions();
+    let bytes = (2 + size.width() * size.height()) as usize * 4;
+    assert!(bytes <= tk::x11::MAX_X11_PROPERTY_BYTES);
 }

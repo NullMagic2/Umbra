@@ -22,9 +22,9 @@ sdk=/usr/lib/x86_64-linux-gnu/hextk
 if [[ -n "${HEXTK_SDK_DEB:-}" ]]; then
     cp "$HEXTK_SDK_DEB" /tmp/hextk.deb
 else
-    curl -fsSL --retry 3 -o /tmp/hextk.deb "$release/v0.6.0-10/libhextk-dev_0.6.0-10_amd64.deb"
+    curl -fsSL --retry 3 -o /tmp/hextk.deb "$release/v0.6.0-18/libhextk-dev_0.6.0-18_amd64.deb"
 fi
-echo "82fb8eb99d08ab904be54645fc08518a8b4cd523380ee4e2a33cb6b538ec5fa2  /tmp/hextk.deb" | sha256sum -c -
+echo "1284f23ca62053299a93d4e490cb27f7b22904d214f9d822db82353507bdb9b4  /tmp/hextk.deb" | sha256sum -c -
 dpkg-deb --fsys-tarfile /tmp/hextk.deb | tar -x -C / ./usr/share/hextk/rust-vendor
 if rustc -vV | cmp -s - <(dpkg-deb --fsys-tarfile /tmp/hextk.deb | tar -xOf - ".$sdk/rustc.txt"); then
     dpkg-deb --fsys-tarfile /tmp/hextk.deb | tar -x -C / ".$sdk"
@@ -47,10 +47,10 @@ else
     stage_source serde-core 1.0.228-2 ab20f8412257475962fdeba7574e0184dc15c2da52fa6ba905dd50104e9191da
     stage_source serde-derive 1.0.228-2 15c4d98b9e875d2a987434813c5ceceedbae63f0cae5ef0c2d66899d58896943
     stage_source serde-json 1.0.145-2 6d12fa4d007ed16d74412782b85904815380ed6d763001da06cb9f1e406d5070
-    curl -fsSL --retry 3 -o /tmp/hextk.tar.gz "$release/v0.6.0-10/hextk-0.6.0-10-src.tar.gz"
-    echo "17d409d31291a8106ca31f3865088ee5ef98109ffbe22b129ce24462d9b8eb9d  /tmp/hextk.tar.gz" | sha256sum -c -
-    tar -xzf /tmp/hextk.tar.gz -C /tmp hextk-0.6.0-10/packaging
-    bash /tmp/hextk-0.6.0-10/packaging/install-prebuilt.sh / /tmp/hextk-build
+    curl -fsSL --retry 3 -o /tmp/hextk.tar.gz "$release/v0.6.0-18/hextk-0.6.0-18-src.tar.gz"
+    echo "639b9bf24590a4876b0275c1f280021e3431ec30d18c8a0f7441d1a184dc02a6  /tmp/hextk.tar.gz" | sha256sum -c -
+    tar -xzf /tmp/hextk.tar.gz -C /tmp hextk-0.6.0-18/packaging
+    bash /tmp/hextk-0.6.0-18/packaging/install-prebuilt.sh / /tmp/hextk-build
 fi
 
 export CARGO_TARGET_DIR=/tmp/umbra-target

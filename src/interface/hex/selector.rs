@@ -35,6 +35,13 @@ impl Selector {
         self.updating.set(false);
         result
     }
+    pub fn index(&self) -> Result<usize> {
+        self.combo
+            .combo_box()
+            .get_active()
+            .map_err(|err| format!("Cannot read selection: {err:?}"))?
+            .ok_or_else(|| "Choose an option.".into())
+    }
     pub fn changed(&self, change: impl Fn(usize) + 'static) {
         let updating = self.updating.clone();
         self.combo.connect_changed(move |combo| {

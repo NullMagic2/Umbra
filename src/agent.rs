@@ -167,7 +167,7 @@ pub struct ChatMessage {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ConversationHistory {
     pub messages: Vec<ChatMessage>,
-    /// The exact messages of earlier requests, tool calls and results included, so a follow-up
+    /// Earlier requests, with repeated editor context shared and tool results intact, so a follow-up
     /// request continues from what the model already did instead of starting over.
     #[serde(skip)]
     pub transcript: Vec<Value>,
@@ -745,8 +745,11 @@ impl AgentClient {
         T: FnMut(&str, &Value, &mut dyn FnMut(AgentEvent)) -> ToolOutput,
     {
         let model = model.filter(|v| !v.trim().is_empty()).ok_or(AgentError::NoModel)?;
-        if let Ok(models) = self.list_models() {
-            self.set_context_window(models.iter().find(|info|info.id == model).and_then(|info|info.context_window));
+        // The model picker normally already knows the loaded context size.
+        if self.context_window.load(Ordering::Relaxed) == 0
+            && let Ok(models) = self.list_models()
+        {
+            self.set_context_window(models.iter().find(|info| info.id == model).and_then(|info| info.context_window));
         }
         let active_images = if model_supports_vision { images } else { &[] };
         let history_user = if active_images.is_empty() {
@@ -755,8 +758,7 @@ impl AgentClient {
             format!("[{} image(s) attached] {prompt}", active_images.len())
         };
 
-        // Snapshot prior turns (excluding Thinking/tool notes) BEFORE recording the new user turn.
-        let prior_messages = history.messages.clone();
+        let prior_len = history.messages.len();
         // Record user turn immediately so it is preserved even if cancelled or errored.
         history.push_user(history_user);
 
@@ -768,9 +770,11 @@ impl AgentClient {
         })];
         // Earlier requests are replayed in full, with their tool calls and results. Entries the
         // transcript does not hold yet are added as plain text.
-        messages.extend(history.transcript.iter().cloned());
-        let covered = history.transcript_covers.min(prior_messages.len());
-        for old in &prior_messages[covered..] {
+        // The worker returns the transcript via remember_request on every outcome.
+        // Move the tool results and attachments instead of copying them again.
+        messages.append(&mut history.transcript);
+        let covered = history.transcript_covers.min(prior_len);
+        for old in &history.messages[covered..prior_len] {
             messages.push(json!({
                 "role": match old.role {
                     ChatRole::User => "user",
@@ -780,6 +784,9 @@ impl AgentClient {
             }));
         }
         let user_turn = format_user_turn(code, context, prompt);
+        if let Some(prefix) = user_turn.strip_suffix(prompt).filter(|s| !s.is_empty()) {
+            share_editor_context(&mut messages, &history.messages[..prior_len], prefix);
+        }
         messages.push(build_user_message(&user_turn, active_images));
 
         let started = Instant::now();
@@ -923,10 +930,13 @@ impl AgentClient {
             }
 
             let window = self.context_window.load(Ordering::Relaxed);
-            // Automatic Polystrata-inspired conversation compaction every X thousand tokens.
+            // Share the count for this exact payload between compaction and fitting.
+            // On Strata each count is a blocking HTTP request with the entire chat.
+            let mut counted = None;
             if history.is_some() && self.compaction.enabled {
                 let threshold = self.compaction.effective_threshold(window);
                 if let Ok(tokens) = self.count_request_tokens(&payload) {
+                    counted = Some(tokens);
                     let bpt = f64::from_bits(self.prompt_bytes_per_token.load(Ordering::Relaxed));
                     if let Some(split) = crate::compaction::should_auto_compact(
                         messages,
@@ -952,6 +962,7 @@ impl AgentClient {
                                 let removed = split.saturating_sub(2);
                                 current_task = current_task.saturating_sub(removed).max(1).min(messages.len().saturating_sub(1));
                                 payload["messages"] = json!(&*messages);
+                                counted = None;
                                 emit(AgentEvent::Progress(report.summary_line()));
                                 if !report.used_llm && report.after_tokens >= report.before_tokens {
                                     last_failed_compact_fp = Some(fp);
@@ -970,7 +981,10 @@ impl AgentClient {
                     &mut payload,
                     window,
                     current_task,
-                    |payload| self.count_request_tokens(payload),
+                    |payload| match counted.take() {
+                        Some(tokens) => Ok(tokens),
+                        None => self.count_request_tokens(payload),
+                    },
                 )
                 .map_err(AgentError::ModelLifecycle)?;
                 if changed {
@@ -2445,6 +2459,23 @@ fn numbered_lines(source: &str, from: usize, to: usize) -> String {
     out
 }
 
+// Keep one complete editor snapshot on the newest turn so it survives context
+// fitting. Strip only a proven duplicate of our own prefix, never user text,
+// attachments, tool output or a different file, outline or selection.
+fn share_editor_context(messages: &mut [Value], history: &[ChatMessage], prefix: &str) {
+    let Some(previous) = history.iter().rev().find(|m| m.role == ChatRole::User) else {
+        return;
+    };
+    let Some(turn) = messages.iter_mut().rev().find(|m| m["role"] == "user") else {
+        return;
+    };
+    if let Some(text) = turn["content"].as_str()
+        && text.strip_prefix(prefix) == Some(previous.content.as_str())
+    {
+        turn["content"] = Value::String(previous.content.clone());
+    }
+}
+
 fn format_user_turn(code: &CodeGraphSnapshot, context: &EditorAgentContext, prompt: &str) -> String {
     let mut sections = Vec::new();
     if context.working_directory.is_some() || context.active_file_path.is_some() || !context.project_roots.is_empty() || !context.open_files.is_empty() {
@@ -3491,7 +3522,7 @@ mod loop_tests {
                 loop {let mut line=String::new();assert!(reader.read_line(&mut line).unwrap()>0);if line=="\r\n"{break;}
                     if let Some((name,value))=line.split_once(':'){if name.eq_ignore_ascii_case("content-length"){size=value.trim().parse::<usize>().unwrap();}}}
                 let mut body=vec![0;size];reader.read_exact(&mut body).unwrap();requests.push(serde_json::from_slice(&body).unwrap());
-                let (kind,body)=if status==200 {
+                let (kind,body)=if status==200 && response.get("input_tokens").is_none() {
                     let deltas=response.as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(&response));
                     let mut body=String::new();
                     for delta in deltas {body.push_str(&format!("data: {}\n\n",json!({"choices":[{"delta":delta}]})));}
@@ -3504,6 +3535,58 @@ mod loop_tests {
         });
         (format!("http://{address}"),handle)
     }
+    #[test]
+    fn repeated_editor_context_preserves_user_text_and_tool_results() {
+        let mut history = ConversationHistory::default();
+        history.push_user("context: user supplied");
+        let mut messages = vec![
+            json!({"role":"user","content":"context: context: user supplied"}),
+            json!({"role":"assistant","content":"reply"}),
+            json!({"role":"tool","content":"context: context: user supplied"}),
+        ];
+        let original = messages.clone();
+        share_editor_context(&mut messages, &history.messages, "different: ");
+        assert_eq!(messages, original);
+        share_editor_context(&mut messages, &history.messages, "context: ");
+        assert_eq!(messages[0]["content"], "context: user supplied");
+        assert_eq!(messages[1..], original[1..]);
+        share_editor_context(&mut messages, &history.messages, "context: ");
+        assert_eq!(messages[0]["content"], "context: user supplied");
+        let image = json!({"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]});
+        messages.push(image.clone());
+        share_editor_context(&mut messages, &history.messages, "context: ");
+        assert_eq!(messages.last(), Some(&image));
+    }
+
+    #[test]
+    fn follow_up_counts_once_and_replays_the_whole_conversation() {
+        let (url, server) = scripted_server(vec![
+            (200, json!({"input_tokens": 250})),
+            (200, json!({"content": "First reply"})),
+            (200, json!({"input_tokens": 310})),
+            (200, json!({"content": "Second reply"})),
+        ]);
+        let client = AgentClient::new(AiProvider::Strata, url, None, 0.0).unwrap();
+        client.set_context_window(Some(32768));
+        let mut history = ConversationHistory::default();
+        let graph = crate::codegraph_service::CodeGraphService::new().snapshot();
+        for prompt in ["First question", "Follow up"] {
+            client.ask_streaming(
+                Some("model"), false, &graph, &EditorAgentContext::default(), &mut history,
+                prompt, &[], ToolExecutionMode::Automatic, &AtomicBool::new(false),
+                &shared_message_queue(), |_| {}, |_, _, _| unreachable!(),
+            ).unwrap();
+        }
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 4);
+        let first = requests[1]["messages"].as_array().unwrap();
+        let second = requests[3]["messages"].as_array().unwrap();
+        assert_eq!(&second[..first.len()], first);
+        assert_eq!(second[first.len()]["content"], "First reply");
+        assert_eq!(second[first.len() + 1]["content"], "Follow up");
+        assert_eq!(history.messages.len(), 4);
+    }
+
     #[test]
     fn streamed_tool_arguments_preserve_path_fragments() {
         let chunks=[r#"{"path":"src/gfx"#,"11",r#".rs"}"#].map(|part|

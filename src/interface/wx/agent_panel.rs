@@ -81,7 +81,6 @@ pub struct AgentPanel {
     thumbs: Vec<StaticBitmap>,
     pub input: TextCtrl,
     pub send_btn: Button,
-    pub send_now_btn: Button,
     pub stop_btn: Button,
     header_label: StaticText,
     mode_label: StaticText,
@@ -283,32 +282,26 @@ impl AgentPanel {
         let thumb_row = BoxSizer::builder(Orientation::Horizontal).build();
         root.add_sizer(&thumb_row, 0, SizerFlag::Left | SizerFlag::Right | SizerFlag::Top, 6);
 
-        let input_row = BoxSizer::builder(Orientation::Horizontal).build();
         let input = TextCtrl::builder(&panel)
             .with_style(TextCtrlStyle::ProcessEnter)
             .build();
+        input.set_min_size(Size::new(-1, panel.from_dip_int(48)));
+        root.add(&input, 0, SizerFlag::Expand | SizerFlag::Left | SizerFlag::Right | SizerFlag::Top, 6);
         super::text_undo::attach(&input);
         let send_btn = Button::builder(&panel)
             .with_label(tr(lang, "agent.send"))
             .with_style(ButtonStyle::ExactFit)
             .build();
         apply_yaru_icon(&send_btn, "actions", "mail-send-symbolic", "Send prompt to agent (Enter)", false);
-        let send_now_btn = Button::builder(&panel)
-            .with_label(tr(lang, "agent.send_now"))
-            .with_style(ButtonStyle::ExactFit)
-            .build();
-        send_now_btn.set_tooltip("Interrupt current step/tool and send immediately (Ctrl+Enter)");
-        send_now_btn.show(false);
         let stop_btn = Button::builder(&panel)
             .with_label(tr(lang, "agent.cancel"))
             .with_style(ButtonStyle::ExactFit)
             .build();
         apply_yaru_icon(&stop_btn, "actions", "process-stop-symbolic", "Cancel current generation", false);
-        input_row.add(&input, 1, SizerFlag::Expand | SizerFlag::Right, 6);
-        // Image attach sits right before Ask, where the prompt is composed.
+        let input_row = BoxSizer::builder(Orientation::Horizontal).build();
+        input_row.add_stretch_spacer(1);
         input_row.add(&attach_image_btn, 0, SizerFlag::AlignCenterVertical | SizerFlag::Right, 4);
         input_row.add(&send_btn, 0, SizerFlag::AlignCenterVertical | SizerFlag::Right, 4);
-        input_row.add(&send_now_btn, 0, SizerFlag::AlignCenterVertical | SizerFlag::Right, 4);
         input_row.add(&stop_btn, 0, SizerFlag::AlignCenterVertical, 0);
         root.add_sizer(&input_row, 0, SizerFlag::Expand | SizerFlag::All, 6);
 
@@ -337,7 +330,6 @@ impl AgentPanel {
             image_status,
             input,
             send_btn,
-            send_now_btn,
             stop_btn,
             header_label,
             mode_label,
@@ -381,22 +373,18 @@ impl AgentPanel {
         self.documents_btn.set_label(tr(lang, "agent.documents"));
         self.autoscroll_check.set_label(tr(lang, "agent.autoscroll"));
         self.clear_chat_btn.set_label(tr(lang, "agent.clear"));
-        self.send_now_btn.set_label(tr(lang, "agent.send_now"));
         self.stop_btn.set_label(tr(lang, "agent.cancel"));
         self.update_send_buttons();
         self.rerender_transcript();
     }
 
     fn update_send_buttons(&self) {
-        if self.busy {
-            self.send_btn.set_label(tr(self.ui_language, "agent.queue"));
-            self.send_btn.set_tooltip("Queue message to send after the current step (Enter)");
-            self.send_now_btn.show(true);
+        self.send_btn.set_label(tr(self.ui_language, "agent.send"));
+        self.send_btn.set_tooltip(if self.busy {
+            "Interrupt the current reply and send your message (Enter)"
         } else {
-            self.send_btn.set_label(tr(self.ui_language, "agent.send"));
-            self.send_btn.set_tooltip("Send prompt to agent (Enter)");
-            self.send_now_btn.show(false);
-        }
+            "Send prompt to agent (Enter)"
+        });
         self.pad_text_buttons();
         self.panel.layout();
     }
@@ -410,7 +398,6 @@ impl AgentPanel {
             &self.documents_btn,
             &self.clear_chat_btn,
             &self.send_btn,
-            &self.send_now_btn,
             &self.stop_btn,
         ] {
             btn.set_min_size(Size::new(-1, -1));

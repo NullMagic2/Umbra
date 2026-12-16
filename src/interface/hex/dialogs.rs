@@ -1,5 +1,7 @@
 use super::*;
 use crate::settings;
+mod commands;
+pub(super) use commands::CommandState;
 mod picker;
 mod preferences;
 use picker::Picker;
@@ -51,6 +53,12 @@ impl Ui {
         w: i32,
         h: i32,
     ) -> Result<(tk::dialog::DialogWindow, WidgetBox)> {
+        let (dialog, root) = self.make_dialog(title, w, h, true)?;
+        self.dialogs.push(dialog.clone());
+        Ok((dialog, root))
+    }
+
+    fn make_dialog(&self, title: &str, w: i32, h: i32, modal: bool) -> Result<(tk::dialog::DialogWindow, WidgetBox)> {
         let dialog = tk::dialog::DialogWindow::with_environment(
             Some(title),
             false,
@@ -59,13 +67,15 @@ impl Ui {
         let window = dialog.window();
         window.set_transient_for(Some(&self.window))?;
         window.set_destroy_with_parent(true);
-        window.set_modal(true)?;
+        self.runtime.context().wait_future(
+            window.set_icon(self.window.get_icon()), Duration::from_secs(2),
+        )??;
+        window.set_modal(modal)?;
         window.set_default_size(w, h)?;
         dialog.get_action_area().widget().set_margin_right(24)?;
         dialog.get_action_area().widget().set_margin_bottom(10)?;
         let root = dialog.get_content_area();
         root.set_spacing(8)?;
-        self.dialogs.push(dialog.clone());
         Ok((dialog, root))
     }
     fn footer(
@@ -301,7 +311,7 @@ impl Ui {
             .ok_or("Tab closed")?;
         let result = self.model.save_document_as(index, &path);
         if !self.model.documents()[index].dirty {
-            self.clear_saved_history(id);
+            self.mark_history_saved(index);
             self.refresh_recent()?;
             if self.model.active_index() == index {
                 self.load_tab_inner(true)?;
@@ -371,7 +381,7 @@ impl Ui {
                 ui.history
                     .entry(doc.id)
                     .or_default()
-                    .push(doc.text.clone(), doc.model_changes.clone());
+                    .record(doc);
                 let count = ui.model.replace_all(&n, &r, opts)?;
                 ui.load_tab()?;
                 ui.status(format!("Replaced {count} matches"));
