@@ -1,4 +1,5 @@
 //! The model selector routes by provider as well as model ID.
+mod local;
 use super::*;
 use crate::settings::AiProvider;
 use std::{thread, time::Instant};
@@ -8,11 +9,18 @@ pub(super) struct Choice {
     pub provider: AiProvider,
     pub info: ModelInfo,
     url: String,
+    on_disk: bool,
 }
 
 impl Choice {
     pub fn label(&self) -> String {
-        let state = if self.info.loaded { "" } else { " (unloaded)" };
+        let state = if self.on_disk {
+            " (on disk)"
+        } else if self.info.loaded {
+            ""
+        } else {
+            " (unloaded)"
+        };
         format!("{} · {}{state}", self.provider.label(), self.info.id)
     }
 
@@ -24,6 +32,78 @@ impl Choice {
         s.ai_provider = self.provider;
         s.set_active_ai_url(self.url.clone());
         s.set_active_model_key(Some(self.info.id.clone()));
+    }
+}
+
+// A HexTk popup retains its native rows after the first use. Keep the same
+// widget for selection changes, but replace it when the catalog changes.
+pub(super) struct Picker {
+    slot: WidgetBox,
+    current: std::cell::RefCell<Option<(Vec<String>, Selector)>>,
+}
+
+impl Picker {
+    pub fn new(parent: &WidgetBox) -> Result<Self> {
+        let slot = row();
+        add(parent, slot.clone(), true)?;
+        Ok(Self {
+            slot,
+            current: Default::default(),
+        })
+    }
+
+    fn open(&self) -> bool {
+        self.current
+            .borrow()
+            .as_ref()
+            .is_some_and(|(_, s)| s.combo.combo_box().get_popup_shown())
+    }
+
+    pub fn set(&self, mut labels: Vec<String>, key: &str, tx: &Sender) -> Result {
+        if !labels.iter().any(|l| l == key) {
+            labels.push(key.into());
+        }
+        if let Some((old, selector)) = self.current.borrow().as_ref()
+            && old == &labels
+            && selector
+                .index()
+                .ok()
+                .and_then(|i| labels.get(i))
+                .is_some_and(|l| l == key)
+        {
+            return Ok(());
+        }
+        editor::clear(&self.slot)?;
+        let selector = Selector::new(&self.slot, 80)?;
+        // Keep long filenames in the dropdown without widening the agent pane.
+        let combo = selector.combo.combo_box();
+        combo
+            .text_renderer()
+            .renderer()
+            .set_property("ellipsize", tk::cell_renderer::CellValue::I32(2))?;
+        combo
+            .text_renderer()
+            .renderer()
+            .set_property("width-chars", tk::cell_renderer::CellValue::I32(15))?;
+        combo
+            .set_popup_fixed_width(false)
+            .map_err(|e| format!("Cannot size model list: {e:?}"))?;
+        selector.set(&labels, key)?;
+        selector.combo.widget().set_tooltip_text(None)?;
+        let choose = tx.clone();
+        selector.changed(move |i| {
+            let _ = choose.send(Box::new(move |ui| {
+                let Some(model) = ui.models.get(i) else {
+                    return ui.refresh_models();
+                };
+                model.select(&mut ui.model.settings);
+                ui.model.save_settings()?;
+                ui.update_model()
+            }));
+        });
+        self.current.replace(Some((labels, selector)));
+        self.slot.widget().show_all()?;
+        Ok(())
     }
 }
 
@@ -68,42 +148,73 @@ impl Server {
             .collect()
     }
 
-    fn query(self) -> std::result::Result<Vec<Choice>, agent::AgentError> {
+    fn catalog(self) -> (Vec<Choice>, Option<String>) {
+        self.catalog_with(local::find)
+    }
+
+    fn catalog_with(
+        self,
+        scan: impl FnOnce(AiProvider, &str) -> Vec<Choice>,
+    ) -> (Vec<Choice>, Option<String>) {
+        let mut available = Vec::new();
         let mut failure = None;
-        let mut available = None;
-        for url in self.urls {
-            let client = agent::AgentClient::new(self.provider, &url, Some(self.key.clone()), 0.)?;
-            match client.list_models_with_timeout(Duration::from_secs(2)) {
+        let mut responding = None;
+        for url in &self.urls {
+            let result = agent::AgentClient::new(self.provider, url, Some(self.key.clone()), 0.)
+                .and_then(|client| client.list_models_with_timeout(Duration::from_secs(2)));
+            match result {
                 Ok(models) => {
+                    responding.get_or_insert(url);
                     let rows = agent::selectable_models(models);
                     let loaded = rows.iter().any(|m| m.loaded);
-                    if available.is_none() || loaded {
-                        available = Some(
-                            rows.into_iter()
-                                .map(|info| Choice {
-                                    provider: self.provider,
-                                    url: url.clone(),
-                                    info,
-                                })
-                                .collect(),
-                        );
+                    if available.is_empty() || loaded {
+                        available = rows
+                            .into_iter()
+                            .map(|info| Choice {
+                                provider: self.provider,
+                                url: url.clone(),
+                                on_disk: false,
+                                info,
+                            })
+                            .collect();
                     }
                     if loaded {
                         break;
                     }
                 }
                 Err(
-                    e @ (agent::AgentError::AuthenticationRequired { .. }
-                    | agent::AgentError::AuthenticationFailed { .. }),
-                ) => return available.map_or(Err(e), Ok),
-                Err(e) => failure = Some(e),
+                    agent::AgentError::AuthenticationRequired { .. }
+                    | agent::AgentError::AuthenticationFailed { .. },
+                ) => {
+                    let message = format!(
+                        "Check the {} API key in Preferences to see live models.",
+                        self.provider.label()
+                    );
+                    return if available.is_empty() {
+                        (scan(self.provider, url), Some(message))
+                    } else {
+                        (available, None)
+                    };
+                }
+                Err(agent::AgentError::Request { .. }) => {
+                    failure = Some(format!("{} offline", self.provider.label()))
+                }
+                Err(e) => failure = Some(e.to_string()),
             }
         }
-        match (available, failure) {
-            (Some(rows), _) => Ok(rows),
-            (None, Some(e)) => Err(e),
-            (None, None) => Ok(Vec::new()),
+        if !available.is_empty() {
+            return (available, None);
         }
+        // Even an empty list identifies a working server for the Load button.
+        let disk = responding
+            .or_else(|| self.urls.first())
+            .map_or_else(Vec::new, |url| scan(self.provider, url));
+        let error = if responding.is_none() && disk.is_empty() {
+            failure
+        } else {
+            None
+        };
+        (disk, error)
     }
 }
 
@@ -113,12 +224,14 @@ fn discover(servers: Vec<Server>) -> (Vec<Choice>, Vec<String>) {
     thread::scope(|scope| {
         let jobs: Vec<_> = servers
             .into_iter()
-            .map(|server| scope.spawn(move || server.query()))
+            .map(|server| scope.spawn(move || server.catalog()))
             .collect();
         for job in jobs {
             match job.join() {
-                Ok(Ok(rows)) => choices.extend(rows),
-                Ok(Err(e)) => errors.push(e.to_string()),
+                Ok((rows, error)) => {
+                    choices.extend(rows);
+                    errors.extend(error);
+                }
                 Err(_) => errors.push("Model discovery stopped unexpectedly".into()),
             }
         }
@@ -128,8 +241,32 @@ fn discover(servers: Vec<Server>) -> (Vec<Choice>, Vec<String>) {
 }
 
 fn preferred<'a>(rows: &'a [Choice], s: &Settings) -> Option<&'a Choice> {
-    if s.active_model_key().is_some() {
-        return rows.iter().find(|row| row.selected(s));
+    if let Some(saved) = s.active_model_key() {
+        if let Some(exact) = rows.iter().find(|row| row.selected(s)) {
+            return Some(exact);
+        }
+        // A restarted server may advertise a different ID for a selected GGUF.
+        // Only accept an unambiguous filename match from that same provider.
+        let stem = saved.strip_suffix(".gguf")?;
+        let mut matches = rows.iter().filter(|row| {
+            row.provider == s.ai_provider
+                && !row.on_disk
+                && (row.info.id == stem
+                    || row
+                        .info
+                        .model_path
+                        .as_deref()
+                        .and_then(|p| Path::new(p).file_name())
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|name| {
+                            name == saved
+                                || name.strip_prefix(stem).is_some_and(|n| {
+                                    n.starts_with("-00001-of-") && n.ends_with(".gguf")
+                                })
+                        }))
+        });
+        let first = matches.next()?;
+        return matches.next().is_none().then_some(first);
     }
     rows.iter()
         .find(|row| row.info.loaded && row.provider == s.ai_provider)
@@ -146,7 +283,7 @@ impl Ui {
         if self.next_discovery.is_some_and(|at| Instant::now() >= at)
             && self.cancel.is_none()
             && self.dialogs.is_empty()
-            && !self.model_selector.combo.combo_box().get_popup_shown()
+            && !self.model_selector.open()
         {
             self.start_discovery(true);
         }
@@ -165,7 +302,7 @@ impl Ui {
                     return Ok(());
                 }
                 ui.next_discovery = Some(Instant::now() + Duration::from_secs(20));
-                if ui.model_selector.combo.combo_box().get_popup_shown() {
+                if ui.model_selector.open() {
                     ui.next_discovery = Some(Instant::now() + Duration::from_secs(1));
                     return Ok(());
                 }
@@ -173,6 +310,7 @@ impl Ui {
                 let mut changed = false;
                 if ui.cancel.is_none()
                     && let Some(row) = preferred(&rows, s)
+                    && !row.on_disk
                     && (!row.selected(s) || s.active_ai_url() != row.url)
                 {
                     row.select(s);
@@ -184,12 +322,17 @@ impl Ui {
                     ui.update_model()?;
                 }
                 if !quiet {
-                    if ui.models.is_empty() && !errors.is_empty() {
-                        ui.status(errors.join(" · "));
-                    } else {
-                        let loaded = ui.models.iter().filter(|row| row.info.loaded).count();
-                        ui.status(format!("{} models found, {loaded} loaded", ui.models.len()));
+                    let loaded = ui.models.iter().filter(|row| row.info.loaded).count();
+                    let disk = ui.models.iter().filter(|m| m.on_disk).count();
+                    let mut status = format!(
+                        "{} models found, {loaded} loaded, {disk} on disk",
+                        ui.models.len()
+                    );
+                    for error in errors {
+                        status.push_str(" · ");
+                        status.push_str(&error);
                     }
+                    ui.status(status);
                 }
                 Ok(())
             }));
@@ -261,13 +404,50 @@ mod tests {
     }
 
     #[test]
+    fn empty_strata_server_is_used_for_disk_models() {
+        let (url, task) = serve(r#"{"data":[]}"#, "test");
+        let server = Server {
+            provider: AiProvider::Strata,
+            urls: vec!["http://127.0.0.1:0".into(), url.clone()],
+            key: "test".into(),
+        };
+        let (_, error) = server.catalog_with(|provider, endpoint| {
+            assert_eq!(provider, AiProvider::Strata);
+            assert_eq!(endpoint, url);
+            Vec::new()
+        });
+        task.join().unwrap();
+        assert!(error.is_none());
+    }
+
+    #[test]
+    fn disk_selection_reconnects_to_a_unique_server_alias() {
+        let (url, task) = serve(
+            r#"{"data":[{"id":"live","model_path":"/models/example-00001-of-00002.gguf"}]}"#,
+            "test",
+        );
+        let mut s = Settings::default();
+        s.ai_provider = AiProvider::Strata;
+        s.set_active_model_key(Some("example.gguf".to_owned()));
+        let (rows, _) = discover(vec![Server {
+            provider: s.ai_provider,
+            urls: vec![url],
+            key: "test".into(),
+        }]);
+        task.join().unwrap();
+        assert_eq!(preferred(&rows, &s).unwrap().info.id, "live");
+        s.set_active_model_key(Some("other.gguf".to_owned()));
+        assert!(preferred(&rows, &s).is_none());
+    }
+
+    #[test]
     fn empty_or_offline_endpoint_does_not_hide_a_running_model() {
         let (empty, a) = serve(r#"{"data":[]}"#, "test");
         let (live, b) = serve(r#"{"data":[{"id":"local"}]}"#, "test");
         let offline = "http://127.0.0.1:0".to_owned();
         let (rows, errors) = discover(vec![
             Server {
-                provider: AiProvider::UnslothStudio,
+                provider: AiProvider::LlamaCpp,
                 urls: vec![offline.clone()],
                 key: String::new(),
             },

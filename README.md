@@ -96,6 +96,8 @@ build.bat
 
 On Linux, the agent panel checks Unsloth Studio and Strata at startup and every 20 seconds while idle. Open the model list to see each model with its provider. Choosing a model switches the provider for subsequent requests. Unloaded models are marked and can be started with **Load**. Use **Refresh** to check immediately.
 
+When a local server is offline or lists no models, Umbra labels downloaded models **on disk**. It checks Unsloth Studio’s models and exports folders, the Hugging Face hub cache (including `HF_HOME` and `HF_HUB_CACHE`), and the Models folder in Strata’s configured data directory. Shared cache entries indicate local files, not guaranteed Studio compatibility. Split GGUF downloads appear once all parts are present and nonempty. Selecting a file remembers your choice. Start the provider to use it. If it advertises a different name with no matching file path, choose the live entry.
+
 Configure server addresses and API keys under **Tools → Preferences → General settings**. Custom addresses and saved keys stay tied to their configured server. Choose llama.cpp in Preferences to include its models as well.
 
 | Provider | Default address | Environment variables |

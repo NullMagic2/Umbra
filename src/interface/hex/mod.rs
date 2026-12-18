@@ -122,7 +122,7 @@ struct Ui {
     transcript: TextView,
     prompt: TextView,
     assistant: WidgetBox,
-    model_selector: Selector,
+    model_selector: models::Picker,
     popup: Option<tk::menu::Menu>,
     tools: Selector,
     models: Vec<models::Choice>,
@@ -374,18 +374,7 @@ impl Ui {
         let provider = label(&models, model.settings.ai_provider.api_label(), false)?;
         provider.widget().set_name(Some("provider"))?;
         provider.widget().set_size_request(CAPTION_WIDTH, 34)?;
-        let model_selector = Selector::new(&models, 80)?;
-        let choose = tx.clone();
-        model_selector.changed(move |i| {
-            let _ = choose.send(Box::new(move |ui| {
-                let Some(model) = ui.models.get(i) else {
-                    return ui.refresh_models();
-                };
-                model.select(&mut ui.model.settings);
-                ui.model.save_settings()?;
-                ui.update_model()
-            }));
-        });
+        let model_selector = models::Picker::new(&models)?;
         let buttons = WidgetBox::new(BoxOrientation::Horizontal, 3);
         buttons.widget().set_size_request(ACTIONS_WIDTH, -1)?;
         buttons.set_homogeneous(true)?;

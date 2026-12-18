@@ -470,7 +470,7 @@ impl Ui {
                 None => "No model loaded".into(),
             });
         self.model_selector.set(
-            &self.models.iter().map(|m| m.label()).collect::<Vec<_>>(), &key,
+            self.models.iter().map(|m| m.label()).collect(), &key, &self.tx,
         )?;
         self.tools.set(
             &ToolExecutionMode::ALL
