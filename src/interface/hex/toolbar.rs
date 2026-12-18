@@ -24,7 +24,7 @@ impl Hover {
         }
     }
 
-    fn leave(self) -> Self {
+    fn cancel_pending(self) -> Self {
         if matches!(self, Self::Open { .. }) {
             self
         } else {
@@ -98,6 +98,7 @@ pub(super) struct SelectionActions {
     busy: bool,
     selection: (usize, usize),
     scroll: (f64, f64),
+    close: tk::tool_item::ToolButton,
     _motion: tk::event_controller::EventControllerMotion,
 }
 
@@ -124,6 +125,14 @@ impl SelectionActions {
             bar.insert(&b.item(), -1)?;
             buttons.push(b);
         }
+        let close = ToolButton::new(&env, None, Some("×"))?;
+        close.button().set_focus_on_click(false)?;
+        close.item().set_homogeneous(false)?;
+        let dismiss = tx.clone();
+        close.connect_clicked(move |_| {
+            let _ = dismiss.send(Box::new(|ui| ui.page.toolbar.borrow().hide()));
+        });
+        bar.insert(&close.item(), -1)?;
         bar.widget().show_all()?;
         bar.widget().hide()?;
         bar.widget().set_no_show_all(true)?;
@@ -165,14 +174,18 @@ impl SelectionActions {
         motion
             .controller()
             .set_propagation_phase(PropagationPhase::Capture)?;
+        // Observe the editor's own cursor action, including key repeats.
+        // Only new pointer motion can arm the hover again after dismissal.
         let tracker = hover.clone();
-        let observe = move |p: &tk::gdk_event::GdkEventPoint| {
+        editor.connect_move_cursor(false, move |_| {
+            tracker.set(tracker.get().cancel_pending());
+        });
+        let tracker = hover.clone();
+        motion.connect_motion(move |p| {
             tracker.set(tracker.get().motion((p.x, p.y), Instant::now()));
-        };
-        motion.connect_enter(observe.clone());
-        motion.connect_motion(observe);
+        });
         let tracker = hover.clone();
-        motion.connect_leave(move |_| tracker.set(tracker.get().leave()));
+        motion.connect_leave(move |_| tracker.set(tracker.get().cancel_pending()));
         Ok(Self {
             overlay,
             bar,
@@ -182,13 +195,18 @@ impl SelectionActions {
             busy: false,
             selection: (0, 0),
             scroll: (0., 0.),
+            close,
             _motion: motion,
         })
     }
 
     pub(super) fn hide(&self) -> Result {
         self.hover.set(Hover::Idle);
-        self.bar.widget().hide()?;
+        if self.bar.widget().is_visible() {
+            self.bar.widget().hide()?;
+            self.overlay.widget().queue_resize()?;
+            self.overlay.widget().queue_draw()?;
+        }
         Ok(())
     }
 
@@ -245,6 +263,10 @@ impl Ui {
                 }))
         };
         if bar.bar.widget().is_visible() && local(&bar.bar.widget())?.is_some() {
+            // The overlay can receive the press before its inner tool button.
+            if local(&bar.close.button().widget())?.is_some() {
+                return bar.hide();
+            }
             return Ok(());
         }
         let view = &self.page.editor;
@@ -319,6 +341,10 @@ impl Ui {
                 .set_sensitive(!busy && (sel.selected || matches!(choice, Action::Autocomplete)))?;
         }
         if !open {
+            bar.close.item().set_tooltip_text(Some(crate::i18n::tr(
+                self.model.settings.ui_language,
+                "common.close",
+            )))?;
             bar.bar.widget().show()?;
             bar.overlay.widget().queue_resize()?;
         }
@@ -341,13 +367,24 @@ mod tests {
         assert_eq!(hover.ready(at(1899), 0), None);
         assert_eq!(hover.ready(at(1900), 1000), Some((1, 2)));
         assert_eq!(hover.ready(at(1900), 2000), None);
-        assert_eq!(hover.leave().ready(at(3000), 1000), None);
+        assert_eq!(hover.cancel_pending().ready(at(3000), 1000), None);
+    }
+
+    #[test]
+    fn navigation_cancels_the_timer_until_fresh_pointer_motion() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(3);
+        let pending = Hover::Idle.motion((20., 40.), start).cancel_pending();
+        assert_eq!(pending.ready(later, 1000), None);
+        let fresh = pending.motion((21., 40.), later);
+        assert_eq!(fresh.ready(later, 1000), None);
+        assert_eq!(fresh.ready(later + Duration::from_secs(1), 1000), Some((21, 40)));
     }
 
     #[test]
     fn open_panel_survives_movement_and_same_line_presses() {
         let open = Hover::Open { line: 7 };
-        assert_eq!(open.motion((10., 80.), Instant::now()).leave(), open);
+        assert_eq!(open.motion((10., 80.), Instant::now()).cancel_pending(), open);
         assert!(open.keep_on_click(Some(7)));
         assert!(!open.keep_on_click(Some(8)));
         assert!(!open.keep_on_click(None));

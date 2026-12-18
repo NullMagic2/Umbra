@@ -6,6 +6,48 @@ use super::*;
 use crate::model_changes::ModelChanges;
 use crate::document::EditorDocument;
 
+// Only replace the touched lines. Keep a selection ending at column one
+// outside the next line, and preserve the direction of a reversed selection.
+pub(super) fn tab_key(view: &TextView, mode: &crate::settings::IndentMode, back: bool) -> Result {
+    use crate::editor_logic::{Selection, tab};
+    let buf = view.get_buffer();
+    let image = buf.snapshot();
+    let sel = buf.get_selection_bounds();
+    let first = image.iter_at_line(sel.start.get_line(&image)?);
+    if !sel.selected && !back {
+        let prefix = buf.get_text(first, sel.start, true)?;
+        view.commit_text(crate::editor_logic::tab_insert(&prefix, mode))?;
+        return Ok(());
+    }
+
+    let last = if sel.selected && sel.end.starts_line(&image)? {
+        image.iter_at_offset(sel.end.offset() as i64 - 1)?
+    } else if sel.end.ends_line(&image)? {
+        sel.end
+    } else {
+        image.forward_to_line_end(sel.end)?
+    };
+    let block = buf.get_text(first, last, true)?;
+    let edit = tab(&block, Selection { start: 0, end: block.len() }, mode, back);
+    if edit.text == block {
+        return Ok(());
+    }
+    let reverse = buf.cursor_position() == sel.start.offset();
+    let end = buf.replace(first, last, &edit.text)?;
+    let start = buf.iter_at_offset(first.offset() as i64)?;
+    if !sel.selected {
+        let removed = last.offset() - end.offset();
+        let caret = sel.start.offset().saturating_sub(removed).max(start.offset());
+        buf.place_cursor(buf.iter_at_offset(caret as i64)?)?;
+    } else if reverse {
+        buf.select_range(start, end)?;
+    } else {
+        buf.select_range(end, start)?;
+    }
+    view.scroll_mark_onscreen(buf.insert_mark())?;
+    Ok(())
+}
+
 struct Snapshot {
     text: String,
     marks: Arc<ModelChanges>,
@@ -29,6 +71,9 @@ pub(super) struct Page {
     title: Label,
     language: std::cell::RefCell<Option<String>>,
     changed: Rc<Cell<bool>>,
+    syntax_due: Rc<Cell<Option<std::time::Instant>>>,
+    syntax_revision: Rc<Cell<u64>>,
+    theme: std::cell::RefCell<crate::syntax::Theme>,
     pub toolbar: std::cell::RefCell<toolbar::SelectionActions>,
     pub selection: tk::gesture::GestureDrag,
     _scroll: tk::event_controller::EventControllerScroll,
@@ -47,6 +92,11 @@ impl Page {
         buf.set_text(&doc.text)?;
         Ui::apply_syntax_tags(&buf, &doc.text, &doc_lang, &theme)?;
         buf.place_cursor(buf.iter_at_line(0))?;
+        self.theme.replace(theme);
+        self.syntax_due.set(None);
+        let due = self.syntax_due.clone();
+        let revision = self.syntax_revision.clone();
+        revision.set(revision.get() + 1);
         let changed = self.changed.clone();
         let tx = tx.clone();
         buf.connect_committed(move |c| {
@@ -54,6 +104,8 @@ impl Page {
             match c.kind {
                 TextBufferChangeKind::TextEdited { .. } if c.before.text() != c.after.text() => {
                     changed.set(true);
+                    revision.set(revision.get() + 1);
+                    due.set(Some(std::time::Instant::now() + Duration::from_millis(120)));
                     tx.wake();
                 }
                 // Coalesce the position label with the pending selection redraw.
@@ -179,6 +231,9 @@ impl Page {
             title,
             language: Default::default(),
             changed: Default::default(),
+            syntax_due: Default::default(),
+            syntax_revision: Default::default(),
+            theme: Default::default(),
             toolbar: toolbar.into(),
             selection,
             _scroll: gutter_scroll,
@@ -257,6 +312,11 @@ impl Ui {
             let old = self.model.active_document().unwrap();
             if old.text != text {
                 let update_tabs = !old.dirty;
+                // A paste into a blank tab can establish its first indentation style.
+                if old.text.is_empty() || text.is_empty() {
+                    self.update_indent();
+                    self.caret = None;
+                }
                 self.history
                     .entry(old.id)
                     .or_default()
@@ -348,6 +408,14 @@ impl Ui {
             }));
         });
     }
+    pub(super) fn update_indent(&self) {
+        let text = self.page.editor.get_buffer().snapshot();
+        self.indent.replace(crate::editor_logic::document_indent(
+            text.text(),
+            &self.model.settings.smart_indent,
+        ));
+    }
+
     pub(super) fn update_position(&mut self) -> Result {
         use crate::settings::IndentMode;
         let image = self.page.editor.get_buffer().snapshot();
@@ -361,7 +429,7 @@ impl Ui {
         }
         self.caret = Some(pos);
         let doc = self.model.active_document().unwrap();
-        let indent = match self.model.settings.smart_indent {
+        let indent = match *self.indent.borrow() {
             IndentMode::Spaces(n) => format!("Spaces: {n}"),
             IndentMode::Tabs => "Tabs".to_owned(),
             IndentMode::Disabled => "Indent off".to_owned(),
@@ -648,6 +716,7 @@ impl Ui {
         }
         self.page = self.pages[active].clone();
         self.key_editor.replace(self.page.editor.clone());
+        self.update_indent();
         if self.tabs.current_page() != active as i32 {
             self.tabs.set_current_page(active as i32)?;
         }
@@ -689,6 +758,42 @@ impl Ui {
         self.page.editor.get_hadjustment().set_value(left)?;
         Ok(())
     }
+    // Poll on the existing UI timer. Selection and caret changes never
+    // schedule a parse, and an edit or reload invalidates outstanding work.
+    pub(super) fn refresh_syntax(&self) -> Result {
+        for result in self.syntax.poll() {
+            if let Some(page) = self.pages.iter().find(|page| {
+                page.id == result.tab_key && page.syntax_revision.get() == result.revision
+            }) {
+                Self::apply_spans(
+                    &page.editor.get_buffer(),
+                    result.spans,
+                    &page.theme.borrow(),
+                )?;
+            }
+        }
+        let page = &self.page;
+        if page
+            .syntax_due
+            .get()
+            .is_some_and(|due| due <= std::time::Instant::now())
+        {
+            page.syntax_due.set(None);
+            let buf = page.editor.get_buffer();
+            let theme = page.theme.borrow();
+            if let Some(spans) = self.syntax.request(
+                page.id,
+                page.syntax_revision.get(),
+                &self.language.borrow(),
+                buf.snapshot().text(),
+                &theme,
+            ) {
+                Self::apply_spans(&buf, spans, &theme)?;
+            }
+        }
+        Ok(())
+    }
+
     fn apply_syntax_tags(
         buf: &tk::text_buffer::TextBuffer,
         text: &str,
@@ -696,57 +801,73 @@ impl Ui {
         theme: &crate::syntax::Theme,
     ) -> Result {
         let spans = SyntaxEngine::highlight_with_theme(language, text, theme);
-        if spans.is_empty() {
-            return Ok(());
-        }
-        // Convert byte offsets to char offsets in a single O(N) pass rather than
-        // rescanning UTF-8 from byte 0 on every span.
-        let mut byte_pos = 0usize;
-        let mut char_pos = 0i64;
-        let mut chars = text.char_indices().peekable();
-        let mut byte_to_char = |target: usize| -> i64 {
-            let clamped = target.min(text.len());
-            if clamped < byte_pos {
-                return text[..clamped].chars().count() as i64;
-            }
-            while let Some(&(idx, _)) = chars.peek() {
-                if idx >= clamped {
-                    break;
-                }
-                chars.next();
-                char_pos += 1;
-            }
-            byte_pos = clamped;
-            char_pos
-        };
-        // Register each style once. Apply all ranges, including those past the
-        // initial viewport, in tag order so HexTk receives sorted intervals.
+        Self::apply_spans(buf, spans, theme)
+    }
+
+    fn apply_spans(
+        buf: &tk::text_buffer::TextBuffer,
+        spans: Vec<crate::syntax::StyleSpan>,
+        theme: &crate::syntax::Theme,
+    ) -> Result {
+        // The editor buffer owns only syntax tags. Reuse the existing tags
+        // and change only ranges that differ after the buffer moved them.
+        let image = buf.snapshot();
         let mut tags = HashMap::new();
         let mut ranges = Vec::with_capacity(spans.len());
         for span in spans {
             let handle = match tags.entry(span.kind) {
                 std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let style = theme.style(span.kind);
-                    let Ok(color) = tk::color::GdkRgba::parse(&style.foreground) else {
-                        continue;
-                    };
-                    let tag = buf.create_tag(
-                        Some(&format!("{:?}", span.kind)),
-                        tk::text_tag::TextTagProperties {
-                            font_weight: style.bold.then_some(700),
-                            foreground: Some(color.to_profiled(tk::color::RgbProfile::Srgb)?),
-                            ..Default::default()
-                        },
-                    )?;
-                    *entry.insert(tag.admission().ok_or("Missing syntax tag")?)
+                    let name = format!("{:?}", span.kind);
+                    if let Some(handle) = buf.tag_table().lookup(&name) {
+                        *entry.insert(handle)
+                    } else {
+                        let style = theme.style(span.kind);
+                        let Ok(color) = tk::color::GdkRgba::parse(&style.foreground) else {
+                            continue;
+                        };
+                        let tag = buf.create_tag(
+                            Some(&name),
+                            tk::text_tag::TextTagProperties {
+                                font_weight: style.bold.then_some(700),
+                                foreground: Some(color.to_profiled(tk::color::RgbProfile::Srgb)?),
+                                ..Default::default()
+                            },
+                        )?;
+                        *entry.insert(tag.admission().ok_or("Missing syntax tag")?)
+                    }
                 }
             };
-            ranges.push((handle, byte_to_char(span.start), byte_to_char(span.end)));
+            ranges.push((
+                handle,
+                image.iter_at_byte(span.start)?.offset(),
+                image.iter_at_byte(span.end)?.offset(),
+            ));
         }
         ranges.sort_unstable();
+        let current = image.tag_intervals();
+        let key = |r: &tk::text_buffer::TextTagRange| (r.tag, r.range.start, r.range.end);
+        for r in current {
+            let (tag, start, end) = key(r);
+            if ranges.binary_search(&(tag, start, end)).is_err() {
+                buf.remove_tag_default(
+                    tag,
+                    buf.iter_at_offset(start as i64)?,
+                    buf.iter_at_offset(end as i64)?,
+                )?;
+            }
+        }
         for (tag, start, end) in ranges {
-            buf.apply_tag_default(tag, buf.iter_at_offset(start)?, buf.iter_at_offset(end)?)?;
+            if current
+                .binary_search_by_key(&(tag, start, end), key)
+                .is_err()
+            {
+                buf.apply_tag_default(
+                    tag,
+                    buf.iter_at_offset(start as i64)?,
+                    buf.iter_at_offset(end as i64)?,
+                )?;
+            }
         }
         Ok(())
     }
@@ -853,6 +974,44 @@ mod tests {
         doc.set_text("different revision".into());
         assert_eq!(undo.step(&mut doc, true), None);
         assert_eq!(doc.text, "different revision");
+    }
+
+    #[test]
+    fn tab_indents_only_selected_lines_and_preserves_blank_lines() -> Result {
+        use crate::settings::IndentMode;
+        let view = TextView::new()?;
+        let buf = view.get_buffer();
+        let code = "α\n\nnext";
+        buf.set_text(code)?;
+        buf.select_range(buf.start_iter(), buf.iter_at_line(2))?;
+        let spaces = IndentMode::Spaces(2);
+        tab_key(&view, &spaces, false)?;
+        assert_eq!(buf.text(), "  α\n  \nnext");
+        assert_eq!(buf.cursor_position(), 0);
+        tab_key(&view, &spaces, true)?;
+        assert_eq!(buf.text(), code);
+        Ok(())
+    }
+
+    #[test]
+    fn python_comment_retyped_at_offset_zero_recovers_its_color() -> Result {
+        let buf = tk::text_buffer::TextBuffer::new();
+        let theme = Default::default();
+        let code = "# Web reader λ\n# Second comment\n";
+        buf.set_text(code)?;
+        Ui::apply_syntax_tags(&buf, code, "Python", &theme)?;
+        let tag = buf.tag_table().lookup("Comment").unwrap();
+        buf.delete(buf.start_iter(), buf.iter_at_offset(1)?)?;
+        buf.insert(buf.start_iter(), "#")?;
+        buf.place_cursor(buf.iter_at_offset(1)?)?;
+        Ui::apply_syntax_tags(&buf, code, "Python", &theme)?;
+        assert!(buf.snapshot().has_tag(buf.start_iter(), tag)?);
+        assert!(buf.snapshot().has_tag(buf.iter_at_line(1), tag)?);
+        assert_eq!(buf.cursor_position(), 1);
+        buf.set_text("plain")?;
+        Ui::apply_syntax_tags(&buf, "plain", "Python", &theme)?;
+        assert!(buf.snapshot().tag_intervals().is_empty());
+        Ok(())
     }
 
     #[test]

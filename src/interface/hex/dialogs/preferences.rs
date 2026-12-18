@@ -690,7 +690,6 @@ impl Ui {
         if changed_provider {
             self.models.clear();
         }
-        self.indent.replace(s.smart_indent.clone());
         // Model discovery may have completed while preferences were open.
         // The panel owns the selection for each provider.
         let live = &self.model.settings;
@@ -699,6 +698,7 @@ impl Ui {
         s.llama_cpp_model = live.llama_cpp_model.clone();
         s.model_key = s.active_model_key().map(str::to_owned);
         self.model.settings = s;
+        self.update_indent();
         self.refresh_recent()?;
         self.model.save_settings()?;
         if theme_changed {

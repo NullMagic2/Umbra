@@ -12,12 +12,68 @@ pub struct EditResult {
     pub selection: Selection,
 }
 
+/// Infer one level from increases between nonblank lines. Counting the
+/// absolute widths would give nested blocks more weight than their parents.
+pub fn document_indent(text: &str, fallback: &IndentMode) -> IndentMode {
+    if matches!(fallback, IndentMode::Disabled) {
+        return IndentMode::Disabled;
+    }
+    let (mut tabs, mut spaces, mut previous) = (0, 0, 0usize);
+    let mut widths = [0usize; 17];
+    for line in text.lines().take(2000) {
+        let body = line.trim_start_matches([' ', '\t']);
+        if body.is_empty() {
+            continue;
+        }
+        let prefix = &line[..line.len() - body.len()];
+        if prefix.starts_with('\t') {
+            tabs += 1;
+            previous = 0;
+            continue;
+        }
+        if prefix.contains('\t') {
+            continue;
+        }
+        let depth = prefix.len();
+        if depth > 0 {
+            spaces += 1;
+            let step = depth.saturating_sub(previous);
+            if (1..widths.len()).contains(&step) {
+                widths[step] += 1;
+            }
+        }
+        previous = depth;
+    }
+    if tabs > spaces {
+        return IndentMode::Tabs;
+    }
+    if spaces > tabs {
+        // Prefer the smaller step on a tie with a deeper continuation line.
+        if let Some(width) = (1..widths.len()).rev().max_by_key(|&n| widths[n])
+            && widths[width] != 0
+        {
+            return IndentMode::Spaces(width as u8);
+        }
+    }
+    fallback.clone()
+}
+
 pub fn indent_unit(mode: &IndentMode) -> &'static str {
     const SPACES: &str = "                ";
     match mode {
         IndentMode::Disabled => "",
         IndentMode::Tabs => "\t",
         IndentMode::Spaces(n) => &SPACES[..(*n as usize).min(SPACES.len())],
+    }
+}
+
+/// Complete a partial level when the caret is still in the left margin.
+pub fn tab_insert(prefix: &str, mode: &IndentMode) -> &'static str {
+    let unit = indent_unit(mode);
+    if !unit.is_empty() && matches!(mode, IndentMode::Spaces(_)) && prefix.trim_matches(' ').is_empty() {
+        &unit[prefix.len() % unit.len()..]
+    } else {
+        unit
     }
 }
 
@@ -48,7 +104,10 @@ pub fn tab(text: &str, selection: Selection, mode: &IndentMode, unindent: bool) 
         return EditResult { text: text.to_owned(), selection };
     }
     if selection.start == selection.end && !unindent {
-        return replace_range(text, selection, unit, unit.len());
+        let before = &text[..selection.start.min(text.len())];
+        let prefix = before.rsplit('\n').next().unwrap_or_default();
+        let insert = tab_insert(prefix, mode);
+        return replace_range(text, selection, insert, insert.len());
     }
 
     let start = text[..selection.start.min(text.len())].rfind('\n').map(|i| i + 1).unwrap_or(0);
@@ -57,7 +116,7 @@ pub fn tab(text: &str, selection: Selection, mode: &IndentMode, unindent: bool) 
     let block = &text[start..block_end];
 
     let changed = block
-        .lines()
+        .split('\n')
         .map(|line| {
             if unindent {
                 if let Some(rest) = line.strip_prefix('\t') {
@@ -114,6 +173,28 @@ fn replace_range(text: &str, selection: Selection, insertion: &str, caret_advanc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_indent_beats_preferences_without_mixing_tabs_and_spaces() {
+        let python = "def page():\n\n    title = 1\n    if title:\n        return title\n";
+        let mode = document_indent(python, &IndentMode::Tabs);
+        assert_eq!(mode, IndentMode::Spaces(4));
+        let caret = Selection { start: 2, end: 2 };
+        assert_eq!(tab("  ", caret, &mode, false).text, "    ");
+        assert_eq!(smart_newline("    if x:", 9, &mode, "Python").text, "    if x:\n        ");
+        assert_eq!(document_indent("a\n  b\n    c\n  d", &IndentMode::Tabs), IndentMode::Spaces(2));
+        assert_eq!(document_indent("a\r\n\tb\r\n\t\tc", &mode), IndentMode::Tabs);
+        assert_eq!(document_indent(python, &IndentMode::Disabled), IndentMode::Disabled);
+    }
+
+    #[test]
+    fn file_indent_ignores_blank_lines_and_outlier_alignment() {
+        let code = "root\n    first\n               aligned\n\t\n    block\n        nested\n";
+        assert_eq!(document_indent(code, &IndentMode::Tabs), IndentMode::Spaces(4));
+        for text in ["", "flat\ntext\n   ", "\ttab\n    spaces"] {
+            assert_eq!(document_indent(text, &IndentMode::Spaces(3)), IndentMode::Spaces(3));
+        }
+    }
 
     #[test]
     fn newline_inherits_and_adds_block_indent() {

@@ -91,6 +91,7 @@ struct Ui {
     clipboard: tk::text_view::TextViewClipboardServices,
     page: Rc<editor::Page>,
     pages: Vec<Rc<editor::Page>>,
+    syntax: crate::syntax::SyntaxWorkerPool,
     key_editor: Rc<std::cell::RefCell<TextView>>,
     review: Button,
     surface: tk::surface::RgbaPixel,
@@ -645,6 +646,7 @@ impl Ui {
             clipboard,
             page,
             pages: Vec::new(),
+            syntax: Default::default(),
             key_editor,
             review,
 
@@ -705,23 +707,27 @@ impl Ui {
         let language = self.language.clone();
         key.connect_key_pressed(move |e| {
             let indent = indent.borrow();
-            if e.state == 0
-                && matches!(e.keyval, 0xff0d | 0xff09)
+            let mods = e.state & !(tk::accelerator::ACCEL_LOCK | tk::accelerator::ACCEL_MOD2);
+            let tab = matches!(e.keyval, 0xff09 | 0xfe20)
+                && mods & !tk::accelerator::ACCEL_SHIFT == 0;
+            if (tab || (mods == 0 && e.keyval == 0xff0d))
                 && !matches!(*indent, crate::settings::IndentMode::Disabled)
             {
                 let view = editor.borrow().clone();
-                if !view.widget().is_focus() {
+                if !view.widget().is_focus() || !view.get_editable() {
                     return false;
+                }
+                if tab {
+                    let back = e.keyval == 0xfe20 || mods & tk::accelerator::ACCEL_SHIFT != 0;
+                    if let Err(err) = editor::tab_key(&view, &indent, back) {
+                        eprintln!("Indentation failed: {err}");
+                    }
+                    return true;
                 }
                 let buf = view.get_buffer();
                 let selection = buf.get_selection_bounds();
                 if selection.selected {
                     return false;
-                }
-                if e.keyval == 0xff09 {
-                    return view
-                        .insert_at_cursor(crate::editor_logic::indent_unit(&indent))
-                        .is_ok();
                 }
                 let Ok(line) = selection.start.get_line(&buf.snapshot()) else {
                     return false;
@@ -889,6 +895,7 @@ pub fn run(model: AppModel) -> Result {
         }
         if let Err(e) = ui
             .sync()
+            .and_then(|_| if transcript { ui.refresh_syntax() } else { Ok(()) })
             .and_then(|_| ui.update_position())
             .and_then(|_| ui.update_toolbar())
         {
