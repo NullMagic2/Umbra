@@ -495,14 +495,14 @@ impl Ui {
         let aliases = self
             .models
             .iter()
-            .filter(|m| m.qwen4)
-            .map(|m| m.id.clone())
+            .filter(|m| m.info.qwen4)
+            .map(|m| (m.provider, m.info.id.clone()))
             .collect::<Vec<_>>();
         let show_effort = move |settings: &Settings| {
             let id = settings.active_model_key().unwrap_or_default();
             let _ = reasoning
                 .widget()
-                .set_visible(settings::is_qwen4(id) || aliases.iter().any(|alias| alias == id));
+                .set_visible(settings::is_qwen4(id) || aliases.iter().any(|(p, alias)| *p == settings.ai_provider && alias == id));
         };
         show_effort(&s);
         let strata = grid()?;
@@ -685,8 +685,10 @@ impl Ui {
         let restart = s.appearance != self.model.settings.appearance
             || s.ui_language != self.model.settings.ui_language;
         let changed_provider = s.ai_provider != self.model.settings.ai_provider
-            || s.active_ai_url() != self.model.settings.active_ai_url()
-            || s.active_ai_api_key() != self.model.settings.active_ai_api_key();
+            || AiProvider::ALL.iter().any(|&p| {
+                s.ai_url_for(p) != self.model.settings.ai_url_for(p)
+                    || s.ai_api_key_for(p) != self.model.settings.ai_api_key_for(p)
+            });
         if changed_provider {
             self.models.clear();
         }

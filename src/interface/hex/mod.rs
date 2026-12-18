@@ -6,6 +6,7 @@ mod editor;
 mod interaction;
 mod markdown;
 mod menu;
+mod models;
 mod panel;
 mod project_tree;
 mod selector;
@@ -124,7 +125,8 @@ struct Ui {
     model_selector: Selector,
     popup: Option<tk::menu::Menu>,
     tools: Selector,
-    models: Vec<ModelInfo>,
+    models: Vec<models::Choice>,
+    next_discovery: Option<std::time::Instant>,
     model_refresh: u64,
     cancel: Option<Arc<AtomicBool>>,
     agent_running: bool,
@@ -379,9 +381,7 @@ impl Ui {
                 let Some(model) = ui.models.get(i) else {
                     return ui.refresh_models();
                 };
-                ui.model
-                    .settings
-                    .set_active_model_key(Some(model.id.clone()));
+                model.select(&mut ui.model.settings);
                 ui.model.save_settings()?;
                 ui.update_model()
             }));
@@ -682,6 +682,7 @@ impl Ui {
             cancel: None,
             models: vec![],
             model_refresh: 0,
+            next_discovery: None,
             agent_running: false,
             commands: Default::default(),
             pending_steer: None,
@@ -911,6 +912,7 @@ pub fn run(model: AppModel) -> Result {
             }
         }
         ui.dialogs.retain(|w| !w.window().widget().is_destroyed());
+        if transcript { ui.poll_models(); }
         if ui.log.dirty && transcript {
             let buf = ui.transcript.get_buffer();
             let title = crate::i18n::tr(ui.model.settings.ui_language, "agent.thinking");

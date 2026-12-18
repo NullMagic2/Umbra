@@ -566,9 +566,13 @@ impl AgentClient {
     }
 
     pub fn list_models(&self) -> Result<Vec<ModelInfo>, AgentError> {
+        self.list_models_with_timeout(Duration::from_secs(10))
+    }
+
+    pub(crate) fn list_models_with_timeout(&self, timeout: Duration) -> Result<Vec<ModelInfo>, AgentError> {
         let response = self
             .authorized(self.client.get(self.url("/v1/models")))
-            .timeout(Duration::from_secs(10))
+            .timeout(timeout)
             .send()
             .map_err(|source| AgentError::Request {
                 provider: self.provider.label(),

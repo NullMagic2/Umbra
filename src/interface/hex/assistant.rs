@@ -289,8 +289,7 @@ impl Ui {
         }
     }
     fn selected_model(&self) -> Option<&ModelInfo> {
-        let key = self.model.settings.active_model_key()?;
-        self.models.iter().find(|m| m.id == key)
+        self.models.iter().find(|m| m.selected(&self.model.settings)).map(|m| &m.info)
     }
     fn selected_model_supports_vision(&self) -> bool {
         if let Some(m) = self.selected_model() {
@@ -465,10 +464,13 @@ impl Ui {
     pub(super) fn update_model(&self) -> Result {
         let s = &self.model.settings;
         self.provider.set_text(s.ai_provider.api_label())?;
-        let key = s.active_model_key().unwrap_or("No model loaded");
+        let key = self.models.iter().find(|m| m.selected(s)).map(|m| m.label())
+            .unwrap_or_else(|| match s.active_model_key() {
+                Some(id) => format!("{} · {id} (unavailable)", s.ai_provider.label()),
+                None => "No model loaded".into(),
+            });
         self.model_selector.set(
-            &self.models.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
-            key,
+            &self.models.iter().map(|m| m.label()).collect::<Vec<_>>(), &key,
         )?;
         self.tools.set(
             &ToolExecutionMode::ALL
@@ -545,43 +547,6 @@ impl Ui {
                         Ok(())
                     }
                 }
-            }));
-        });
-        Ok(())
-    }
-    pub(super) fn refresh_models(&mut self) -> Result {
-        self.model_refresh += 1;
-        let refresh = self.model_refresh;
-        let client = self.model.make_agent_client()?;
-        let tx = self.tx.clone();
-        self.status("Looking for models…");
-        thread::spawn(move || {
-            let models = client.list_models();
-            let _ = tx.send(Box::new(move |ui| {
-                if refresh != ui.model_refresh {
-                    return Ok(());
-                }
-                ui.models = match models {
-                    Ok(models) => agent::selectable_models(models),
-                    Err(error) => {
-                        ui.models.clear();
-                        ui.update_model()?;
-                        return Err(error.into());
-                    }
-                };
-                let saved = ui.model.settings.active_model_key();
-                let selected = agent::preferred_model(&ui.models, saved).map(|i| &ui.models[i]);
-                let id = selected.map(|m| m.id.as_str());
-                if id != saved {
-                    ui.model
-                        .settings
-                        .set_active_model_key(id.map(str::to_owned));
-                    ui.model.save_settings()?;
-                }
-                ui.update_model()?;
-
-                ui.status(agent::format_model_status(&ui.models));
-                Ok(())
             }));
         });
         Ok(())

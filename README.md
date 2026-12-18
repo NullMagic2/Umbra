@@ -94,7 +94,9 @@ build.bat
 
 ## Connecting a model
 
-Open **Tools → Preferences → General settings** and choose a provider. Umbra looks for a running server on the usual local ports and lists its models in the agent panel.
+On Linux, the agent panel checks Unsloth Studio and Strata at startup and every 20 seconds while idle. Open the model list to see each model with its provider. Choosing a model switches the provider for subsequent requests. Unloaded models are marked and can be started with **Load**. Use **Refresh** to check immediately.
+
+Configure server addresses and API keys under **Tools → Preferences → General settings**. Custom addresses and saved keys stay tied to their configured server. Choose llama.cpp in Preferences to include its models as well.
 
 | Provider | Default address | Environment variables |
 |---|---|---|
