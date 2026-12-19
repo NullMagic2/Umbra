@@ -35,46 +35,14 @@ impl Choice {
     }
 }
 
-// A HexTk popup retains its native rows after the first use. Keep the same
-// widget for selection changes, but replace it when the catalog changes.
 pub(super) struct Picker {
-    slot: WidgetBox,
-    current: std::cell::RefCell<Option<(Vec<String>, Selector)>>,
+    selector: Selector,
+    labels: std::cell::RefCell<Vec<String>>,
 }
 
 impl Picker {
-    pub fn new(parent: &WidgetBox) -> Result<Self> {
-        let slot = row();
-        add(parent, slot.clone(), true)?;
-        Ok(Self {
-            slot,
-            current: Default::default(),
-        })
-    }
-
-    fn open(&self) -> bool {
-        self.current
-            .borrow()
-            .as_ref()
-            .is_some_and(|(_, s)| s.combo.combo_box().get_popup_shown())
-    }
-
-    pub fn set(&self, mut labels: Vec<String>, key: &str, tx: &Sender) -> Result {
-        if !labels.iter().any(|l| l == key) {
-            labels.push(key.into());
-        }
-        if let Some((old, selector)) = self.current.borrow().as_ref()
-            && old == &labels
-            && selector
-                .index()
-                .ok()
-                .and_then(|i| labels.get(i))
-                .is_some_and(|l| l == key)
-        {
-            return Ok(());
-        }
-        editor::clear(&self.slot)?;
-        let selector = Selector::new(&self.slot, 80)?;
+    pub fn new(parent: &WidgetBox, tx: &Sender) -> Result<Self> {
+        let selector = Selector::new(parent, 80)?;
         // Keep long filenames in the dropdown without widening the agent pane.
         let combo = selector.combo.combo_box();
         combo
@@ -88,8 +56,6 @@ impl Picker {
         combo
             .set_popup_fixed_width(false)
             .map_err(|e| format!("Cannot size model list: {e:?}"))?;
-        selector.set(&labels, key)?;
-        selector.combo.widget().set_tooltip_text(None)?;
         let choose = tx.clone();
         selector.changed(move |i| {
             let _ = choose.send(Box::new(move |ui| {
@@ -101,8 +67,27 @@ impl Picker {
                 ui.update_model()
             }));
         });
-        self.current.replace(Some((labels, selector)));
-        self.slot.widget().show_all()?;
+        Ok(Self {
+            selector,
+            labels: Default::default(),
+        })
+    }
+
+    fn open(&self) -> bool {
+        self.selector.combo.combo_box().get_popup_shown()
+    }
+
+    pub fn set(&self, mut labels: Vec<String>, key: &str) -> Result {
+        let index = labels.iter().position(|label| label == key).unwrap_or(labels.len());
+        if index == labels.len() {
+            labels.push(key.into());
+        }
+        if *self.labels.borrow() == labels && self.selector.index().ok() == Some(index) {
+            return Ok(());
+        }
+        self.selector.set(&labels, key)?;
+        self.selector.combo.widget().set_tooltip_text(None)?;
+        self.labels.replace(labels);
         Ok(())
     }
 }

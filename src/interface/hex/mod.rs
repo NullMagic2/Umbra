@@ -378,7 +378,7 @@ impl Ui {
         let provider = label(&models, model.settings.ai_provider.api_label(), false)?;
         provider.widget().set_name(Some("provider"))?;
         provider.widget().set_size_request(CAPTION_WIDTH, 34)?;
-        let model_selector = models::Picker::new(&models)?;
+        let model_selector = models::Picker::new(&models, &tx)?;
         let buttons = WidgetBox::new(BoxOrientation::Horizontal, 3);
         buttons.widget().set_size_request(ACTIONS_WIDTH, -1)?;
         buttons.set_homogeneous(true)?;

@@ -486,7 +486,7 @@ impl Ui {
                 None => "No model loaded".into(),
             });
         self.model_selector.set(
-            self.models.iter().map(|m| m.label()).collect(), &key, &self.tx,
+            self.models.iter().map(|m| m.label()).collect(), &key,
         )?;
         let mode = s.tool_execution_mode;
         self.tools.combo.set_active(Some(mode.index()))?;
