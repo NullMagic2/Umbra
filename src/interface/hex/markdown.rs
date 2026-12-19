@@ -37,18 +37,42 @@ pub(super) fn init(view: &TextView) -> Result {
 }
 
 impl Formatting {
-    pub fn apply(&self, view: &TextView, from: usize) -> Result {
-        let buf = view.get_buffer();
+    pub fn update(
+        &self,
+        buf: &tk::text_buffer::TextBuffer,
+        displayed: &str,
+        text: &str,
+        previous: &[(Range<usize>, &'static str)],
+    ) -> Result {
+        // Streaming usually adds a suffix. A completed Markdown span can
+        // also restyle earlier text, even when the visible text is unchanged.
+        if !displayed.is_empty()
+            && let Some(tail) = text.strip_prefix(displayed)
+            && let Some(added) = self.spans.strip_prefix(previous)
+            && added.iter().all(|(range, _)| range.start >= displayed.len())
+        {
+            if !tail.is_empty() {
+                buf.insert(buf.end_iter(), tail)?;
+            }
+            for (range, style) in added {
+                buf.apply_tag_by_name(style, buf.iter_at_byte(range.start)?, buf.iter_at_byte(range.end)?)?;
+            }
+            return Ok(());
+        }
+
+        update_buffer(buf, text)?;
+        let image = buf.snapshot();
+        let mut ranges = Vec::with_capacity(self.spans.len());
         for (range, style) in &self.spans {
-            if range.end > from && range.start < range.end {
-                buf.apply_tag_by_name(
-                    style,
-                    buf.iter_at_byte(range.start.max(from))?,
-                    buf.iter_at_byte(range.end)?,
-                )?;
+            if !range.is_empty() {
+                ranges.push((
+                    buf.tag_table().lookup(style).ok_or("Missing transcript style")?,
+                    image.iter_at_byte(range.start)?.offset(),
+                    image.iter_at_byte(range.end)?.offset(),
+                ));
             }
         }
-        Ok(())
+        Ui::sync_tags(buf, ranges)
     }
 
     // Keep file references clickable even when the model omitted Markdown link syntax.
@@ -183,4 +207,22 @@ impl Formatting {
             range.end = out.len();
         }
     }
+}
+
+#[test]
+fn streamed_styles_can_change_without_replacing_text() -> Result {
+    let view = TextView::new()?;
+    init(&view)?;
+    let buf = view.get_buffer();
+    let mut format = Formatting::default();
+    format.update(&buf, "", "α", &[])?;
+    format.spans.push((3..6, "bold"));
+    format.update(&buf, "α", "α xyz", &[])?;
+    let image = buf.snapshot();
+    assert_eq!(image.tag_intervals().len(), 1);
+    let previous = std::mem::take(&mut format.spans);
+    format.update(&buf, "α xyz", "α xyz", &previous)?;
+    assert_eq!(image.text_generation(), buf.snapshot().text_generation());
+    assert!(buf.snapshot().tag_intervals().is_empty());
+    Ok(())
 }

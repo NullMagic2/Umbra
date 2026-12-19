@@ -107,6 +107,27 @@ impl Picker {
     }
 }
 
+#[derive(Debug)]
+enum Issue {
+    Access(AiProvider),
+    Other(String),
+}
+
+impl Issue {
+    fn message(&self) -> String {
+        match self {
+            Self::Access(AiProvider::UnslothStudio) => {
+                "Studio detected. Check Keyless API access in Studio or the key in Preferences."
+                    .into()
+            }
+            Self::Access(provider) => {
+                format!("Check the {} API key in Preferences.", provider.label())
+            }
+            Self::Other(message) => message.clone(),
+        }
+    }
+}
+
 struct Server {
     provider: AiProvider,
     urls: Vec<String>,
@@ -148,14 +169,14 @@ impl Server {
             .collect()
     }
 
-    fn catalog(self) -> (Vec<Choice>, Option<String>) {
+    fn catalog(self) -> (Vec<Choice>, Option<Issue>) {
         self.catalog_with(local::find)
     }
 
     fn catalog_with(
         self,
         scan: impl FnOnce(AiProvider, &str) -> Vec<Choice>,
-    ) -> (Vec<Choice>, Option<String>) {
+    ) -> (Vec<Choice>, Option<Issue>) {
         let mut available = Vec::new();
         let mut failure = None;
         let mut responding = None;
@@ -186,12 +207,8 @@ impl Server {
                     agent::AgentError::AuthenticationRequired { .. }
                     | agent::AgentError::AuthenticationFailed { .. },
                 ) => {
-                    let message = format!(
-                        "Check the {} API key in Preferences to see live models.",
-                        self.provider.label()
-                    );
                     return if available.is_empty() {
-                        (scan(self.provider, url), Some(message))
+                        (scan(self.provider, url), Some(Issue::Access(self.provider)))
                     } else {
                         (available, None)
                     };
@@ -210,7 +227,7 @@ impl Server {
             .or_else(|| self.urls.first())
             .map_or_else(Vec::new, |url| scan(self.provider, url));
         let error = if responding.is_none() && disk.is_empty() {
-            failure
+            failure.map(Issue::Other)
         } else {
             None
         };
@@ -218,7 +235,7 @@ impl Server {
     }
 }
 
-fn discover(servers: Vec<Server>) -> (Vec<Choice>, Vec<String>) {
+fn discover(servers: Vec<Server>) -> (Vec<Choice>, Vec<Issue>) {
     let mut choices = Vec::new();
     let mut errors = Vec::new();
     thread::scope(|scope| {
@@ -232,7 +249,7 @@ fn discover(servers: Vec<Server>) -> (Vec<Choice>, Vec<String>) {
                     choices.extend(rows);
                     errors.extend(error);
                 }
-                Err(_) => errors.push("Model discovery stopped unexpectedly".into()),
+                Err(_) => errors.push(Issue::Other("Model discovery stopped unexpectedly".into())),
             }
         }
     });
@@ -317,7 +334,11 @@ impl Ui {
                     ui.model.save_settings()?;
                     changed = true;
                 }
-                if changed || rows != ui.models {
+                let blocked = errors
+                    .iter()
+                    .any(|issue| matches!(issue, Issue::Access(AiProvider::UnslothStudio)));
+                if changed || rows != ui.models || blocked != ui.studio_blocked {
+                    ui.studio_blocked = blocked;
                     ui.models = rows;
                     ui.update_model()?;
                 }
@@ -330,7 +351,7 @@ impl Ui {
                     );
                     for error in errors {
                         status.push_str(" · ");
-                        status.push_str(&error);
+                        status.push_str(&error.message());
                     }
                     ui.status(status);
                 }
@@ -365,6 +386,78 @@ mod tests {
             write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",data.len()).unwrap();
         });
         (url, task)
+    }
+
+    #[test]
+    fn studio_rejection_is_distinct_from_an_offline_server() {
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", socket.local_addr().unwrap());
+        let task = thread::spawn(move || {
+            let (mut stream, _) = socket.accept().unwrap();
+            let _ = BufReader::new(&stream)
+                .lines()
+                .map_while(|l| l.ok())
+                .take_while(|line| !line.is_empty())
+                .count();
+            write!(
+                stream,
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"
+            )
+            .unwrap();
+        });
+        let provider = AiProvider::UnslothStudio;
+        let server = Server {
+            provider,
+            urls: vec![url.clone()],
+            key: String::new(),
+        };
+        let (rows, issue) = server.catalog_with(|p, endpoint| {
+            assert_eq!(p, provider);
+            assert_eq!(endpoint, url);
+            vec![]
+        });
+        task.join().unwrap();
+        assert!(rows.is_empty());
+        assert!(matches!(
+            issue,
+            Some(Issue::Access(AiProvider::UnslothStudio))
+        ));
+    }
+
+    #[test]
+    fn studio_uses_resident_models_when_catalog_scan_times_out() {
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", socket.local_addr().unwrap());
+        let task = thread::spawn(move || {
+            // Keep the full catalog request open until the second request arrives.
+            let (catalog, _) = socket.accept().unwrap();
+            let mut first = String::new();
+            BufReader::new(&catalog).read_line(&mut first).unwrap();
+            assert_eq!(first.trim(), "GET /v1/models HTTP/1.1");
+            let (mut stream, _) = socket.accept().unwrap();
+            let headers: Vec<_> = BufReader::new(&stream)
+                .lines()
+                .map(|s| s.unwrap())
+                .take_while(|line| !line.is_empty())
+                .collect();
+            assert_eq!(headers[0], "GET /api/inference/loaded-models HTTP/1.1");
+            assert!(
+                headers
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case("Authorization: Bearer test"))
+            );
+            let data = r#"{"object":"list","data":[{"id":"org/model","loaded":true}]}"#;
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{data}",data.len()).unwrap();
+        });
+        let client =
+            agent::AgentClient::new(AiProvider::UnslothStudio, url, Some("test".into()), 0.)
+                .unwrap();
+        let models = client
+            .list_models_with_timeout(Duration::from_millis(250))
+            .unwrap();
+        task.join().unwrap();
+        assert!(models[0].loaded);
+        assert_eq!(models[0].id, "org/model");
     }
 
     #[test]

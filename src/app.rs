@@ -549,8 +549,7 @@ impl AppModel {
         if let Err(e) = self.graph.index_source_if_changed(path, &text) {
             return json!({"ok": false, "status": "parse_failed", "error": e.to_string(), "path": path});
         }
-        let graph = self.graph.snapshot();
-        let Some(module) = graph.module_name_for_path(path) else {
+        let Some((module, tree)) = self.graph.indexed_tree(path) else {
             return json!({"ok": false, "error": "File was not indexed.", "path": path});
         };
         fn collect(nodes: &[crate::codegraph_service::TreeSymbol], result: &mut Vec<serde_json::Value>) {
@@ -562,11 +561,11 @@ impl AppModel {
             }
         }
         let mut symbols = Vec::new();
-        if let Some(tree) = graph.module_tree_for_path(path) { collect(&tree.symbols, &mut symbols); }
+        collect(&tree.symbols, &mut symbols);
         json!({"ok": true, "status": "codegraph_outline", "path": path, "module": module, "symbols": symbols,
             "symbols_truncated": symbols.len() >= 100,
             "summary": format!("CodeGraph outline: {}", path.display()),
-            "hint": "Use codegraph_symbol_source with module and a symbol_id from the outline to fetch only the required code; use dependencies for relationships. Explicit read_file start_line/end_line ranges remain available."})
+            "hint": "Use codegraph_symbol_source with module and a symbol_id from the outline to fetch only the required code; use dependencies for relationships."})
     }
 
     /// Refresh requested modules so post-edit queries do not serve the request's old snapshot.
@@ -857,7 +856,11 @@ impl AppModel {
         if count == 0 {
             return Ok(0);
         }
-        let next = regex.replace_all(&text, replacement).into_owned();
+        let next = if options.regex {
+            regex.replace_all(&text, replacement)
+        } else {
+            regex.replace_all(&text, regex::NoExpand(replacement))
+        }.into_owned();
         self.sync_active_text(next)?;
         Ok(count)
     }
@@ -1035,6 +1038,21 @@ mod tests {
             validation_findings: Vec::new(),
             validation_generation: 0,
         }
+    }
+
+    #[test]
+    fn codegraph_resolves_aliases_to_the_unsaved_document() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wiki.py");
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        fs::write(&path, "def old(): pass\n").unwrap();
+        let mut m = model();
+        m.open_document(&path).unwrap();
+        m.sync_active_text("def get_wiki_pages():\n    return 'unsaved'\n".into()).unwrap();
+        let outline = m.agent_open_code_file(&dir.path().join("sub/../wiki.py"));
+        assert_eq!(outline["symbols"][0]["name"], "get_wiki_pages");
+        let args = json!({"module": outline["module"], "symbol_id": outline["symbols"][0]["id"]});
+        assert!(m.agent_codegraph_query("codegraph_symbol_source", &args).contains("unsaved"));
     }
 
     #[test]
@@ -1287,6 +1305,15 @@ mod tests {
         let names = snap.module_names();
         assert_eq!(names.len(), 1);
         assert_eq!(snap.module_path(&names[0]), Some(second.as_path()));
+    }
+
+    #[test]
+    fn literal_replacement_preserves_dollars_and_word_boundaries() {
+        let mut m = model();
+        m.sync_active_text("α café CAFÉ caféine".into()).unwrap();
+        let options = FindOptions { case_sensitive: false, regex: false, whole_word: true };
+        assert_eq!(m.replace_all("café", "$1 $$", options).unwrap(), 2);
+        assert_eq!(m.active_document().unwrap().text, "α $1 $$ $1 $$ caféine");
     }
 
     #[test]

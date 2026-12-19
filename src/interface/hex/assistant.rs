@@ -461,12 +461,28 @@ impl Ui {
             self.path_dialog("Attach image")
         }
     }
+    fn studio_access_denied(&self) -> bool {
+        self.studio_blocked
+            && self.model.settings.ai_provider == crate::settings::AiProvider::UnslothStudio
+    }
+
+    fn model_setup(&mut self) -> Result {
+        if self.studio_access_denied() {
+            self.studio_help()
+        } else {
+            self.settings()
+        }
+    }
+
     pub(super) fn update_model(&self) -> Result {
         let s = &self.model.settings;
         self.provider.set_text(s.ai_provider.api_label())?;
+        let blocked = self.studio_access_denied();
+        self.studio_access.widget().set_visible(blocked)?;
         let key = self.models.iter().find(|m| m.selected(s)).map(|m| m.label())
             .unwrap_or_else(|| match s.active_model_key() {
                 Some(id) => format!("{} · {id} (unavailable)", s.ai_provider.label()),
+                None if blocked => "Access denied".into(),
                 None => "No model loaded".into(),
             });
         self.model_selector.set(
@@ -625,7 +641,7 @@ impl Ui {
             raw_prompt
         };
         if self.model.settings.active_model_key().is_none() {
-            return self.settings();
+            return self.model_setup();
         }
         if self.cancel.is_some() && !self.agent_running {
             return Err("Wait for the selection action to finish or cancel it first.".into());
@@ -681,7 +697,7 @@ impl Ui {
                 &mut history,
                 &prompt,
                 &images,
-                mode,
+                agent::TurnTools::Chat(mode),
                 &cancel,
                 &queue,
                 |event| {
@@ -869,11 +885,7 @@ impl Ui {
         if save && !doc.dirty {
             self.mark_history_saved(i);
         }
-        if i == self.model.active_index() {
-            self.load_tab()?;
-        } else {
-            self.refresh_tabs()?;
-        }
+        self.refresh_edit(i)?;
         Ok(out)
     }
     fn execute(&mut self, req: Request) -> Result<ToolOutput> {
@@ -952,7 +964,7 @@ impl Ui {
                         .record(doc);
                     self.model
                         .update_text_at(self.model.active_index(), text, true)?;
-                    self.load_tab()?;
+                    self.refresh_edit(self.model.active_index())?;
                 }
                 json!({"ok":true,"saved":false})
             }
@@ -1073,32 +1085,44 @@ impl Ui {
             return Ok(());
         }
         let Some(model) = self.model.settings.active_model_key().map(str::to_owned) else {
-            return self.settings();
+            return self.model_setup();
         };
         self.sync()?;
         let doc = self.model.active_document().unwrap();
         let id = doc.id;
         let buf = self.page.editor.get_buffer();
         let range = buf.get_selection_bounds();
-        if matches!(action, Edit(_))
-            && range.end.offset() - range.start.offset() > agent::MAX_SELECTION_CHARS
-        {
+        let (first, last) = if range.selected || matches!(action, Autocomplete) {
+            (range.start, range.end)
+        } else {
+            let Some(line) = self.page.toolbar.borrow().hovered_line() else {
+                return Ok(());
+            };
+            if line >= buf.line_count() {
+                return Err("The hovered line has changed. Hover again.".into());
+            }
+            let first = buf.iter_at_line(line);
+            let image = buf.snapshot();
+            if first.ends_line(&image)? {
+                return Err("Hover over code or select text first.".into());
+            }
+            (first, image.forward_to_line_end(first)?)
+        };
+        if matches!(action, Edit(_)) && last.offset() - first.offset() > agent::MAX_SELECTION_CHARS {
             return Err(format!(
                 "Select up to {} characters for a focused edit.",
                 agent::MAX_SELECTION_CHARS
             )
             .into());
         }
-        let start = buf.get_text(buf.start_iter(), range.start, true)?.len();
-        let context = self.agent_context();
-        let selected = context.selected_text.as_deref().unwrap_or_default();
-        if selected.is_empty() && !matches!(action, Autocomplete) {
-            return Ok(());
-        }
+        let start = buf.get_text(buf.start_iter(), first, true)?.len();
+        let selected = buf.get_text(first, last, true)?;
         let end = start + selected.len();
-        if doc.text.get(start..end) != Some(selected) {
+        if doc.text.get(start..end) != Some(selected.as_str()) {
             return Err("Selection changed. Please select the code again.".into());
         }
+        let context = self.model.build_agent_context(Some(selected), None);
+        self.page.toolbar.borrow().hide()?;
         self.model.refresh_graph_buffers();
         let graph = self.model.graph_snapshot();
         let mut client = self.model.make_agent_client()?;
@@ -1136,6 +1160,7 @@ impl Ui {
                         None,
                         &cancel,
                         emit,
+                        |req| request(&tx, &cancel, move |ui, reply| ui.bridge(req, reply)),
                     )
                     .map(|p| (p.explanation, p.replacement)),
                 Autocomplete => client
@@ -1218,7 +1243,8 @@ impl Ui {
                         .record(doc);
                     ui.model
                         .update_text_at(ui.model.active_index(), next, true)?;
-                    ui.load_tab()?;
+                    ui.refresh_edit(ui.model.active_index())?;
+                    ui.window.set_focus(Some(&OwnedWidget::new(ui.page.editor.clone())))?;
                     let buf = ui.page.editor.get_buffer();
                     let at = buf.iter_at_byte(start + replacement.len())?;
                     buf.place_cursor(at)?;

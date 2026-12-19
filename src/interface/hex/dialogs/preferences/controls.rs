@@ -157,6 +157,7 @@ impl Prompt {
         let input = if let Some(value) = initial {
             let entry = Entry::new(value)?;
             entry.set_clipboard_services(Some(self.clipboard.clone()))?;
+            picker::entry_menu(&entry, &parent)?;
             let frame = row();
             frame.widget().set_size_request(-1, 34)?;
             panel::frame(&frame.widget(), panel::Frame::Button)?;
@@ -226,7 +227,7 @@ impl Prompt {
 
 impl Ui {
     pub(super) fn pref_text(&self, parent: &WidgetBox, text: &str) -> Result<TextView> {
-        let v = text_view(&self.clipboard, false, true)?;
+        let v = self.dialog_text(false, true)?;
         v.widget().set_name(Some("prefText"))?;
         v.set_left_margin(0)?;
         v.set_top_margin(1)?;

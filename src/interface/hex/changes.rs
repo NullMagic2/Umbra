@@ -37,7 +37,7 @@ impl TextViewClass for Tints {
     }
 
     fn scrolls_with_text(&self) -> bool {
-        self.changes.borrow().is_empty()
+        true
     }
 
     fn draw_layer(
@@ -65,46 +65,51 @@ impl TextViewClass for Tints {
             return Ok(());
         }
         let rect = view.get_visible_rect()?;
-        let width = layout.width.max(f64::from(rect.x) + f64::from(rect.width));
-        let mut paint = |i: usize, green: bool| {
-            // The source and diff views are unwrapped. An EOF deletion can be
-            // just beyond the final display line in a file without a newline.
-            let Some(line) = layout.lines.get(i).or_else(|| layout.lines.last()) else {
-                return Ok(());
+        // Pixel-aligned bands stay on the GPU even in very wide editors.
+        let left = f64::from(rect.x);
+        let right = left + f64::from(rect.width);
+        for i in visible_rows(layout, rect.y, rect.height) {
+            let line = &layout.lines[i];
+            let (added, removed, eof) = row_marks(&marks, i, layout.lines.len());
+            let top = line.y.round();
+            let bottom = (line.y + line.height).round();
+            let mut paint = |y, end, color| {
+                fills.push(band(left, y, right, end, color)
+                    .map_err(|e| TextViewError::Source(e.to_string()))?);
+                Ok::<_, TextViewError>(())
             };
-            let mut top = line.y;
-            let mut bottom = top + line.height;
-            if bottom < f64::from(rect.y) || top > f64::from(rect.y) + f64::from(rect.height) {
-                return Ok(());
+            if added {
+                let alpha = if self.preview { 0.18 } else { 0.09 };
+                paint(top, bottom, GdkRgba::new(0.15, 0.65, 0.35, alpha))?;
             }
-            let color = if green {
-                GdkRgba::new(0.15, 0.65, 0.35, if self.preview { 0.18 } else { 0.09 })
-            } else if self.preview {
-                GdkRgba::new(0.95, 0.27, 0.30, 0.15)
-            } else {
-                if i >= layout.lines.len() {
-                    top = bottom - 3.;
+            let red = GdkRgba::new(0.95, 0.30, 0.32, 0.27);
+            if removed {
+                if self.preview {
+                    paint(top, bottom, GdkRgba::new(0.95, 0.27, 0.30, 0.15))?;
                 } else {
-                    bottom = top + 3.;
+                    paint(top, top + 3., red)?;
                 }
-                GdkRgba::new(0.95, 0.30, 0.32, 0.27)
-            };
-            fills.push(
-                band(0., top, width, bottom, color)
-                    .map_err(|e| TextViewError::Source(e.to_string()))?,
-            );
-            Ok::<_, TextViewError>(())
-        };
-        for &i in &marks.added {
-            paint(i, true)?;
-        }
-        for &i in marks.removed.keys() {
-            if self.preview || !marks.added.contains(&i) {
-                paint(i, false)?;
+            }
+            if eof {
+                paint(bottom - 3., bottom, red)?;
             }
         }
         Ok(())
     }
+}
+
+fn visible_rows(layout: &TextViewStyledLayout, y: i32, height: i32) -> std::ops::Range<usize> {
+    let first = layout.lines.partition_point(|line| line.y + line.height <= f64::from(y));
+    let end = layout.lines.partition_point(|line| line.y < f64::from(y + height));
+    first..end
+}
+
+fn row_marks(marks: &ModelChanges, i: usize, count: usize) -> (bool, bool, bool) {
+    let added = marks.added.contains(&i);
+    let removed = !added && marks.removed.contains_key(&i);
+    // Deleting the final line can leave a gap just beyond the last row.
+    let eof = i + 1 == count && marks.removed.contains_key(&count);
+    (added, removed, eof)
 }
 
 impl Ui {
@@ -116,8 +121,23 @@ impl Ui {
         if Arc::ptr_eq(&self.page.tints.changes.borrow(), &doc.model_changes) {
             return Ok(());
         }
-        self.page.tints.changes.replace(doc.model_changes.clone());
-        self.page.editor.widget().queue_draw()?;
+        let old = self.page.tints.changes.replace(doc.model_changes.clone());
+        let view = &self.page.editor;
+        let rect = view.get_visible_rect()?;
+        if rect.width <= 0 || rect.height <= 0 {
+            return Ok(());
+        }
+        let layout = view.styled_layout(f64::from(rect.width))?;
+        let count = layout.lines.len();
+        for i in visible_rows(&layout, rect.y, rect.height) {
+            if row_marks(&old, i, count) != row_marks(&doc.model_changes, i, count) {
+                let line = &layout.lines[i];
+                let y = line.y - f64::from(rect.y);
+                let top = y.floor() as i32;
+                let bottom = (y + line.height).ceil() as i32;
+                view.widget().queue_draw_area(0, top, rect.width, bottom - top)?;
+            }
+        }
         Ok(())
     }
 
@@ -145,6 +165,8 @@ impl Ui {
             preview: true,
         });
         let view = configure_view(tints, &self.clipboard, true, false)?;
+        interaction::selection(&view, None)?;
+        menu::text_menu(&self.runtime, &view, None, None)?;
         view.get_buffer().set_text(text)?;
         view.set_cursor_visible(false)?;
         Ok(view)

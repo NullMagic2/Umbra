@@ -3,64 +3,81 @@ use tk::gdk_window::GdkGravity;
 use tk::menu::{CheckMenuItem, Menu, MenuEnvironment, MenuItem, SeparatorMenuItem};
 use tk::text_view::TextViewAction;
 
-pub(super) fn text_menus(
+pub(super) fn history_items(menu: &Menu, action: field_history::Action) -> Result {
+    for (label, redo) in [("Undo", false), ("Redo", true)] {
+        let item = MenuItem::new_with_label(label)?;
+        let run = action.clone();
+        item.connect_activate(move |_| {
+            if let Err(e) = run(redo) {
+                eprintln!("Undo/redo failed: {e}");
+            }
+        });
+        menu.shell().append(&item)?;
+    }
+    menu.shell().append(&SeparatorMenuItem::new()?.menu_item())?;
+    Ok(())
+}
+
+pub(super) fn text_menu(
     runtime: &ApplicationRuntime,
-    views: &[&TextView],
-    prompt: &TextView,
+    view: &TextView,
+    history: Option<field_history::Action>,
+    prompt: Option<&TextView>,
 ) -> Result {
     use TextViewAction::{CopyClipboard, CutClipboard, PasteClipboard, SelectAll};
     let env = MenuEnvironment::default();
     env.set_window_environment(&runtime.window_environment());
-    for &view in views {
-        let menu = Menu::new(&env)?;
-        menu.attach_to_widget(&view.widget(), None)?;
-        let item = |label: &str, target: &TextView, action| -> Result<MenuItem> {
-            let entry = MenuItem::new_with_label(label)?;
-            let weak = target.downgrade();
-            entry.connect_activate(move |_| {
-                if let Some(target) = weak.upgrade() {
-                    let _ = target.widget().grab_focus();
-                    let _ = target.emit_action(action, action == SelectAll);
-                }
-            });
-            menu.shell().append(&entry)?;
-            Ok(entry)
-        };
-        let cut = if view.get_editable() {
-            Some(item("Cut", view, CutClipboard)?)
-        } else {
-            None
-        };
-        let copy = item("Copy", view, CopyClipboard)?;
-        if view.get_editable() {
-            item("Paste", view, PasteClipboard)?;
-        } else {
-            item("Paste into prompt", prompt, PasteClipboard)?;
-        }
-        menu.shell()
-            .append(&SeparatorMenuItem::new()?.menu_item())?;
-        item("Select all", view, SelectAll)?;
-        menu.widget().show_all()?;
-        let weak = view.downgrade();
-        view.widget().connect_specific_event(
-            tk::widget::WidgetEventKind::ButtonPress,
-            move |event| {
-                if !event.event.triggers_context_menu() {
-                    return false;
-                }
-                let Some(view) = weak.upgrade() else {
-                    return false;
-                };
-                let _ = view.widget().grab_focus();
-                let selected = view.get_buffer().get_selection_bounds().selected;
-                let _ = copy.widget().set_sensitive(selected);
-                if let Some(cut) = &cut {
-                    let _ = cut.widget().set_sensitive(selected);
-                }
-                menu.popup_at_pointer(Some(&event.event)).is_ok()
-            },
-        )?;
+    let menu = Menu::new(&env)?;
+    menu.attach_to_widget(&view.widget(), None)?;
+    if let Some(action) = history {
+        history_items(&menu, action)?;
     }
+    let item = |label: &str, target: &TextView, action| -> Result<MenuItem> {
+        let entry = MenuItem::new_with_label(label)?;
+        let weak = target.downgrade();
+        entry.connect_activate(move |_| {
+            if let Some(target) = weak.upgrade() {
+                let _ = target.widget().grab_focus();
+                let _ = target.emit_action(action, action == SelectAll);
+            }
+        });
+        menu.shell().append(&entry)?;
+        Ok(entry)
+    };
+    let cut = if view.get_editable() {
+        Some(item("Cut", view, CutClipboard)?)
+    } else {
+        None
+    };
+    let copy = item("Copy", view, CopyClipboard)?;
+    if view.get_editable() {
+        item("Paste", view, PasteClipboard)?;
+    } else if let Some(prompt) = prompt {
+        item("Paste into prompt", prompt, PasteClipboard)?;
+    }
+    menu.shell()
+        .append(&SeparatorMenuItem::new()?.menu_item())?;
+    item("Select all", view, SelectAll)?;
+    menu.widget().show_all()?;
+    let weak = view.downgrade();
+    view.widget().connect_specific_event(
+        tk::widget::WidgetEventKind::ButtonPress,
+        move |event| {
+            if !event.event.triggers_context_menu() {
+                return false;
+            }
+            let Some(view) = weak.upgrade() else {
+                return false;
+            };
+            let _ = view.widget().grab_focus();
+            let selected = view.get_buffer().get_selection_bounds().selected;
+            let _ = copy.widget().set_sensitive(selected);
+            if let Some(cut) = &cut {
+                let _ = cut.widget().set_sensitive(selected);
+            }
+            menu.popup_at_pointer(Some(&event.event)).is_ok()
+        },
+    )?;
     Ok(())
 }
 
@@ -149,12 +166,14 @@ impl Ui {
             for item in menu.shell().items() {
                 menu.shell().remove(&item)?;
             }
-            for path in paths
+            for (index, path) in paths
                 .iter()
                 .filter(|p| if folder { p.is_dir() } else { p.is_file() })
                 .take(s.max_recent_files)
+                .enumerate()
             {
-                let item = MenuItem::new_with_label(&path.display().to_string())?;
+                let label = format!("{}  {}", index + 1, path.display());
+                let item = MenuItem::new_with_label(&label)?;
                 let tx = self.tx.clone();
                 let path = path.clone();
                 item.connect_activate(move |_| {
@@ -250,7 +269,7 @@ pub(super) fn bar(
         .get_submenu()
         .ok_or("Missing File menu")?;
     let recent = |key, index| -> Result<Menu> {
-        let item = MenuItem::new_with_label(&title(key))?;
+        let item = MenuItem::new_with_label(&format!("{}  ▸", title(key)))?;
         let menu = Menu::new(&env)?;
         item.set_submenu(Some(&menu))?;
         file.shell().insert(&item, index)?;

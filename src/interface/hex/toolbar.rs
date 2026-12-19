@@ -51,25 +51,85 @@ fn line_at(view: &TextView, x: i32, y: i32) -> Result<usize> {
     Ok(iter.get_line(&view.get_buffer().snapshot())?)
 }
 
-// Observe presses before child widgets consume them, including widgets that
-// don't take keyboard focus. Never claim a gesture from the editor or panes.
-struct ToolbarClicks(Sender);
+// A Wayland overlay can be painted over the editor while the underlying
+// TextView still receives the press. Claim only clicks on the visible panel,
+// before a text gesture can collapse the selection.
+struct ToolbarClicks {
+    page: Rc<std::cell::RefCell<Rc<editor::Page>>>,
+}
+
 impl EventControllerClass for ToolbarClicks {
     fn handle_event(
         &self,
         controller: &EventController,
         event: &GdkEvent,
     ) -> std::result::Result<bool, ControllerError> {
-        if matches!(
-            event.get_event_type(),
-            GdkEventType::ButtonPress | GdkEventType::TouchBegin
-        ) && let Ok(p) = controller.event_point(event)
-        {
-            let _ = self
-                .0
-                .send(Box::new(move |ui| ui.toolbar_press(p.x as i32, p.y as i32)));
+        use GdkEventType::*;
+        let press = match event.get_event_type() {
+            ButtonPress | TouchBegin => true,
+            ButtonRelease | TouchEnd => false,
+            TouchCancel => {
+                self.reset(controller)?;
+                return Ok(false);
+            }
+            _ => return Ok(false),
+        };
+        let page = self.page.borrow().clone();
+        let bar = page.toolbar.borrow();
+        let hover = bar.hover.get();
+        if hover == Hover::Idle || (!press && bar.pressed.get().is_none()) {
+            return Ok(false);
+        }
+        let window = controller.get_widget().ok_or(ControllerError::Expired)?;
+        let p = controller.event_point(event)?;
+        let local = |widget: &tk::widget::WidgetState| {
+            window
+                .translate_coordinates(widget, p.x as i32, p.y as i32)
+                .ok()
+                .flatten()
+                .filter(|&(x, y)| {
+                    (0..widget.allocated_width()).contains(&x)
+                        && (0..widget.allocated_height()).contains(&y)
+                })
+        };
+        if !press {
+            if event.get_button().unwrap_or(1) != 1 {
+                return Ok(false);
+            }
+            let Some(index) = bar.pressed.take() else {
+                return Ok(false);
+            };
+            let button = bar.buttons.get(index).unwrap_or(&bar.close);
+            if local(&button.widget()).is_some() && button.widget().is_sensitive() {
+                button.activate()?;
+            }
+            return Ok(true);
+        }
+        bar.pressed.set(None);
+        if bar.bar.widget().is_visible() && local(&bar.bar.widget()).is_some() {
+            if event.get_button().unwrap_or(1) == 1 {
+                let index = bar
+                    .buttons
+                    .iter()
+                    .chain([&bar.close])
+                    .position(|button| local(&button.widget()).is_some());
+                bar.pressed.set(index);
+            }
+            return Ok(true);
+        }
+        let view = &page.editor;
+        let clicked = local(&view.widget()).and_then(|(x, y)| line_at(view, x, y).ok());
+        if !hover.keep_on_click(clicked) {
+            let _ = bar.hide();
         }
         Ok(false)
+    }
+
+    fn reset(&self, _: &EventController) -> std::result::Result<(), ControllerError> {
+        if let Ok(bar) = self.page.borrow().toolbar.try_borrow() {
+            bar.pressed.set(None);
+        }
+        Ok(())
     }
 }
 
@@ -91,14 +151,15 @@ const ACTIONS: [(&str, Action); 6] = [
 
 pub(super) struct SelectionActions {
     overlay: tk::overlay::Overlay,
-    bar: tk::tool_item::Toolbar,
-    buttons: Vec<tk::tool_item::ToolButton>,
+    bar: WidgetBox,
+    buttons: Vec<Button>,
     hover: Rc<Cell<Hover>>,
-    anchor: Rc<Cell<(i32, i32, i32)>>,
+    anchor: Rc<Cell<(i32, i32)>>,
     busy: bool,
     selection: (usize, usize),
     scroll: (f64, f64),
-    close: tk::tool_item::ToolButton,
+    close: Button,
+    pressed: Cell<Option<usize>>,
     _motion: tk::event_controller::EventControllerMotion,
 }
 
@@ -108,36 +169,27 @@ impl SelectionActions {
         let scroll = scrolled(editor.clone())?;
         scroll.widget().show()?;
         overlay.add(&OwnedWidget::new(scroll))?;
-        use tk::tool_item::{ToolButton, ToolEnvironment, Toolbar, ToolbarStyle};
-        let env = ToolEnvironment::default();
-        let bar = Toolbar::new(&env);
-        bar.set_style(ToolbarStyle::Text)?;
-        bar.set_show_arrow(false)?;
+        let bar = WidgetBox::new(BoxOrientation::Horizontal, 0);
         bar.widget().set_name(Some("selectionBar"))?;
+        background(&bar, tk::surface::RgbaPixel::new(48, 54, 65, 255))?;
         let mut buttons = Vec::new();
         for (key, choice) in ACTIONS {
-            let b = ToolButton::new(&env, None, Some(crate::i18n::tr(Default::default(), key)))?;
-            b.button().set_focus_on_click(false)?;
-            let tx = tx.clone();
-            b.connect_clicked(move |_| {
-                let _ = tx.send(Box::new(move |ui| ui.focused(choice)));
-            });
-            bar.insert(&b.item(), -1)?;
+            let b = action(
+                &bar,
+                crate::i18n::tr(Default::default(), key),
+                tx,
+                move |ui| ui.focused(choice),
+            )?;
+            b.set_focus_on_click(false)?;
             buttons.push(b);
         }
-        let close = ToolButton::new(&env, None, Some("×"))?;
-        close.button().set_focus_on_click(false)?;
-        close.item().set_homogeneous(false)?;
-        let dismiss = tx.clone();
-        close.connect_clicked(move |_| {
-            let _ = dismiss.send(Box::new(|ui| ui.page.toolbar.borrow().hide()));
-        });
-        bar.insert(&close.item(), -1)?;
+        let close = action(&bar, "×", tx, |ui| ui.page.toolbar.borrow().hide())?;
+        close.set_focus_on_click(false)?;
         bar.widget().show_all()?;
         bar.widget().hide()?;
         bar.widget().set_no_show_all(true)?;
         overlay.add_overlay(&OwnedWidget::new(bar.clone()))?;
-        let anchor = Rc::new(Cell::new((0, 0, 0)));
+        let anchor = Rc::new(Cell::new((0, 0)));
         let point = anchor.clone();
 
         overlay.connect_get_child_position(move |q| {
@@ -148,25 +200,15 @@ impl SelectionActions {
                 return Ok(None);
             };
             let area = q.bounds;
-            let (x, top, bottom) = point.get();
-            let offset = |pos: i32, limit: u32, size: i32| {
-                let max = (limit as i32 - size).max(0);
-                (if pos + 14 <= max {
-                    pos + 14
-                } else {
-                    pos - 14 - size
-                })
-                .clamp(0, max) as i64
-            };
-            let px = offset(x, area.width(), size.width);
-            let py = if bottom + 14 + size.height <= area.height() as i32 {
-                i64::from(bottom + 14)
-            } else {
-                i64::from((top - 14 - size.height).max(0))
-            };
+            let (x, y) = point.get();
+            let (px, py) = panel_position(
+                (x, y),
+                (area.width() as i32, area.height() as i32),
+                (size.width, size.height),
+            );
             let pw = area.width().min(size.width as u32);
             let ph = area.height().min(size.height as u32);
-            Ok(tk::geometry::PixelRect::new(px, py, pw, ph).ok())
+            Ok(tk::geometry::PixelRect::new(px.into(), py.into(), pw, ph).ok())
         });
         add(parent, overlay.clone(), true)?;
         let hover = Rc::new(Cell::new(Hover::Idle));
@@ -196,11 +238,13 @@ impl SelectionActions {
             selection: (0, 0),
             scroll: (0., 0.),
             close,
+            pressed: Cell::new(None),
             _motion: motion,
         })
     }
 
     pub(super) fn hide(&self) -> Result {
+        self.pressed.set(None);
         self.hover.set(Hover::Idle);
         if self.bar.widget().is_visible() {
             self.bar.widget().hide()?;
@@ -210,73 +254,38 @@ impl SelectionActions {
         Ok(())
     }
 
-    fn selection_anchor(
-        view: &TextView,
-        buf: &tk::text_buffer::TextBuffer,
-        sel: tk::text_buffer::TextBufferSelectionBounds,
-        range: (usize, usize),
-    ) -> Result<(i32, i32, i32)> {
-        // Prefer the space below the entire block, also for reverse drags.
-        let position = |iter| {
-            let r = view.get_iter_location(iter)?;
-            view.buffer_to_window_coords(
-                tk::text_view::TextViewWindowType::Widget,
-                r.x,
-                r.y + r.height / 2,
-            )
-        };
-        let (first, top) = position(sel.start)?;
-        let (last, bottom) = position(sel.end)?;
-        let x = if buf.cursor_position() == range.0 {
-            first
-        } else {
-            last
-        };
-        Ok((x, top, bottom))
+    pub(super) fn hovered_line(&self) -> Option<usize> {
+        match self.hover.get() {
+            Hover::Open { line } => Some(line),
+            _ => None,
+        }
     }
+}
+
+fn panel_position(
+    (x, y): (i32, i32),
+    (width, height): (i32, i32),
+    (w, h): (i32, i32),
+) -> (i32, i32) {
+    let left = (x - w / 2).clamp(0, (width - w).max(0));
+    let top = if y + 16 + h <= height {
+        y + 16
+    } else {
+        y - 16 - h
+    };
+    (left, top.max(0))
 }
 
 impl Ui {
     pub(super) fn toolbar_clicks(&self) -> Result<EventController> {
         let controller = EventController::with_class(
             &self.window.widget(),
-            Rc::new(ToolbarClicks(self.tx.clone())),
+            Rc::new(ToolbarClicks {
+                page: self.input_page.clone(),
+            }),
         )?;
         controller.set_propagation_phase(PropagationPhase::Capture)?;
         Ok(controller)
-    }
-
-    fn toolbar_press(&self, x: i32, y: i32) -> Result {
-        let bar = self.page.toolbar.borrow();
-        let hover = bar.hover.get();
-        if hover == Hover::Idle {
-            return Ok(());
-        }
-        let local = |widget: &tk::widget::WidgetState| -> Result<Option<(i32, i32)>> {
-            Ok(self
-                .window
-                .widget()
-                .translate_coordinates(widget, x, y)?
-                .filter(|&(x, y)| {
-                    (0..widget.allocated_width()).contains(&x)
-                        && (0..widget.allocated_height()).contains(&y)
-                }))
-        };
-        if bar.bar.widget().is_visible() && local(&bar.bar.widget())?.is_some() {
-            // The overlay can receive the press before its inner tool button.
-            if local(&bar.close.button().widget())?.is_some() {
-                return bar.hide();
-            }
-            return Ok(());
-        }
-        let view = &self.page.editor;
-        let clicked = local(&view.widget())?
-            .map(|(x, y)| line_at(view, x, y))
-            .transpose()?;
-        if !hover.keep_on_click(clicked) {
-            bar.hide()?;
-        }
-        Ok(())
     }
 
     pub(super) fn update_toolbar(&mut self) -> Result {
@@ -302,7 +311,7 @@ impl Ui {
         }
         if open {
             // The anchor is fixed until an actual press elsewhere or a tab switch.
-            if !moved && !busy_changed {
+            if !busy_changed {
                 return Ok(());
             }
         } else {
@@ -326,22 +335,15 @@ impl Ui {
                 return Ok(());
             };
             let line = line_at(view, x, y)?;
-            bar.anchor.set(if sel.selected {
-                SelectionActions::selection_anchor(view, &buf, sel, range)?
-            } else {
-                (x, y, y)
-            });
+            bar.anchor.set((x, y));
             bar.hover.set(Hover::Open { line });
         }
-        for (button, (key, choice)) in bar.buttons.iter().zip(ACTIONS) {
-            button.set_label(Some(crate::i18n::tr(self.model.settings.ui_language, key)))?;
-            button
-                .item()
-                .widget()
-                .set_sensitive(!busy && (sel.selected || matches!(choice, Action::Autocomplete)))?;
+        for (button, (key, _)) in bar.buttons.iter().zip(ACTIONS) {
+            button.set_label(crate::i18n::tr(self.model.settings.ui_language, key))?;
+            button.widget().set_sensitive(!busy)?;
         }
         if !open {
-            bar.close.item().set_tooltip_text(Some(crate::i18n::tr(
+            bar.close.widget().set_tooltip_text(Some(crate::i18n::tr(
                 self.model.settings.ui_language,
                 "common.close",
             )))?;
@@ -355,6 +357,15 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panel_tracks_pointer_and_stays_inside_editor() {
+        let at = |x, y| panel_position((x, y), (800, 500), (440, 32));
+        assert_eq!(at(400, 100), (180, 116));
+        assert_eq!(at(10, 10), (0, 26));
+        assert_eq!(at(799, 495), (360, 447));
+        assert_eq!(panel_position((5, 5), (80, 30), (440, 32)), (0, 0));
+    }
 
     #[test]
     fn hover_needs_a_full_second_after_last_real_motion() {
@@ -378,13 +389,19 @@ mod tests {
         assert_eq!(pending.ready(later, 1000), None);
         let fresh = pending.motion((21., 40.), later);
         assert_eq!(fresh.ready(later, 1000), None);
-        assert_eq!(fresh.ready(later + Duration::from_secs(1), 1000), Some((21, 40)));
+        assert_eq!(
+            fresh.ready(later + Duration::from_secs(1), 1000),
+            Some((21, 40))
+        );
     }
 
     #[test]
     fn open_panel_survives_movement_and_same_line_presses() {
         let open = Hover::Open { line: 7 };
-        assert_eq!(open.motion((10., 80.), Instant::now()).cancel_pending(), open);
+        assert_eq!(
+            open.motion((10., 80.), Instant::now()).cancel_pending(),
+            open
+        );
         assert!(open.keep_on_click(Some(7)));
         assert!(!open.keep_on_click(Some(8)));
         assert!(!open.keep_on_click(None));

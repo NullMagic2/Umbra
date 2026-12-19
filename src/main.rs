@@ -46,7 +46,8 @@ fn main() {
     };
 
     for arg in env::args_os().skip(1) {
-        let path = PathBuf::from(arg);
+        // Recent files and restored tabs must survive a different launch directory.
+        let path = std::path::absolute(&arg).unwrap_or_else(|_| PathBuf::from(arg));
         if path.is_file() {
             if let Err(e) = model.open_document(&path) {
                 eprintln!("Umbra could not open {}: {e}", path.display());

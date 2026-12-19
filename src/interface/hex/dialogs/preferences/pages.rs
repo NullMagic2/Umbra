@@ -93,7 +93,7 @@ impl Ui {
         choice.set(&names(), "(Active / Custom)")?;
         choice.changed(move |i| {
             if let Some(key) = keys().get(i) {
-                let _ = buffer.set_text(values.borrow().get(key).unwrap_or(&custom));
+                let _ = update_buffer(&buffer, values.borrow().get(key).unwrap_or(&custom));
             }
         });
         let saved_names = names.clone();
@@ -125,7 +125,7 @@ impl Ui {
         let buffer = prompt.get_buffer();
         action_button(&toolbar, "Restore default", 129, move || {
             let _ = choice.combo.set_active(Some(0));
-            let _ = buffer.set_text(settings::DEFAULT_SYSTEM_PROMPT);
+            let _ = update_buffer(&buffer, settings::DEFAULT_SYSTEM_PROMPT);
         })?;
         hint(report, tr(s.ui_language, "prefs.report_prompt_hint"), 93)?;
         let report_prompt = self.pref_text(report, &s.report_prompt)?;
@@ -137,7 +137,7 @@ impl Ui {
             tr(s.ui_language, "report.restore_default"),
             129,
             move || {
-                let _ = buffer.set_text(crate::reports::DEFAULT_REPORT_PROMPT);
+                let _ = update_buffer(&buffer, crate::reports::DEFAULT_REPORT_PROMPT);
             },
         )?;
         Ok(

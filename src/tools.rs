@@ -298,12 +298,8 @@ impl ToolDirectories {
         cancel: &AtomicBool, on_progress: &mut dyn FnMut(String), approve: &mut dyn FnMut(&str, &Value) -> bool,
         app_bridge: &mut dyn FnMut(AppToolRequest) -> Result<ToolOutput, String>,
     ) -> ToolOutput {
-        if name == "codegraph_open_file" {
-            return open_code_file_tool(args, default_cwd, app_bridge);
-        }
         if name.starts_with("codegraph_") {
-            return app_bridge(AppToolRequest::QueryCodeGraph { name: name.to_owned(), args: args.clone() })
-                .unwrap_or_else(|e| ToolOutput::text(format!("ERROR: {e}")));
+            return codegraph_tool(name, args, default_cwd, app_bridge);
         }
         if cancel.load(Ordering::Relaxed) || mode == ToolExecutionMode::Off {
             return execute_computer_tool(self.save_mode, name, args, mode, default_cwd, cancel, on_progress, approve, app_bridge);
@@ -766,6 +762,17 @@ pub(crate) fn authorize_path(
             "error": "Directory access was not approved. No changes were made; respect this decision."}).to_string())),
         Err(e) => Err(ToolOutput::text(json!({"ok": false, "path": path, "error": e}).to_string())),
     }
+}
+
+pub(crate) fn codegraph_tool(
+    name: &str, args: &Value, default_cwd: Option<&Path>,
+    app_bridge: &mut dyn FnMut(AppToolRequest) -> Result<ToolOutput, String>,
+) -> ToolOutput {
+    if name == "codegraph_open_file" {
+        return open_code_file_tool(args, default_cwd, app_bridge);
+    }
+    app_bridge(AppToolRequest::QueryCodeGraph { name: name.to_owned(), args: args.clone() })
+        .unwrap_or_else(|e| ToolOutput::text(format!("ERROR: {e}")))
 }
 
 pub fn open_code_file_tool(args: &Value, default_cwd: Option<&Path>,

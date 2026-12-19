@@ -3188,6 +3188,16 @@ fn ask_agent_flow() {
     }
 }
 
+fn request_app_tool(req: AppToolRequest) -> Result<ToolOutput, String> {
+    let (tx, rx) = mpsc::channel();
+    run_on_ui(move || {
+        let res = with_ui(|ui| ui.handle_app_tool_request(req))
+            .unwrap_or_else(|| Err("UI controller unavailable.".into()));
+        let _ = tx.send(res);
+    });
+    rx.recv().unwrap_or_else(|_| Err("UI thread closed before responding.".into()))
+}
+
 /// Sends `prompt` to the agent (shown in the transcript as `shown`). `clear_input` empties the
 /// prompt box (for prompts typed there).
 fn run_agent_prompt(prompt: String, shown: String, images: Vec<ImageAttachment>, clear_input: bool) {
@@ -3287,7 +3297,7 @@ fn run_agent_prompt(prompt: String, shown: String, images: Vec<ImageAttachment>,
                 &mut history,
                 &prompt,
                 &images,
-                tool_mode,
+                agent::TurnTools::Chat(tool_mode),
                 &cancel,
                 &queued,
                 |event| batcher.push(event),
@@ -3315,16 +3325,6 @@ fn run_agent_prompt(prompt: String, shown: String, images: Vec<ImageAttachment>,
                         });
                         rx.recv().unwrap_or(false)
                     };
-                    let mut app_bridge = |req: AppToolRequest| -> Result<ToolOutput, String> {
-                        let (tx, rx) = mpsc::channel();
-                        run_on_ui(move || {
-                            let res = with_ui(|ui| ui.handle_app_tool_request(req))
-                                .unwrap_or_else(|| Err("UI controller unavailable.".into()));
-                            let _ = tx.send(res);
-                        });
-                        rx.recv()
-                            .unwrap_or_else(|_| Err("UI thread closed before responding.".into()))
-                    };
                     let mut on_progress = |msg: String| emit(AgentEvent::Progress(msg));
                     directories.execute(
                         tool_name,
@@ -3334,7 +3334,7 @@ fn run_agent_prompt(prompt: String, shown: String, images: Vec<ImageAttachment>,
                         &cancel_for_tools,
                         &mut on_progress,
                         &mut approve,
-                        &mut app_bridge,
+                        &mut request_app_tool,
                     )
                 },
             );
@@ -3868,6 +3868,7 @@ fn focused_edit_flow(action: FocusedEditAction) {
                 chosen_criteria.as_deref(),
                 &cancel,
                 |event| batcher.push(event),
+                request_app_tool,
             )
             .map_err(|e| e.to_string());
         batcher.flush();

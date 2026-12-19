@@ -3,6 +3,7 @@ mod assistant;
 mod changes;
 mod dialogs;
 mod editor;
+mod field_history;
 mod interaction;
 mod markdown;
 mod menu;
@@ -13,6 +14,7 @@ mod selector;
 mod toolbar;
 mod transcript;
 use selector::Selector;
+use editor::update_buffer;
 
 use crate::{
     agent::{self, ModelInfo},
@@ -93,7 +95,7 @@ struct Ui {
     page: Rc<editor::Page>,
     pages: Vec<Rc<editor::Page>>,
     syntax: crate::syntax::SyntaxWorkerPool,
-    key_editor: Rc<std::cell::RefCell<TextView>>,
+    input_page: Rc<std::cell::RefCell<Rc<editor::Page>>>,
     review: Button,
     surface: tk::surface::RgbaPixel,
     indent: Rc<std::cell::RefCell<crate::settings::IndentMode>>,
@@ -123,6 +125,8 @@ struct Ui {
     prompt: TextView,
     assistant: WidgetBox,
     model_selector: models::Picker,
+    studio_access: Button,
+    studio_blocked: bool,
     popup: Option<tk::menu::Menu>,
     tools: Selector,
     models: Vec<models::Choice>,
@@ -135,7 +139,7 @@ struct Ui {
     images: Vec<ImageAttachment>,
     grants: Vec<PathBuf>,
     log: transcript::Transcript,
-    _chat_selection: Vec<tk::gesture::GestureDrag>,
+    prompt_history: field_history::Action,
 }
 fn row() -> WidgetBox {
     WidgetBox::new(BoxOrientation::Horizontal, 6)
@@ -402,6 +406,9 @@ impl Ui {
         }
         add(&models, buttons, false)?;
         add(&panel, models, false)?;
+        let studio_access = action(&panel, "Studio detected · Check API access…", &tx, Self::studio_help)?;
+        studio_access.widget().set_no_show_all(true)?;
+        studio_access.widget().hide()?;
         let modes = WidgetBox::new(BoxOrientation::Horizontal, 6);
         label(&modes, "Tools:", false)?
             .widget()
@@ -610,16 +617,18 @@ impl Ui {
         let folder = model
             .tool_working_directory()
             .unwrap_or(std::env::current_dir()?);
-        menu::text_menus(&runtime, &[&prompt, &transcript], &prompt)?;
-        let chat_selection = interaction::setup(&[(&prompt, false), (&transcript, true)], &tx)?;
+        let prompt_history = field_history::view(&prompt, Some(editor::document_history(&tx)))?;
+        menu::text_menu(&runtime, &prompt, Some(prompt_history.clone()), None)?;
+        menu::text_menu(&runtime, &transcript, None, Some(&prompt))?;
+        interaction::selection(&prompt, None)?;
+        interaction::selection(&transcript, Some(&tx))?;
         let page = editor::Page::new(
             model.active_document().unwrap().id,
             &runtime,
             &clipboard,
             &tx,
-            &prompt,
         )?;
-        let key_editor = Rc::new(std::cell::RefCell::new(page.editor.clone()));
+        let input_page = Rc::new(std::cell::RefCell::new(page.clone()));
         let mut ui = Self {
             runtime,
             window,
@@ -636,7 +645,7 @@ impl Ui {
             page,
             pages: Vec::new(),
             syntax: Default::default(),
-            key_editor,
+            input_page,
             review,
 
             language: Default::default(),
@@ -664,6 +673,8 @@ impl Ui {
             history: HashMap::new(),
             assistant,
             model_selector,
+            studio_access,
+            studio_blocked: false,
             popup: None,
             tools,
             transcript,
@@ -678,7 +689,7 @@ impl Ui {
             images: vec![],
             grants: vec![],
             log: transcript::Transcript::default(),
-            _chat_selection: chat_selection,
+            prompt_history,
         };
         ui.refresh_recent()?;
         ui.update_model()?;
@@ -692,7 +703,8 @@ impl Ui {
         key.controller()
             .set_propagation_phase(PropagationPhase::Capture)?;
         let tx = self.tx.clone();
-        let editor = self.key_editor.clone();
+        let page = self.input_page.clone();
+        let prompt = self.prompt.downgrade();
         let indent = self.indent.clone();
         let language = self.language.clone();
         key.connect_key_pressed(move |e| {
@@ -700,12 +712,19 @@ impl Ui {
             let mods = e.state & !(tk::accelerator::ACCEL_LOCK | tk::accelerator::ACCEL_MOD2);
             let tab = matches!(e.keyval, 0xff09 | 0xfe20)
                 && mods & !tk::accelerator::ACCEL_SHIFT == 0;
-            if (tab || (mods == 0 && e.keyval == 0xff0d))
+            let backspace = mods == 0 && e.keyval == 0xff08;
+            if (tab || backspace || (mods == 0 && e.keyval == 0xff0d))
                 && !matches!(*indent, crate::settings::IndentMode::Disabled)
             {
-                let view = editor.borrow().clone();
+                let view = page.borrow().editor.clone();
                 if !view.widget().is_focus() || !view.get_editable() {
                     return false;
+                }
+                if backspace {
+                    return editor::indent_backspace(&view, &indent).unwrap_or_else(|err| {
+                        eprintln!("Backspace failed: {err}");
+                        true
+                    });
                 }
                 if tab {
                     let back = e.keyval == 0xfe20 || mods & tk::accelerator::ACCEL_SHIFT != 0;
@@ -737,6 +756,13 @@ impl Ui {
                 return false;
             }
             let shift = e.state & tk::accelerator::ACCEL_SHIFT != 0;
+            if let Some(redo) = field_history::shortcut(e.keyval, e.state) {
+                if prompt.upgrade().is_some_and(|p| p.widget().is_focus()) {
+                    return false;
+                }
+                let _ = tx.send(Box::new(move |ui| ui.undo(redo)));
+                return true;
+            }
             let job: fn(&mut Ui) -> Result = match e.keyval {
                 0x73 | 0x53 if e.state & tk::accelerator::ACCEL_ALT != 0 => Ui::save_all,
                 0x73 | 0x53 if shift => |ui| ui.path_dialog("Save as"),
@@ -748,9 +774,6 @@ impl Ui {
                 0x67 | 0x47 => Ui::goto_line,
                 0x66 | 0x46 | 0x68 | 0x48 => Ui::find_dialog,
                 0xff0d => Ui::send,
-                0x7a | 0x5a if shift => |ui| ui.undo(true),
-                0x7a | 0x5a => |ui| ui.undo(false),
-                0x79 | 0x59 => |ui| ui.undo(true),
                 0x71 | 0x51 => Ui::quit,
                 _ => return false,
             };
@@ -907,34 +930,8 @@ pub fn run(model: AppModel) -> Result {
             let title = crate::i18n::tr(ui.model.settings.ui_language, "agent.thinking");
             let previous = std::mem::take(&mut ui.log.format.spans);
             let text = ui.log.render(title, ui.cancel.is_some());
-            // Append the batch of new text without replacing prior messages or selections.
-            let mut styled = 0;
-            let result = match text.strip_prefix(&ui.log.displayed) {
-                Some(tail) if !ui.log.displayed.is_empty() => {
-                    let spans = &ui.log.format.spans;
-                    if spans.starts_with(&previous)
-                        && spans[previous.len()..]
-                            .iter()
-                            .all(|(r, _)| r.start >= ui.log.displayed.len())
-                    {
-                        styled = ui.log.displayed.len();
-                    }
-                    if tail.is_empty() {
-                        Ok(())
-                    } else {
-                        buf.insert(buf.end_iter(), tail).map(|_| ())
-                    }
-                }
-                _ => buf.set_text(&text),
-            };
-            match result {
+            match ui.log.format.update(&buf, &ui.log.displayed, &text, &previous) {
                 Ok(()) => {
-                    if styled == 0 {
-                        let _ = buf.remove_all_tags(buf.start_iter(), buf.end_iter());
-                    }
-                    if let Err(e) = ui.log.format.apply(&ui.transcript, styled) {
-                        ui.status(e.to_string());
-                    }
                     ui.log.displayed = text;
                     if ui.model.settings.autoscroll {
                         let _ = ui

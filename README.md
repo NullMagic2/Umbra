@@ -32,6 +32,8 @@ Use `{file}` or `{root}` as a separate argument for the current file or project 
 
 ## Reviewing model edits
 
+Select code and choose **Fix** on the hover panel to review a proposed replacement. The model can look up symbols and unsaved source through CodeGraph during this step. It cannot run commands or write files through the focused edit tools.
+
 A soft green tint marks lines the model added or changed. A red marker shows the gap where it deleted lines. Select **View → Model changes** or use the status bar button to see the previous lines in red alongside their replacements in green. The review is read-only. Typing by hand adds no tints.
 
 Use **Ctrl+Z** to undo an AI edit and **Ctrl+Y** or **Ctrl+Shift+Z** to redo it. Each open tab keeps its own history through **Ctrl+S**. Undo changes the editor buffer. Save again if you want to write the restored text to disk. A new edit after undo starts a new history branch.
@@ -71,7 +73,7 @@ To build the package yourself, run `./build_deb.sh`. A package only installs on 
 
 ### Linux
 
-Install libhextk-dev 0.6.0-25 or later, the Rust compiler listed in `/usr/lib/x86_64-linux-gnu/hextk/rustc.txt`, Cargo and a linker. Debian packaging also requires `dpkg-dev`. Release containers prepare the system SDK for their own toolchain before building Umbra. Running the installed editor requires neither Rust nor the SDK.
+For the latest text rendering and keyboard fixes, use libhextk-dev 0.6.0-30 or later. Install the Rust compiler listed in `/usr/lib/x86_64-linux-gnu/hextk/rustc.txt`, Cargo and a linker. Debian packaging also requires `dpkg-dev`. Release containers prepare the system SDK for their own toolchain before building Umbra. Running the installed editor requires neither Rust nor the SDK.
 
 Then:
 
@@ -97,6 +99,8 @@ build.bat
 On Linux, the agent panel checks Unsloth Studio and Strata at startup and every 20 seconds while idle. Open the model list to see each model with its provider. Choosing a model switches the provider for subsequent requests. Unloaded models are marked and can be started with **Load**. Use **Refresh** to check immediately.
 
 When a local server is offline or lists no models, Umbra labels downloaded models **on disk**. It checks Unsloth Studio’s models and exports folders, the Hugging Face hub cache (including `HF_HOME` and `HF_HUB_CACHE`), and the Models folder in Strata’s configured data directory. Shared cache entries indicate local files, not guaranteed Studio compatibility. Split GGUF downloads appear once all parts are present and nonempty. Selecting a file remembers your choice. Start the provider to use it. If it advertises a different name with no matching file path, choose the live entry.
+
+For Unsloth Studio, Umbra tries the full catalog and falls back to the loaded-model list if the catalog times out. A **Studio detected · Check API access** notice means Studio rejected the request. For keyless model listing and chat, check Studio’s **Keyless API access** setting. **Inference only** covers both. You can also use a Studio API key. Umbra keeps checking while idle, or you can use **Refresh** after a change.
 
 Configure server addresses and API keys under **Tools → Preferences → General settings**. Custom addresses and saved keys stay tied to their configured server. Choose llama.cpp in Preferences to include its models as well.
 

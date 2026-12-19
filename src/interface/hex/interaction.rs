@@ -2,73 +2,69 @@ use super::*;
 use crate::interface::reference::{CodeTarget, resolve_code_reference};
 use tk::gesture::GestureDrag;
 
-pub(super) fn setup(views: &[(&TextView, bool)], tx: &Sender) -> Result<Vec<GestureDrag>> {
-    let mut gestures = Vec::new();
-    for &(view, chat) in views {
-        let drag = GestureDrag::new(&view.widget())?;
-        drag.set_button(1);
-        drag.controller()
-            .set_propagation_phase(tk::event_controller::PropagationPhase::Capture)?;
-        let start = Rc::new(Cell::new(None));
-        let origin = start.clone();
-        let weak = view.downgrade();
-        drag.connect_drag_begin(move |p| {
-            origin.set(weak.upgrade().and_then(|v| {
-                let (x, y) = v
-                    .window_to_buffer_coords(
-                        tk::text_view::TextViewWindowType::Widget,
-                        p.x as i32,
-                        p.y as i32,
-                    )
-                    .ok()?;
-                let (iter, inside) = v.get_iter_at_location(x, y).ok()?;
-                Some((p.x, p.y, iter.offset(), inside))
-            }));
-        });
-        let origin = start.clone();
-        let weak = view.downgrade();
-        drag.connect_drag_update(move |delta| {
-            if delta.x.abs().max(delta.y.abs()) < 3. {
-                return;
-            }
-            let Some((x, y, offset, _)) = origin.get() else {
-                return;
-            };
-            let Some(view) = weak.upgrade() else { return };
-            let Ok((x, y)) = view.window_to_buffer_coords(
-                tk::text_view::TextViewWindowType::Widget,
-                (x + delta.x) as i32,
-                (y + delta.y) as i32,
-            ) else {
-                return;
-            };
-            let buf = view.get_buffer();
-            if let (Ok((end, _)), Ok(anchor)) = (
-                view.get_iter_at_location(x, y),
-                buf.iter_at_offset(offset as i64),
-            ) {
-                // Motion over the same character does not change the range.
-                let image = buf.snapshot();
-                if image.iter_at_mark(image.insert_mark()).ok() != Some(end)
-                    || image.iter_at_mark(image.selection_bound_mark()).ok() != Some(anchor)
-                {
-                    let _ = buf.select_range(end, anchor);
-                }
-            }
-        });
-        if chat {
-            let sender = tx.clone();
-            drag.connect_drag_end(move |d| {
-                if d.x.abs().max(d.y.abs()) < 3. {
-                    if let Some((_, _, offset, true)) = start.take() {
-                        let _ = sender.send(Box::new(move |ui| ui.transcript_click(offset)));
-                    }
-                }
-            });
+pub(super) fn selection(view: &TextView, chat: Option<&Sender>) -> Result<GestureDrag> {
+    let drag = GestureDrag::new(&view.widget())?;
+    drag.set_button(1);
+    drag.controller()
+        .set_propagation_phase(tk::event_controller::PropagationPhase::Capture)?;
+    let start = Rc::new(Cell::new(None));
+    let origin = start.clone();
+    let weak = view.downgrade();
+    drag.connect_drag_begin(move |p| {
+        origin.set(weak.upgrade().and_then(|v| {
+            let (x, y) = v
+                .window_to_buffer_coords(
+                    tk::text_view::TextViewWindowType::Widget,
+                    p.x as i32,
+                    p.y as i32,
+                )
+                .ok()?;
+            let (iter, inside) = v.get_iter_at_location(x, y).ok()?;
+            Some((p.x, p.y, iter.offset(), inside))
+        }));
+    });
+    let origin = start.clone();
+    let weak = view.downgrade();
+    drag.connect_drag_update(move |delta| {
+        if delta.x.abs().max(delta.y.abs()) < 3. {
+            return;
         }
-        gestures.push(drag);
+        let Some((x, y, offset, _)) = origin.get() else {
+            return;
+        };
+        let Some(view) = weak.upgrade() else { return };
+        let Ok((x, y)) = view.window_to_buffer_coords(
+            tk::text_view::TextViewWindowType::Widget,
+            (x + delta.x) as i32,
+            (y + delta.y) as i32,
+        ) else {
+            return;
+        };
+        let buf = view.get_buffer();
+        if let (Ok((end, _)), Ok(anchor)) = (
+            view.get_iter_at_location(x, y),
+            buf.iter_at_offset(offset as i64),
+        ) {
+            // Motion over the same character does not change the range.
+            let image = buf.snapshot();
+            if image.iter_at_mark(image.insert_mark()).ok() != Some(end)
+                || image.iter_at_mark(image.selection_bound_mark()).ok() != Some(anchor)
+            {
+                let _ = buf.select_range(end, anchor);
+            }
+        }
+    });
+    if let Some(tx) = chat {
+        let sender = tx.clone();
+        drag.connect_drag_end(move |d| {
+            if d.x.abs().max(d.y.abs()) < 3. {
+                if let Some((_, _, offset, true)) = start.take() {
+                    let _ = sender.send(Box::new(move |ui| ui.transcript_click(offset)));
+                }
+            }
+        });
     }
-    Ok(gestures)
+    Ok(drag)
 }
 
 impl Ui {

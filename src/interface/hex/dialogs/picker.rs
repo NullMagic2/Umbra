@@ -189,6 +189,7 @@ pub(super) fn entry_menu(entry: &Entry, parent: &Window) -> Result {
     env.set_window_environment(&parent.environment());
     let menu = Menu::new(&env)?;
     menu.attach_to_widget(&entry.widget(), None)?;
+    menu::history_items(&menu, field_history::entry(entry)?)?;
     let item = |title: &str,
                 f: fn(&Entry) -> std::result::Result<(), tk::entry::EntryError>|
      -> Result<MenuItem> {

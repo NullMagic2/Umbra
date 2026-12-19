@@ -24,6 +24,14 @@ fn check(group: &WidgetBox, title: &str, on: bool) -> Result<CheckButton> {
     Ok(c)
 }
 impl Ui {
+    fn dialog_text(&self, code: bool, editable: bool) -> Result<TextView> {
+        let view = text_view(&self.clipboard, code, editable)?;
+        interaction::selection(&view, None)?;
+        let history = editable.then(|| field_history::view(&view, None)).transpose()?;
+        menu::text_menu(&self.runtime, &view, history, None)?;
+        Ok(view)
+    }
+
     fn entry(&self, line: &WidgetBox, value: &str) -> Result<Entry> {
         let input = Entry::new(value)?;
         input.set_clipboard_services(Some(tk::entry::EntryClipboardServices {
@@ -189,8 +197,20 @@ impl Ui {
             yes,
         )
     }
+    pub(super) fn studio_help(&mut self) -> Result {
+        self.confirm_with(
+            "Unsloth Studio access",
+            self.message_view(
+                "Studio is running but denied access to its live model list. Downloaded files remain visible.\n\nFor keyless access, check Settings → Keyless API access in Studio. Inference only covers model listing and chat. Alternatively, enter a Studio API key in Umbra Preferences.\n\nUse Refresh after changing Studio settings.",
+            )?,
+            "Close",
+            "Preferences",
+            310,
+            Self::settings,
+        )
+    }
     fn message_view(&self, text: &str) -> Result<TextView> {
-        let view = text_view(&self.clipboard, false, false)?;
+        let view = self.dialog_text(false, false)?;
         view.get_buffer().set_text(text)?;
         Ok(view)
     }
@@ -345,7 +365,9 @@ impl Ui {
         Ok(())
     }
     pub(super) fn find_dialog(&mut self) -> Result {
-        let (w, root) = self.dialog("Find and replace", 580, 272)?;
+        // Leave room for the client-side title bar, validation text and action row.
+        let (w, root) = self.dialog("Find and replace", 580, 340)?;
+        w.window().widget().set_size_request(480, 340)?;
         let needle = self.entry(
             &field(&root, "Find")?,
             &self.selection().unwrap_or_default(),
@@ -364,7 +386,9 @@ impl Ui {
         };
         let find_options = options.clone();
         let search = needle.clone();
-        button(&root, "Find next", move || {
+        needle.set_activates_default(true);
+        replacement.set_activates_default(true);
+        let next = button(&root, "Find next", move || {
             let n = search.get_text().unwrap_or_default();
             let opts = find_options();
             let _ = tx.send(Box::new(move |ui| ui.find(&n, opts)));
@@ -378,16 +402,20 @@ impl Ui {
             }
             Ok(Box::new(move |ui| {
                 let doc = ui.model.active_document().unwrap();
-                ui.history
-                    .entry(doc.id)
-                    .or_default()
-                    .record(doc);
+                let (id, text, marks, dirty) = (doc.id, doc.text.clone(), doc.model_changes.clone(), doc.dirty);
                 let count = ui.model.replace_all(&n, &r, opts)?;
-                ui.load_tab()?;
+                if ui.model.active_document().unwrap().text != text {
+                    ui.history.entry(id).or_default().push(text, marks, dirty);
+                    ui.refresh_edit(ui.model.active_index())?;
+                }
                 ui.status(format!("Replaced {count} matches"));
                 Ok(())
             }))
-        })
+        })?;
+        // Pressing Enter in either field searches. Only an explicit Replace all edits.
+        next.widget().set_can_default(true)?;
+        w.window().set_default_button(Some(&next))?;
+        Ok(())
     }
     pub(super) fn documents_dialog(&mut self) -> Result {
         let (w, root) = self.dialog("Documents", 740, 465)?;
@@ -398,7 +426,7 @@ impl Ui {
         let model = self.entry(&field(&root, "Embedding model")?, &kb.embedding_model)?;
         let key = self.entry(&field(&root, "Embedding API key")?, &kb.embedding_api_key)?;
         key.set_visibility(false);
-        let sources = text_view(&self.clipboard, false, true)?;
+        let sources = self.dialog_text(false, true)?;
         let actions = row();
         label(&actions, "Documents · one path per line", true)?;
         let buf = sources.get_buffer();

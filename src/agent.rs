@@ -125,6 +125,14 @@ pub fn format_model_status(models: &[ModelInfo]) -> String {
     }
 }
 
+// Chat with computer tools off still supports reports and subagents.
+// A selection action only needs read-only code retrieval.
+#[derive(Clone, Copy)]
+pub enum TurnTools {
+    Chat(ToolExecutionMode),
+    FocusedEdit,
+}
+
 /// What a tree workflow report is about.
 #[derive(Debug, Clone)]
 pub struct ReportSubject {
@@ -570,14 +578,22 @@ impl AgentClient {
     }
 
     pub(crate) fn list_models_with_timeout(&self, timeout: Duration) -> Result<Vec<ModelInfo>, AgentError> {
-        let response = self
-            .authorized(self.client.get(self.url("/v1/models")))
-            .timeout(timeout)
-            .send()
-            .map_err(|source| AgentError::Request {
-                provider: self.provider.label(),
-                source,
-            })?;
+        let list = |path| {
+            self.authorized(self.client.get(self.url(path)))
+                .timeout(timeout)
+                .send()
+        };
+        let response = match list("/v1/models") {
+            // Studio's full catalog scans disk. Its resident-only endpoint skips that scan.
+            Err(e) if e.is_timeout() && self.provider == AiProvider::UnslothStudio => {
+                list("/api/inference/loaded-models")
+            }
+            result => result,
+        }
+        .map_err(|source| AgentError::Request {
+            provider: self.provider.label(),
+            source,
+        })?;
         let status = response.status().as_u16();
         if status == 401 || status == 403 {
             let body = response.text().unwrap_or_default();
@@ -738,7 +754,7 @@ impl AgentClient {
         history: &mut ConversationHistory,
         prompt: &str,
         images: &[ImageAttachment],
-        tool_mode: ToolExecutionMode,
+        turn: TurnTools,
         cancel: &AtomicBool,
         queued_messages: &SharedMessageQueue,
         mut emit: F,
@@ -766,11 +782,13 @@ impl AgentClient {
         // Record user turn immediately so it is preserved even if cancelled or errored.
         history.push_user(history_user);
 
-        let report_tool = context.report_dir.is_some();
-        let tools = build_tool_definitions(code, &context.settings, tool_mode, report_tool);
+        let tools = match turn {
+            TurnTools::Chat(mode) => build_tool_definitions(code, &context.settings, mode, context.report_dir.is_some()),
+            TurnTools::FocusedEdit => Some(codegraph_tool_definitions()),
+        };
         let mut messages = vec![json!({
             "role": "system",
-            "content": self.system_prompt(code, context, tool_mode, model_supports_vision)
+            "content": self.system_prompt(code, context, turn, model_supports_vision)
         })];
         // Earlier requests are replayed in full, with their tool calls and results. Entries the
         // transcript does not hold yet are added as plain text.
@@ -787,7 +805,7 @@ impl AgentClient {
                 "content": old.content,
             }));
         }
-        let user_turn = format_user_turn(code, context, prompt);
+        let user_turn = format_user_turn(code, context, prompt, turn);
         if let Some(prefix) = user_turn.strip_suffix(prompt).filter(|s| !s.is_empty()) {
             share_editor_context(&mut messages, &history.messages[..prior_len], prefix);
         }
@@ -808,6 +826,17 @@ impl AgentClient {
             true,
             &mut emit,
             |call_name, call_args, emit_cb| {
+                if matches!(turn, TurnTools::FocusedEdit) {
+                    let allowed = tools.as_ref().and_then(Value::as_array)
+                        .is_some_and(|defs| defs.iter().any(|d| d["function"]["name"] == call_name));
+                    if !allowed {
+                        return ToolOutput::text("ERROR: Only read-only CodeGraph lookups are available during a focused edit.");
+                    }
+                    return match parse_tool_arguments(call_args) {
+                        Ok(args) => run_computer_tool(call_name, &args, emit_cb),
+                        Err(e) => ToolOutput::text(format!("ERROR: invalid tool arguments JSON for {call_name}: {e}")),
+                    };
+                }
                 self.dispatch_tool(
                     model,
                     code,
@@ -1843,6 +1872,7 @@ impl AgentClient {
         fix_criteria: Option<&[ValidationCriterion]>,
         cancel: &AtomicBool,
         mut emit: impl FnMut(AgentEvent),
+        mut app_bridge: impl FnMut(tools::AppToolRequest) -> Result<ToolOutput, String>,
     ) -> Result<EditProposal, AgentError> {
         let original = context.selected_text.clone().unwrap_or_default();
         let mut validation_findings = Vec::new();
@@ -1912,11 +1942,27 @@ impl AgentClient {
             history,
             &prompt,
             &[],
-            ToolExecutionMode::Off,
+            TurnTools::FocusedEdit,
             cancel,
             &empty_queue,
             &mut emit,
-            |_, _, _| ToolOutput::text("ERROR: computer tools are disabled during focused edits."),
+            |name, args, _| {
+                tools::codegraph_tool(name, args, context.working_directory.as_deref(), &mut |req| {
+                    if let tools::AppToolRequest::OpenCodeFile { path } = &req {
+                        use crate::directory_access::normalize;
+                        let target = normalize(path).map_err(|e| e.to_string())?;
+                        let in_scope = context.project_roots.iter().chain(&context.approved_directories)
+                            .any(|root| normalize(root).is_ok_and(|dir| target.starts_with(dir)))
+                            || context.open_files.iter().map(|file| file.as_path())
+                                .chain(context.active_file_path.as_deref().map(std::path::Path::new))
+                                .any(|file| normalize(file).is_ok_and(|p| p == target));
+                        if !in_scope {
+                            return Err("Choose an open file or a file in the project or an approved directory.".into());
+                        }
+                    }
+                    app_bridge(req)
+                })
+            },
         )?;
         let cleaned = strip_think_blocks(&answer);
         if action == FocusedEditAction::Explain {
@@ -2144,7 +2190,7 @@ impl AgentClient {
         &self,
         code: &CodeGraphSnapshot,
         context: &EditorAgentContext,
-        tool_mode: ToolExecutionMode,
+        turn: TurnTools,
         supports_vision: bool,
     ) -> String {
         let settings = &context.settings;
@@ -2155,6 +2201,10 @@ impl AgentClient {
         };
         let mut p = base.to_owned();
         p.push_str("\n\nYou must obtain explicit approval from the user before adding any package or dependency to the project. This includes manifest changes, package manager commands, and copying or vendoring library files. If approval is missing, name the package and explain why it is needed, then wait for the user's permission. Tool access and automatic execution do not grant this permission.");
+        let TurnTools::Chat(tool_mode) = turn else {
+            p.push_str("\n\nWork on the exact editor selection supplied in this request. Use read-only CodeGraph lookups only if more context is needed. You can open outlines for editor files and project sources, then inspect symbols and their callers. Return the requested answer or replacement for review. Do not write files or run commands.");
+            return p;
+        };
         p.push_str("\n\nFor multi-step work you may call update_progress with a short milestone plan and update it as milestones start, finish or get blocked; it opens a live progress window. Skip it for simple answers.");
         p.push_str("\n\nFilesystem: relative paths resolve against the opened project. run_command runs in the opened project by default; other directory IDs come from list_directory or request_directory_access. Report commands and tests that failed or did not run as such.");
         p.push_str("\n\nCode retrieval: CodeGraph tools are always available. For supported source files use codegraph_search_symbols or codegraph_open_file to get an outline and symbol IDs, then codegraph_symbol_source for the functions and types you need; opening a code file indexes it on demand. Prefer a single symbol even in small files. For supported code, unbounded read_file requests return an outline first. Use explicit start_line and end_line ranges for gaps, or read_file for configuration and other text. After an edit, line numbers and symbol IDs of that file may have changed, so look them up again before the next edit.");
@@ -2480,7 +2530,7 @@ fn share_editor_context(messages: &mut [Value], history: &[ChatMessage], prefix:
     }
 }
 
-fn format_user_turn(code: &CodeGraphSnapshot, context: &EditorAgentContext, prompt: &str) -> String {
+fn format_user_turn(code: &CodeGraphSnapshot, context: &EditorAgentContext, prompt: &str, turn: TurnTools) -> String {
     let mut sections = Vec::new();
     if context.working_directory.is_some() || context.active_file_path.is_some() || !context.project_roots.is_empty() || !context.open_files.is_empty() {
         let paths = json!({
@@ -2491,13 +2541,16 @@ fn format_user_turn(code: &CodeGraphSnapshot, context: &EditorAgentContext, prom
             "open_files": context.open_files,
             "active_file": context.active_file_path,
         });
-        sections.push(format!(
-            "Current editor filesystem context (absolute paths):\n{paths}\n\
-             File tools resolve relative paths against working_directory. run_command runs in the project by default; \
-             for another directory pass a directory_id from known_directories, list_directory or request_directory_access. \
-             Before modifying files outside the project folders or approved_directories, call request_directory_access \
-             with the directory and a reason (for shell commands, declare them in run_command.write_directories)."
-        ));
+        let mut section = format!("Current editor filesystem context (absolute paths):\n{paths}");
+        if matches!(turn, TurnTools::Chat(_)) {
+            section.push_str(
+                "\nFile tools resolve relative paths against working_directory. run_command runs in the project by default; \
+                 for another directory pass a directory_id from known_directories, list_directory or request_directory_access. \
+                 Before modifying files outside the project folders or approved_directories, call request_directory_access \
+                 with the directory and a reason (for shell commands, declare them in run_command.write_directories)."
+            );
+        }
+        sections.push(section);
     }
     if let Some(active) = &context.active_module {
         let mut block = format!("Active module: {active}");
@@ -3056,7 +3109,7 @@ fn auth_error_for(provider: AiProvider, base_url: &str, has_key: bool, body: Str
     }
     let message = match provider {
         AiProvider::UnslothStudio => format!(
-            "Unsloth Studio was detected at {base_url}, but the OpenAI-compatible API requires an API key. Copy one from Unsloth Studio > Settings > API and paste it into Umbra Preferences, or set UNSLOTH_API_KEY."
+            "Unsloth Studio was detected at {base_url}, but it denied this request. Check Keyless API access in Studio or configure an API key in Umbra Preferences."
         ),
         AiProvider::Strata => format!(
             "Strata was detected at {base_url}, but the OpenAI-compatible API requires an API key. Enter it in Umbra Preferences, or set STRATA_API_KEY."
@@ -3308,7 +3361,7 @@ mod tests {
             active_file_path: Some("/home/user/My Tasks/Slate-XTX_7900/src/main.rs".into()),
             ..Default::default()
         };
-        let prompt = format_user_turn(&CodeGraphService::new().snapshot(), &context, "Inspect the project");
+        let prompt = format_user_turn(&CodeGraphService::new().snapshot(), &context, "Inspect the project", TurnTools::Chat(ToolExecutionMode::Automatic));
         assert!(prompt.contains("/home/user/My Tasks/Slate-XTX_7900"));
         assert!(prompt.contains("src/main.rs"));
         assert!(prompt.contains("working_directory"));
@@ -3563,6 +3616,57 @@ mod loop_tests {
     }
 
     #[test]
+    fn focused_fix_can_read_live_code_but_cannot_run_commands_or_open_unrelated_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let call = |id: &str, name: &str, args: Value| (200, json!({"tool_calls": [{
+            "index": 0, "id": id, "function": {"name": name, "arguments": args.to_string()}
+        }]}));
+        let (url, server) = scripted_server(vec![
+            call("a", "codegraph_open_file", json!({"path": "wiki.py"})),
+            call("b", "codegraph_symbol_source", json!({"module": "wiki", "symbol_id": "get"})),
+            call("c", "codegraph_open_file", json!({"path": "../other.py"})),
+            call("d", "run_command", json!({"command": "unavailable"})),
+            (200, json!({"content": "<replacement>fixed()</replacement>"})),
+        ]);
+        let client = AgentClient::new(AiProvider::UnslothStudio, url, None, 0.0).unwrap();
+        client.set_context_window(Some(32768));
+        let context = EditorAgentContext {
+            working_directory: Some(root.clone()),
+            project_roots: vec![root.clone()],
+            selected_text: Some("broken()".into()),
+            ..Default::default()
+        };
+        let graph = crate::codegraph_service::CodeGraphService::new().snapshot();
+        let proposal = client.propose_edit(
+            Some("model"), &graph, &context, &mut ConversationHistory::default(),
+            FocusedEditAction::Fix, Some(&[]), &AtomicBool::new(false), |_| {},
+            |req| match req {
+                tools::AppToolRequest::OpenCodeFile { path } => {
+                    assert_eq!(path, root.join("wiki.py"));
+                    Ok(ToolOutput::text("outline"))
+                }
+                tools::AppToolRequest::QueryCodeGraph { name, .. } => {
+                    assert_eq!(name, "codegraph_symbol_source");
+                    Ok(ToolOutput::text("unsaved source"))
+                }
+                _ => panic!("unexpected tool during Fix"),
+            },
+        ).unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests[0]["tools"], codegraph_tool_definitions());
+        let replies = requests[4]["messages"].as_array().unwrap().iter()
+            .filter(|msg| msg["role"] == "tool")
+            .map(|msg| msg["content"].as_str().unwrap()).collect::<Vec<_>>();
+        assert_eq!(&replies[..2], &["outline", "unsaved source"]);
+        assert!(replies[2].contains("approved directory"));
+        assert!(replies[3].contains("read-only CodeGraph"));
+        assert_eq!(proposal.original, "broken()");
+        assert_eq!(proposal.replacement, "fixed()");
+    }
+
+    #[test]
     fn follow_up_counts_once_and_replays_the_whole_conversation() {
         let (url, server) = scripted_server(vec![
             (200, json!({"input_tokens": 250})),
@@ -3577,7 +3681,7 @@ mod loop_tests {
         for prompt in ["First question", "Follow up"] {
             client.ask_streaming(
                 Some("model"), false, &graph, &EditorAgentContext::default(), &mut history,
-                prompt, &[], ToolExecutionMode::Automatic, &AtomicBool::new(false),
+                prompt, &[], TurnTools::Chat(ToolExecutionMode::Automatic), &AtomicBool::new(false),
                 &shared_message_queue(), |_| {}, |_, _, _| unreachable!(),
             ).unwrap();
         }

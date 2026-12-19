@@ -699,6 +699,9 @@ impl Ui {
         s.strata_model = live.strata_model.clone();
         s.llama_cpp_model = live.llama_cpp_model.clone();
         s.model_key = s.active_model_key().map(str::to_owned);
+        if s.max_recent_files != live.max_recent_files {
+            s.prune_missing_recent_files();
+        }
         self.model.settings = s;
         self.update_indent();
         self.refresh_recent()?;

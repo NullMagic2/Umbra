@@ -686,12 +686,12 @@ impl Ui {
         self.commands.last = Some(mode);
         let (dialog, root) = self.make_dialog("Build and Run", 820, 480, false)?;
         pad(&root, 14)?;
+        let output = self.dialog_text(true, false)?;
         let task = self.commands.task(mode);
         let status = label(&root, &task.title, false)?;
         status.widget().set_name(Some("heading"))?;
         status.set_ellipsize(tk::TextEllipsizeMode::End)?;
         status.set_width_chars(1)?;
-        let output = text_view(&self.clipboard, true, false)?;
         output.set_wrap_mode(tk::text_attributes::TextAttributeWrap::WordCharacter)?;
         output.set_top_margin(6)?;
         output.set_cursor_visible(false)?;
@@ -793,7 +793,7 @@ impl CommandView {
     }
     fn replace(&self, text: &str) -> Result {
         let buffer = self.output.get_buffer();
-        buffer.set_text(text)?;
+        update_buffer(&buffer, text)?;
         self.output
             .scroll_to_iter(buffer.end_iter(), 0., true, 0., 1.)?;
         Ok(())

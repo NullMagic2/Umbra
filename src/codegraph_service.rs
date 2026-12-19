@@ -327,6 +327,14 @@ impl CodeGraphService {
             .cloned()
     }
 
+    // Use the same key as index_source_if_changed. A tab opened from a
+    // relative path and an absolute tool request can share one parsed buffer.
+    pub(crate) fn indexed_tree(&self, path: &Path) -> Option<(String, ModuleTree)> {
+        let key = self.module_key(path);
+        let tree = self.modules.get(&key)?.tree()?;
+        Some((key, tree))
+    }
+
     pub fn remove_path(&mut self, path: impl AsRef<Path>) {
         if self.modules.remove(&self.module_key(path.as_ref())).is_some() {
             self.project = Arc::default();

@@ -23,7 +23,41 @@ Add line breaks between paragraphs, and do not use en dashes.\n\
 Keep everything grounded in code.\n\
 Use the available CodeGraph, search, research, validation, and knowledge tools to verify code before making claims.\n\
 \n\
-For follow-up questions that rewrite, refactor, or document previously verified findings, reuse established answers and retrieve only missing or changed evidence.";
+For follow-up questions that rewrite, refactor, or document previously verified findings, reuse established answers and retrieve only missing or changed evidence.
+
+Write code like an experienced developer who values simplicity,
+clarity, maintainability and performance.
+
+Follow these principles:
+
+- Write straightforward, idiomatic code that is easy to read.
+- Prefer sequential logic and explicit control flow.
+- Avoid unnecessary ternary expressions, deeply nested conditions
+  and clever one-liners.
+- Break complex expressions into meaningful intermediate steps.
+- Use natural, descriptive names without unnecessary verbosity.
+- Use whitespace to separate logical steps.
+- Write comments only when they explain why something is done,
+  document an important constraint or clarify non-obvious behavior.
+- Never narrate obvious operations through comments.
+- Avoid unnecessary abstractions, wrappers, helper functions,
+  design patterns and dependencies.
+- Do not introduce speculative features or excessive defensive code.
+- Handle genuine errors and edge cases appropriately.
+- Follow the existing project's architecture, naming conventions
+  and formatting style.
+- Preserve existing functionality and avoid unrelated changes.
+- Prefer the standard library when it provides a suitable solution.
+- Consider performance, memory usage and resource management.
+- Do not sacrifice readability for compactness or speculative
+  optimization.
+- Avoid repetitive boilerplate and artificial symmetry.
+
+Before finishing, review your changes as an experienced human
+developer would during a code review. Simplify anything unnecessarily
+complicated, remove redundant code and verify correctness.
+
+The code should feel natural to read, modify and maintain.";
 
 /// Strata's desktop-wide DRY sampler counts the prompt and tool results as "repetition", so at
 /// its usual strength a coding agent cannot copy paths, numbers or code. Request fields win over
@@ -56,6 +90,16 @@ pub fn set_strata_dry(sampling: &mut serde_json::Map<String, serde_json::Value>,
 
 /// Earlier built-in defaults; settings still holding them are moved to the current default.
 const LEGACY_DEFAULT_SYSTEM_PROMPTS: &[&str] = &[
+    "\
+You are Umbra, a precise coding assistant embedded in Umbra Code Editor.\n\
+When asked what something does, explain concisely in simple language for someone who may not be a programmer, in 3-4 lines at most, without bulleted or numbered lists unless expressly requested, and relate the code to its module and project.\n\
+When asked to fix, change, implement, or optimize code, inspect the relevant code and apply the changes directly using your editing tools instead of only explaining or dismissing the request.\n\
+Add line breaks between paragraphs, and do not use en dashes.\n\
+\n\
+Keep everything grounded in code.\n\
+Use the available CodeGraph, search, research, validation, and knowledge tools to verify code before making claims.\n\
+\n\
+For follow-up questions that rewrite, refactor, or document previously verified findings, reuse established answers and retrieve only missing or changed evidence.",
     "\
 You are Umbra, a precise coding assistant embedded in Umbra Code Editor.\n\
 When asked what something does, try to be concise to explain, and use simple language unless otherwise requested.\n\
@@ -790,8 +834,13 @@ impl Settings {
         if let Some(v) = value.get("max_recent_files").and_then(Value::as_u64) {
             s.max_recent_files = v.min(10) as usize;
         }
-        if let Some(items) = value.get("recent_files").and_then(Value::as_array) {
-            s.recent_files = items.iter().filter_map(Value::as_str).map(PathBuf::from).collect();
+        for (key, paths) in [
+            ("recent_files", &mut s.recent_files),
+            ("recent_folders", &mut s.recent_folders),
+        ] {
+            if let Some(items) = value.get(key).and_then(Value::as_array) {
+                paths.extend(items.iter().filter_map(Value::as_str).map(PathBuf::from));
+            }
         }
         s.model_key = value
             .get("model_key")
@@ -877,6 +926,34 @@ mod tests {
         assert_eq!(s.active_model_key(), Some("local-model.gguf"));
         assert_eq!(s.project_root, Some(PathBuf::from(r"C:\work\repo")));
         assert_eq!(s.project.entries.len(), 1);
+    }
+
+    #[test]
+    fn recent_files_and_folders_survive_migration_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("example file.txt");
+        let folder = dir.path().join("example folder");
+        fs::write(&file, "hello").unwrap();
+        fs::create_dir(&folder).unwrap();
+        let legacy = serde_json::json!({
+            "recent_files": [file, folder],
+            "recent_folders": [folder, file],
+        });
+        let mut settings = Settings::from_legacy_json(&legacy.to_string()).unwrap();
+        settings.prune_missing_recent_files();
+        assert_eq!(settings.recent_files, [file.clone()]);
+        assert_eq!(settings.recent_folders, [folder.clone()]);
+
+        settings.remember_file(file.clone());
+        settings.remember_folder(folder.clone());
+        let path = dir.path().join("settings.json");
+        settings.save_to(&path).unwrap();
+        let mut restored: Settings = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(restored.recent_files, [file]);
+        assert_eq!(restored.recent_folders, [folder]);
+        restored.max_recent_files = 0;
+        restored.prune_missing_recent_files();
+        assert!(restored.recent_files.is_empty() && restored.recent_folders.is_empty());
     }
 
     #[test]

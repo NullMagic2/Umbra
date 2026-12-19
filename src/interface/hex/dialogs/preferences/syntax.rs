@@ -262,7 +262,8 @@ impl Syntax {
         }
         populate(&self.elements, &names, Some(0), pick)?;
         for (key, view) in [("0", &self.primary), ("1", &self.secondary)] {
-            view.get_buffer().set_text(
+            update_buffer(
+                &view.get_buffer(),
                 &c.keywords
                     .get(key)
                     .map(|w| w.join("\n"))

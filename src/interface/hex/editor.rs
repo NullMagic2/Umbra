@@ -6,6 +6,57 @@ use super::*;
 use crate::model_changes::ModelChanges;
 use crate::document::EditorDocument;
 
+pub(super) fn changed_text<'a>(old: &str, text: &'a str) -> (std::ops::Range<usize>, &'a str) {
+    let prefix = old.bytes().zip(text.bytes())
+        .take_while(|(a, b)| a == b).count();
+    let start = old.floor_char_boundary(prefix);
+    let suffix = old[start..].bytes().rev().zip(text[start..].bytes().rev())
+        .take_while(|(a, b)| a == b).count();
+    let end = old.ceil_char_boundary(old.len() - suffix);
+    let new_end = text.len() - (old.len() - end);
+    (start..end, &text[start..new_end])
+}
+
+// Keep marks, tags and the current viewport outside the changed range.
+pub(super) fn update_buffer(buf: &tk::text_buffer::TextBuffer, text: &str) -> Result {
+    let image = buf.snapshot();
+    let (range, replacement) = changed_text(image.text(), text);
+    if !range.is_empty() || !replacement.is_empty() {
+        let start = image.iter_at_byte(range.start)?;
+        let end = image.iter_at_byte(range.end)?;
+        buf.replace(start, end, replacement)?;
+    }
+    Ok(())
+}
+
+// A real tab is already one native Backspace. For soft tabs, delete up to
+// the previous stop without consuming any text to the right of the caret.
+pub(super) fn indent_backspace(view: &TextView, mode: &crate::settings::IndentMode) -> Result<bool> {
+    let width = crate::editor_logic::indent_unit(mode).len();
+    if width <= 1 {
+        return Ok(false);
+    }
+    let buf = view.get_buffer();
+    let sel = buf.get_selection_bounds();
+    if sel.selected || sel.start.offset() == 0 {
+        return Ok(false);
+    }
+    let image = buf.snapshot();
+    let prev = image.iter_at_offset(sel.start.offset() as i64 - 1)?;
+    if image.character(prev)? != Some(' ') {
+        return Ok(false);
+    }
+    let first = image.iter_at_line(sel.start.get_line(&image)?);
+    let prefix = buf.get_text(first, prev, true)?;
+    if !prefix.bytes().all(|b| matches!(b, b' ' | b'\t')) {
+        return Ok(false);
+    }
+    // The space just before the caret always goes. Stop at a preceding hard tab.
+    let count = prefix.bytes().rev().take_while(|&b| b == b' ').count() % width + 1;
+    view.delete_from_cursor(tk::entry::EntryDeleteType::Characters, -(count as i32))?;
+    Ok(true)
+}
+
 // Only replace the touched lines. Keep a selection ending at column one
 // outside the next line, and preserve the direction of a reversed selection.
 pub(super) fn tab_key(view: &TextView, mode: &crate::settings::IndentMode, back: bool) -> Result {
@@ -78,6 +129,14 @@ pub(super) struct Page {
     pub selection: tk::gesture::GestureDrag,
     _scroll: tk::event_controller::EventControllerScroll,
 }
+pub(super) fn document_history(tx: &Sender) -> field_history::Action {
+    let sender = tx.clone();
+    Rc::new(move |redo| {
+        let _ = sender.send(Box::new(move |ui| ui.undo_document(redo)));
+        Ok(())
+    })
+}
+
 impl Page {
     fn populate(
         &self,
@@ -119,10 +178,10 @@ impl Page {
         self.gutter
             .widget()
             .set_visible(settings.show_line_numbers)?;
-        self.numbers(&doc.text, settings)
+        self.numbers(settings)
     }
-    fn numbers(&self, text: &str, settings: &Settings) -> Result {
-        let count = text.bytes().filter(|byte| *byte == b'\n').count() + 1;
+    fn numbers(&self, settings: &Settings) -> Result {
+        let count = self.editor.get_buffer().line_count();
         let buf = self.gutter.get_buffer();
         // The gutter holds one number per line and no trailing newline.
         let shown = if buf.character_count() == 0 {
@@ -144,7 +203,7 @@ impl Page {
                 }
                 let _ = write!(numbers, "{i:>width$}");
             }
-            buf.set_text(&numbers)?;
+            update_buffer(&buf, &numbers)?;
         }
         Ok(())
     }
@@ -154,7 +213,6 @@ impl Page {
         runtime: &ApplicationRuntime,
         clipboard: &tk::text_view::TextViewClipboardServices,
         tx: &Sender,
-        prompt: &TextView,
     ) -> Result<Rc<Self>> {
         let code = WidgetBox::new(BoxOrientation::Horizontal, 0);
 
@@ -195,8 +253,8 @@ impl Page {
         gutter_scroll.connect_scroll(move |d| {
             let _ = vertical.set_value(vertical.get_value() + d.y * 54.);
         });
-        menu::text_menus(runtime, &[&editor], prompt)?;
-        let selection = interaction::setup(&[(&editor, false)], tx)?.remove(0);
+        menu::text_menu(runtime, &editor, Some(document_history(tx)), None)?;
+        let selection = interaction::selection(&editor, None)?;
         let header = row();
         header
             .widget()
@@ -332,7 +390,41 @@ impl Ui {
         }
         Ok(())
     }
+    pub(super) fn refresh_edit(&mut self, index: usize) -> Result {
+        let doc = &self.model.documents()[index];
+        let Some(page) = self.pages.get(index).filter(|p| p.id == doc.id) else {
+            return self.refresh_tabs();
+        };
+        self.refresh_caption(index)?;
+        let active = index == self.model.active_index();
+        if page.language.borrow().as_ref() != Some(&doc.language) {
+            if active {
+                return self.load_tab();
+            }
+            return page.populate(doc, &self.model.settings, &self.tx);
+        }
+        update_buffer(&page.editor.get_buffer(), &doc.text)?;
+        // The normal commit handler schedules syntax work. The model already
+        // owns this edit, so don't record it again as keyboard input.
+        page.changed.set(false);
+        page.numbers(&self.model.settings)?;
+        if active {
+            self.refresh_changes()?;
+            self.update_indent();
+            self.caret = None;
+            self.update_position()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn undo(&mut self, redo: bool) -> Result {
+        if self.prompt.widget().is_focus() {
+            return (self.prompt_history)(redo);
+        }
+        self.undo_document(redo)
+    }
+
+    fn undo_document(&mut self, redo: bool) -> Result {
         self.sync()?;
         let recovery = self.model.settings.autosave_recovery;
         let doc = self.model.active_document_mut().unwrap();
@@ -344,7 +436,7 @@ impl Ui {
         } else if recovery {
             let _ = crate::session::write_recovery(doc);
         }
-        self.load_tab()?;
+        self.refresh_edit(self.model.active_index())?;
         let buf = self.page.editor.get_buffer();
         let pos = buf.iter_at_offset(offset as i64)?;
         buf.place_cursor(pos)?;
@@ -695,7 +787,6 @@ impl Ui {
                         &self.runtime,
                         &self.clipboard,
                         &self.tx,
-                        &self.prompt,
                     )?
                 };
                 page.populate(doc, &self.model.settings, &self.tx)?;
@@ -715,7 +806,7 @@ impl Ui {
             self.page.toolbar.borrow().hide()?;
         }
         self.page = self.pages[active].clone();
-        self.key_editor.replace(self.page.editor.clone());
+        self.input_page.replace(self.page.clone());
         self.update_indent();
         if self.tabs.current_page() != active as i32 {
             self.tabs.set_current_page(active as i32)?;
@@ -732,8 +823,7 @@ impl Ui {
         self.load_tab_inner(true)
     }
     pub(super) fn line_numbers(&self) -> Result {
-        let text = &self.model.active_document().unwrap().text;
-        self.page.numbers(text, &self.model.settings)
+        self.page.numbers(&self.model.settings)
     }
     pub(super) fn refresh_theme(&mut self) -> Result {
         let old = self.page.editor.get_buffer();
@@ -844,7 +934,15 @@ impl Ui {
                 image.iter_at_byte(span.end)?.offset(),
             ));
         }
+        Self::sync_tags(buf, ranges)
+    }
+
+    pub(super) fn sync_tags(
+        buf: &tk::text_buffer::TextBuffer,
+        mut ranges: Vec<(tk::text_tag::TextTagHandle, usize, usize)>,
+    ) -> Result {
         ranges.sort_unstable();
+        let image = buf.snapshot();
         let current = image.tag_intervals();
         let key = |r: &tk::text_buffer::TextTagRange| (r.tag, r.range.start, r.range.end);
         for r in current {
@@ -932,6 +1030,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn buffer_edits_preserve_unchanged_unicode_and_skip_identical_text() -> Result {
+        let buf = tk::text_buffer::TextBuffer::new();
+        for (before, after, replacement) in [
+            ("αé尾", "αè尾", "è"),
+            ("a😀b", "a🠀b", "🠀"),
+            ("α尾", "α🦀尾", "🦀"),
+            ("α🦀尾", "α尾", ""),
+            ("αα", "α", ""),
+            ("", "α", "α"),
+            ("α", "", ""),
+        ] {
+            buf.set_text(before)?;
+            let generation = buf.snapshot().text_generation();
+            assert_eq!(changed_text(before, after).1, replacement);
+            update_buffer(&buf, after)?;
+            update_buffer(&buf, after)?;
+            assert_eq!(buf.snapshot().text(), after);
+            assert_eq!(buf.snapshot().text_generation(), generation + 1);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn saved_ai_edits_round_trip_without_writing_during_undo() -> Result {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("demo.rs");
@@ -974,6 +1095,46 @@ mod tests {
         doc.set_text("different revision".into());
         assert_eq!(undo.step(&mut doc, true), None);
         assert_eq!(doc.text, "different revision");
+    }
+
+    #[test]
+    fn backspace_uses_previous_stop_and_preserves_text_after_caret() -> Result {
+        use crate::settings::IndentMode;
+        let view = TextView::new()?;
+        let buf = view.get_buffer();
+        for (prefix, width, expected) in [
+            ("        ", 4, "    "), ("      ", 4, "    "), ("  ", 4, ""),
+            ("    ", 2, "  "), ("      ", 3, "   "), ("\t    ", 4, "\t"),
+        ] {
+            buf.set_text(&format!("λ\n{prefix}  café"))?;
+            buf.place_cursor(buf.iter_at_offset((2 + prefix.len()) as i64)?)?;
+            assert!(indent_backspace(&view, &IndentMode::Spaces(width))?);
+            assert_eq!(buf.text(), format!("λ\n{expected}  café"));
+            assert_eq!(buf.cursor_position(), 2 + expected.len());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn backspace_defers_native_edits_outside_soft_indentation() -> Result {
+        use crate::settings::IndentMode;
+        let view = TextView::new()?;
+        let buf = view.get_buffer();
+        let mode = IndentMode::Spaces(4);
+        for (text, indent) in [
+            ("", &mode), ("code    ", &mode), ("λ\n", &mode), ("\t", &mode),
+            ("    ", &IndentMode::Disabled), ("\t", &IndentMode::Tabs),
+        ] {
+            buf.set_text(text)?;
+            buf.place_cursor(buf.end_iter())?;
+            assert!(!indent_backspace(&view, indent)?);
+            assert_eq!(buf.text(), text);
+        }
+        buf.set_text("    text")?;
+        buf.select_range(buf.iter_at_offset(4)?, buf.iter_at_offset(2)?)?;
+        assert!(!indent_backspace(&view, &mode)?);
+        assert!(buf.get_selection_bounds().selected);
+        Ok(())
     }
 
     #[test]
