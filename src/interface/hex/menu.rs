@@ -147,14 +147,15 @@ impl LanguageMenu {
 }
 
 pub(super) struct RecentMenus {
-    files: Menu,
-    folders: Menu,
+    env: MenuEnvironment,
+    files: MenuItem,
+    folders: MenuItem,
 }
 
 impl Ui {
     pub(super) fn refresh_recent(&self) -> Result {
         let s = &self.model.settings;
-        for (menu, paths, empty, folder) in [
+        for (parent, paths, empty, folder) in [
             (&self.recent.files, &s.recent_files, "file.no_recent", false),
             (
                 &self.recent.folders,
@@ -163,9 +164,9 @@ impl Ui {
                 true,
             ),
         ] {
-            for item in menu.shell().items() {
-                menu.shell().remove(&item)?;
-            }
+            // A previously displayed popup can retain its old native rows.
+            // Attach the complete replacement only once it is ready.
+            let menu = Menu::new(&self.recent.env)?;
             for (index, path) in paths
                 .iter()
                 .filter(|p| if folder { p.is_dir() } else { p.is_file() })
@@ -181,14 +182,14 @@ impl Ui {
                     let _ = tx.send(Box::new(move |ui| ui.open(&path)));
                 });
                 menu.shell().append(&item)?;
-                item.widget().show_all()?;
             }
             if menu.shell().items().is_empty() {
                 let item = MenuItem::new_with_label(crate::i18n::tr(s.ui_language, empty))?;
                 item.widget().set_sensitive(false)?;
                 menu.shell().append(&item)?;
-                item.widget().show_all()?;
             }
+            parent.set_submenu(Some(&menu))?;
+            menu.widget().show_all()?;
         }
         Ok(())
     }
@@ -268,16 +269,14 @@ pub(super) fn bar(
     let file = bar.shell().items()[0]
         .get_submenu()
         .ok_or("Missing File menu")?;
-    let recent = |key, index| -> Result<Menu> {
+    let recent = |key, index| -> Result<MenuItem> {
         let item = MenuItem::new_with_label(&format!("{}  ▸", title(key)))?;
-        let menu = Menu::new(&env)?;
-        item.set_submenu(Some(&menu))?;
         file.shell().insert(&item, index)?;
         item.widget().show_all()?;
-        menu.widget().show_all()?;
-        Ok(menu)
+        Ok(item)
     };
     let recents = RecentMenus {
+        env: env.clone(),
         files: recent("file.recent", 6)?,
         folders: recent("file.recent_folders", 7)?,
     };

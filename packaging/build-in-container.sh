@@ -16,11 +16,11 @@ curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profi
 
 # Keep HexTk outside the editor tree. Pin the source so a replaced GitHub
 # release cannot silently change the statically linked toolkit.
-hextk_commit=aa1ce65d4ee01e539442d660c14af0a67cbc6916
+hextk_commit=64baf3c2670d98c14b7ce8d103359b6a206ab088
 HEXTK_SDK_ROOT=$(mktemp -d)
 export HEXTK_SDK_ROOT
 if [[ -n "${HEXTK_SDK_DEB:-}" ]]; then
-    echo "8643aa9a3b95f20bf20be5a53d108683ec4ca490d0ac5b9bb03e1da21e32e144  $HEXTK_SDK_DEB" | sha256sum -c -
+    echo "e6ca0c3ef880946846e18cc6b2587e556e9f65ce0b5becbcea3c44e32f111c69  $HEXTK_SDK_DEB" | sha256sum -c -
     sdk=./usr/lib/x86_64-linux-gnu/hextk
     if rustc -vV | cmp -s - <(dpkg-deb --fsys-tarfile "$HEXTK_SDK_DEB" | tar -xOf - "$sdk/rustc.txt"); then
         dpkg-deb -x "$HEXTK_SDK_DEB" "$HEXTK_SDK_ROOT"

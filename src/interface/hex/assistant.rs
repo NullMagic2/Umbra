@@ -488,13 +488,9 @@ impl Ui {
         self.model_selector.set(
             self.models.iter().map(|m| m.label()).collect(), &key, &self.tx,
         )?;
-        self.tools.set(
-            &ToolExecutionMode::ALL
-                .iter()
-                .map(|m| m.label().to_owned())
-                .collect::<Vec<_>>(),
-            s.tool_execution_mode.label(),
-        )?;
+        let mode = s.tool_execution_mode;
+        self.tools.combo.set_active(Some(mode.index()))?;
+        self.tools.combo.widget().set_tooltip_text(Some(mode.label()))?;
         let vision = self.selected_model_supports_vision();
         let has_model = s.active_model_key().is_some();
         // Never lock out image attachments when a model is active; some providers

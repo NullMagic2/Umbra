@@ -73,7 +73,7 @@ To build the package yourself, run `./build_deb.sh`. A package only installs on 
 
 ### Linux
 
-For the latest text rendering and keyboard fixes, use libhextk-dev 0.6.0-30 or later. Install the Rust compiler listed in `/usr/lib/x86_64-linux-gnu/hextk/rustc.txt`, Cargo and a linker. Debian packaging also requires `dpkg-dev`. Release containers prepare the system SDK for their own toolchain before building Umbra. Running the installed editor requires neither Rust nor the SDK.
+For the dropdown and caret fixes, use [libhextk-dev 0.6.0-31](https://github.com/NullMagic2/HexTk/releases/tag/v0.6.0-31) or later. Install the Rust compiler listed in `/usr/lib/x86_64-linux-gnu/hextk/rustc.txt`, Cargo and a linker. Debian packaging also requires `dpkg-dev`. Release containers prepare the system SDK for their own toolchain before building Umbra. Running the installed editor requires neither Rust nor the SDK.
 
 Then:
 

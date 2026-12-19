@@ -414,12 +414,19 @@ impl Ui {
             .widget()
             .set_size_request(CAPTION_WIDTH, 34)?;
         let tools = Selector::new(&modes, 80)?;
+        for mode in ToolExecutionMode::ALL {
+            tools.combo.append_text(mode.label())?;
+        }
         let choose = tx.clone();
         tools.changed(move |i| {
             let _ = choose.send(Box::new(move |ui| {
-                ui.model.settings.tool_execution_mode = ToolExecutionMode::from_index(i);
-                ui.model.save_settings()?;
-                ui.update_model()
+                let mode = ToolExecutionMode::from_index(i);
+                if ui.model.settings.tool_execution_mode != mode {
+                    ui.model.settings.tool_execution_mode = mode;
+                    ui.model.save_settings()?;
+                    ui.tools.combo.widget().set_tooltip_text(Some(mode.label()))?;
+                }
+                Ok(())
             }));
         });
         let buttons = WidgetBox::new(BoxOrientation::Horizontal, 3);
