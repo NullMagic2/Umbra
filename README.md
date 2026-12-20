@@ -8,6 +8,8 @@ On Linux, Umbra statically links the system HexTk SDK and runs on Wayland, X11 a
 
 The HexTk interface has a project and symbol tree on the left, a tabbed editor in the center and Umbra Agent on the right. It includes closable tabs, line numbers, syntax highlighting, undo and redo, find and replace, folder navigation, session recovery and a streaming assistant. Use **Ctrl+,** for Preferences and **Ctrl+Enter** to send a message. Use **Ctrl++** and **Ctrl+−** to zoom text. In file dialogs, click the location or press **Ctrl+L** to edit or copy it. Use **Alt+Left** and **Alt+Right** to navigate folder history.
 
+In text fields, use **Alt+Left** or **Alt+Right** to move one word at a time. Hold the arrow to repeat, or add **Shift** to select by word. These shortcuts work on X11 and Wayland, including in the read-only agent transcript. **Ctrl+Left** and **Ctrl+Right** still work.
+
 An asterisk marks each tab with unsaved changes. Use **Ctrl+S** to save the active file, **Ctrl+Shift+S** for Save As, or **File → Save All** (**Ctrl+Alt+S**) to save every modified tab. Umbra asks for a path for untitled files and confirms before overwriting external edits. Cancelling stops the remaining saves. Files already saved stay saved.
 
 While Umbra Agent is working, **Send** or **Ctrl+Enter** steers the current task with your new instructions.
@@ -73,7 +75,7 @@ To build the package yourself, run `./build_deb.sh`. A package only installs on 
 
 ### Linux
 
-For repeating undo and redo shortcuts on Wayland, use [libhextk-dev 0.6.0-33](https://github.com/NullMagic2/HexTk/releases/tag/v0.6.0-33) or later. Install the Rust compiler listed in `/usr/lib/x86_64-linux-gnu/hextk/rustc.txt`, Cargo and a linker. Debian packaging also requires `dpkg-dev`. Release containers prepare the system SDK for their own toolchain before building Umbra. Running the installed editor requires neither Rust nor the SDK.
+For word navigation and the latest text selection fixes, use [libhextk-dev 0.6.0-35](https://github.com/NullMagic2/HexTk/releases/tag/v0.6.0-35) or later. Install the Rust compiler listed in `/usr/lib/x86_64-linux-gnu/hextk/rustc.txt`, Cargo and a linker. Debian packaging also requires `dpkg-dev`. Release containers prepare the system SDK for their own toolchain before building Umbra. Running the installed editor requires neither Rust nor the SDK.
 
 Then:
 
