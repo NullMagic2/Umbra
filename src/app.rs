@@ -179,6 +179,28 @@ impl AppModel {
         }))
     }
 
+    /// Return the previous version for undo only when the displayed text changed.
+    pub fn refresh_clean_document(&mut self, index: usize) -> io::Result<Option<EditorDocument>> {
+        let doc = &mut self.documents[index];
+        let Some(path) = doc.path.as_ref() else { return Ok(None) };
+        if doc.dirty || !doc.changed_externally() {
+            return Ok(None);
+        }
+        let mut disk = EditorDocument::open(doc.id, path)?;
+        if disk.text == doc.text {
+            doc.last_disk_modified = disk.last_disk_modified;
+            doc.encoding = disk.encoding;
+            doc.line_ending = disk.line_ending;
+            return Ok(None);
+        }
+        if doc.manual_language {
+            disk.set_manual_language(doc.language.clone());
+        }
+        disk.model_changes = doc.model_changes.model_edit(&doc.text, &disk.text).into();
+        self.graph.record_saved(path, &disk.text);
+        Ok(Some(std::mem::replace(doc, disk)))
+    }
+
     /// Both edit tools use the editor’s encoding, line endings, recovery and save behavior.
     pub fn apply_ai_edit(&mut self, path: &Path, content: String, save: bool) -> Result<serde_json::Value, String> {
         let path = crate::directory_access::normalize(path).map_err(|e| e.to_string())?;
@@ -201,6 +223,9 @@ impl AppModel {
                 self.documents.len() - 1
             }
         };
+        if self.documents[index].needs_overwrite_confirmation() {
+            return Err(format!("{} has unsaved edits and changed on disk. Resolve the conflict in Umbra first.", path.display()));
+        }
         self.update_text_at(index, content, true).map_err(|e| e.to_string())?;
         let error = if save { self.save_document_at(index).err().map(|e| e.to_string()) } else { None };
         let doc = &self.documents[index];
@@ -736,6 +761,9 @@ impl AppModel {
                         || std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()).starts_with(scope)
                 });
             if inside {
+                if self.documents[i].needs_overwrite_confirmation() {
+                    return Err(format!("{} changed on disk. Resolve the conflict in Umbra before building.", self.documents[i].file_name()));
+                }
                 let p = self.save_document_at(i).map_err(|e| e.to_string())?;
                 saved.push(p);
                 updated.push((i, self.documents[i].display_name()));
@@ -1237,6 +1265,47 @@ mod tests {
         m.sync_active_text("fn a(){}".into()).unwrap();
         assert!(m.save_active_as(dir.path()).is_err());
         assert!(m.active_document().unwrap().path.is_none());
+    }
+
+    #[test]
+    fn command_edits_refresh_clean_tabs_and_preserve_conflicting_drafts() {
+        let dir = tempdir().unwrap();
+        let launch = dir.path().join("launch.py");
+        let other = dir.path().join("browse.py");
+        let mut app = model();
+        app.settings.autosave_recovery = false;
+        for path in [&launch, &other] {
+            fs::write(path, "\"\"\"Old header\"\"\"\n").unwrap();
+            app.open_document(path).unwrap();
+        }
+        app.sync_active_text("# My draft\n".into()).unwrap();
+        let id = app.documents[0].id;
+        app.documents[0].set_manual_language("Plain Text".into());
+        for path in [&launch, &other] {
+            fs::write(path, "# New header\r\ndef updated(): pass\r\n").unwrap();
+            // Replacing a file can also move its modification time backwards.
+            let stamp = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+            fs::File::options().write(true).open(path).unwrap().set_modified(stamp).unwrap();
+        }
+
+        let previous = app.refresh_clean_document(0).unwrap().unwrap();
+        assert_eq!(previous.text, "\"\"\"Old header\"\"\"\n");
+        assert_eq!(app.active_index(), 1);
+        let doc = &app.documents[0];
+        assert_eq!(doc.id, id);
+        assert_eq!(doc.language, "Plain Text");
+        assert_eq!(doc.line_ending, crate::document::LineEnding::CrLf);
+        assert!(!doc.dirty && !doc.changed_externally());
+        assert_eq!(app.current_file_text(&launch).unwrap(), "# New header\ndef updated(): pass\n");
+        assert_eq!(app.agent_open_code_file(&launch)["symbols"][0]["name"], "updated");
+        assert!(app.refresh_clean_document(0).unwrap().is_none());
+
+        assert!(app.refresh_clean_document(1).unwrap().is_none());
+        assert!(app.active_document().unwrap().needs_overwrite_confirmation());
+        assert!(app.apply_ai_edit(&other, "overwrite".into(), true).is_err());
+        assert!(app.save_dirty_in_scope(dir.path()).is_err());
+        assert_eq!(app.current_file_text(&other).unwrap(), "# My draft\n");
+        assert_eq!(fs::read_to_string(&other).unwrap(), "# New header\r\ndef updated(): pass\r\n");
     }
 
     #[test]

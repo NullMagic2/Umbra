@@ -607,11 +607,17 @@ impl Ui {
             AgentEvent::ToolStarted { name, args } => self.log.tool_started(&name, &args),
             AgentEvent::ToolFinished {
                 name, ok, summary, ..
-            } => self.log.tool_finished(&format!(
-                "{} {name}  {}",
-                if ok { "✓" } else { "!" },
-                summary.unwrap_or_default()
-            )),
+            } => {
+                // A failed or cancelled script can still have written part of a batch.
+                if name == "run_command" {
+                    self.refresh_command_edits()?;
+                }
+                self.log.tool_finished(&format!(
+                    "{} {name}  {}",
+                    if ok { "✓" } else { "!" },
+                    summary.unwrap_or_default()
+                ));
+            }
             AgentEvent::ValidationFindings(items) => {
                 self.model.validation_findings = items;
                 self.model.validation_generation += 1;
@@ -636,6 +642,30 @@ impl Ui {
         }
         Ok(())
     }
+    fn refresh_command_edits(&mut self) -> Result {
+        self.sync_all_pages()?;
+        let active = self.model.active_index();
+        for i in 0..self.model.documents().len() {
+            match self.model.refresh_clean_document(i) {
+                Ok(Some(old)) => {
+                    let history = self.history.entry(old.id).or_default();
+                    history.push(old.text, old.model_changes, old.dirty);
+                    self.mark_history_saved(i);
+                    self.refresh_edit(i)?;
+                    if i == active {
+                        self.refresh_saved_outline()?;
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let name = self.model.documents()[i].file_name();
+                    self.append(&format!("\nCould not refresh {name}: {e}\n"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn agent_context(&self) -> EditorAgentContext {
         self.model.build_agent_context(self.selection(), None)
     }
@@ -672,6 +702,7 @@ impl Ui {
     }
 
     fn start_agent_turn(&mut self, prompt: String, images: Vec<ImageAttachment>) -> Result {
+        self.refresh_command_edits()?;
         let info = self.selected_model().cloned();
         let vision = self.selected_model_supports_vision() || !images.is_empty();
         let context = self.agent_context();

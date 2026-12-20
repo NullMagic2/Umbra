@@ -8,7 +8,7 @@ On Linux, Umbra statically links the system HexTk SDK and runs on Wayland, X11 a
 
 The HexTk interface has a project and symbol tree on the left, a tabbed editor in the center and Umbra Agent on the right. It includes closable tabs, line numbers, syntax highlighting, undo and redo, find and replace, folder navigation, session recovery and a streaming assistant. Use **Ctrl+,** for Preferences and **Ctrl+Enter** to send a message. Use **Ctrl++** and **Ctrl+−** to zoom text. In file dialogs, click the location or press **Ctrl+L** to edit or copy it. Use **Alt+Left** and **Alt+Right** to navigate folder history.
 
-In text fields, use **Alt+Left** or **Alt+Right** to move one word at a time. Hold the arrow to repeat, or add **Shift** to select by word. These shortcuts work on X11 and Wayland, including in the read-only agent transcript. **Ctrl+Left** and **Ctrl+Right** still work.
+In text fields, use **Alt+Left** or **Alt+Right** to move one word at a time. Hold the arrow to repeat, or add **Shift** to select by word. These shortcuts work on X11 and Wayland, including in the read-only agent transcript. Alt+arrows stop at the current line’s edges. **Ctrl+Left** and **Ctrl+Right** can cross lines.
 
 An asterisk marks each tab with unsaved changes. Use **Ctrl+S** to save the active file, **Ctrl+Shift+S** for Save As, or **File → Save All** (**Ctrl+Alt+S**) to save every modified tab. Umbra asks for a path for untitled files and confirms before overwriting external edits. Cancelling stops the remaining saves. Files already saved stay saved.
 
@@ -54,6 +54,8 @@ Choose **Tools → Preferences → General settings → AI edits**. One choice a
 
 These controls apply to `edit_module` and `write_file`. In manual and ask modes, assistant builds use the current files on disk and the assistant cannot force a pending tab to save. External commands and programs can still write files. Recovery snapshots are separate from saving the original file.
 
+When an agent command changes files on disk, Umbra refreshes the affected tabs that have no unsaved edits. You can undo and redo each refresh. If a tab has unsaved edits, Umbra keeps your draft and asks before you overwrite the disk copy.
+
 ## CodeGraph and Qwen 4
 
 CodeGraph indexes Rust, Python, C, C++ and Pascal. When a usable outline is available, even a small file read without a line range returns symbols first. The assistant can fetch just a function with `codegraph_symbol_source` or request specific lines. Pending edits are included in the index.
@@ -75,7 +77,7 @@ To build the package yourself, run `./build_deb.sh`. A package only installs on 
 
 ### Linux
 
-For word navigation and the latest text selection fixes, use [libhextk-dev 0.6.0-35](https://github.com/NullMagic2/HexTk/releases/tag/v0.6.0-35) or later. Install the Rust compiler listed in `/usr/lib/x86_64-linux-gnu/hextk/rustc.txt`, Cargo and a linker. Debian packaging also requires `dpkg-dev`. Release containers prepare the system SDK for their own toolchain before building Umbra. Running the installed editor requires neither Rust nor the SDK.
+For word navigation and the latest text selection fixes, use [libhextk-dev 0.6.0-36](https://github.com/NullMagic2/HexTk/releases/tag/v0.6.0-36) or later. Install the Rust compiler listed in `/usr/lib/x86_64-linux-gnu/hextk/rustc.txt`, Cargo and a linker. Debian packaging also requires `dpkg-dev`. Release containers prepare the system SDK for their own toolchain before building Umbra. Running the installed editor requires neither Rust nor the SDK.
 
 Then:
 

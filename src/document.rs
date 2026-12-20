@@ -185,7 +185,7 @@ impl EditorDocument {
         let Some(last) = self.last_disk_modified else { return false };
         fs::metadata(path)
             .and_then(|m| m.modified())
-            .map(|now| now > last)
+            .map(|now| now != last)
             .unwrap_or(false)
     }
 }
