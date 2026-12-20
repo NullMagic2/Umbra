@@ -82,11 +82,11 @@ impl Ui {
         if self.transcript.get_buffer().get_selection_bounds().selected {
             return Ok(());
         }
-        self.log.toggle(offset);
-        let text = &self.log.displayed;
-        let Some((byte, _)) = text.char_indices().nth(offset) else {
+        let Some((byte, _)) = self.log.displayed.char_indices().nth(offset) else {
             return Ok(());
         };
+        self.log.toggle(byte);
+        let text = &self.log.displayed;
         let Some((range, target)) = self
             .log
             .format

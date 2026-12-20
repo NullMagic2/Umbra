@@ -428,6 +428,7 @@ pub fn is_qwen4(name: &str) -> bool {
 #[serde(default)]
 pub struct Settings {
     pub smart_indent: IndentMode,
+    pub detect_indentation: bool,
     pub show_line_numbers: bool,
     pub max_recent_files: usize,
     pub recent_files: Vec<PathBuf>,
@@ -515,6 +516,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             smart_indent: IndentMode::Spaces(4),
+            detect_indentation: false,
             show_line_numbers: true,
             max_recent_files: 10,
             recent_files: Vec::new(),

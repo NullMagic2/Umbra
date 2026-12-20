@@ -65,6 +65,16 @@ impl ProgressUpdate {
         Ok(update)
     }
 
+    pub fn checklist(&self) -> String {
+        self.milestones.iter().map(|milestone| {
+            let marker = match milestone.status {
+                MilestoneStatus::Pending => "[ ]", MilestoneStatus::InProgress => "[>]",
+                MilestoneStatus::Completed => "[✓]", MilestoneStatus::Blocked => "[!]",
+            };
+            format!("{marker} {}", milestone.label)
+        }).collect::<Vec<_>>().join("\n")
+    }
+
     pub fn completed(&self) -> usize {
         self.milestones.iter().filter(|m| m.status == MilestoneStatus::Completed).count()
     }
@@ -121,6 +131,7 @@ mod tests {
         ]})).unwrap();
         assert_eq!(update.completed(), 1);
         assert_eq!(update.percent(), 33);
+        assert_eq!(update.checklist(), "[✓] Inspect\n[>] Fix\n[!] Test");
     }
 
     #[test]

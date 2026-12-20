@@ -2,6 +2,8 @@ use super::*;
 use crate::settings;
 mod commands;
 pub(super) use commands::CommandState;
+mod progress;
+pub(super) use progress::ProgressView;
 mod picker;
 mod preferences;
 use picker::Picker;

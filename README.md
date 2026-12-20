@@ -10,6 +10,8 @@ The HexTk interface has a project and symbol tree on the left, a tabbed editor i
 
 In text fields, use **Alt+Left** or **Alt+Right** to move one word at a time. Hold the arrow to repeat, or add **Shift** to select by word. These shortcuts work on X11 and Wayland, including in the read-only agent transcript. Alt+arrows stop at the current line’s edges. **Ctrl+Left** and **Ctrl+Right** can cross lines.
 
+In **Tools → Preferences → General settings → Indentation**, **Use tabs** inserts a literal tab and **Use spaces** advances to the next tab stop at the chosen width. Enable **Detect indentation from file** to follow the document instead. For ambiguous or single-space indentation, Umbra uses your configured preference. Changing the setting leaves existing text untouched.
+
 An asterisk marks each tab with unsaved changes. Use **Ctrl+S** to save the active file, **Ctrl+Shift+S** for Save As, or **File → Save All** (**Ctrl+Alt+S**) to save every modified tab. Umbra asks for a path for untitled files and confirms before overwriting external edits. Cancelling stops the remaining saves. Files already saved stay saved.
 
 While Umbra Agent is working, **Send** or **Ctrl+Enter** steers the current task with your new instructions.
@@ -56,6 +58,12 @@ These controls apply to `edit_module` and `write_file`. In manual and ask modes,
 
 When an agent command changes files on disk, Umbra refreshes the affected tabs that have no unsaved edits. You can undo and redo each refresh. If a tab has unsaved edits, Umbra keeps your draft and asks before you overwrite the disk copy.
 
+## Following the agent
+
+Press **Ctrl+T** to show or hide thinking across the conversation. Click a **Thinking** or **Tools** heading to fold just that section. Consecutive tool calls share a heading with a count and an exclamation mark if a call failed. Folding only changes what you see.
+
+When the agent reports milestones, a progress window opens with the plan, elapsed time, and current activity. **Hide** keeps the task running. Reopen the window from **Agent → Task progress** or use **Stop task** to cancel.
+
 ## CodeGraph and Qwen 4
 
 CodeGraph indexes Rust, Python, C, C++ and Pascal. When a usable outline is available, even a small file read without a line range returns symbols first. The assistant can fetch just a function with `codegraph_symbol_source` or request specific lines. Pending edits are included in the index.
@@ -77,7 +85,7 @@ To build the package yourself, run `./build_deb.sh`. A package only installs on 
 
 ### Linux
 
-For word navigation and the latest text selection fixes, use [libhextk-dev 0.6.0-36](https://github.com/NullMagic2/HexTk/releases/tag/v0.6.0-36) or later. Install the Rust compiler listed in `/usr/lib/x86_64-linux-gnu/hextk/rustc.txt`, Cargo and a linker. Debian packaging also requires `dpkg-dev`. Release containers prepare the system SDK for their own toolchain before building Umbra. Running the installed editor requires neither Rust nor the SDK.
+For the Wayland refresh fix and word navigation, use [libhextk-dev 0.6.0-37](https://github.com/NullMagic2/HexTk/releases/tag/v0.6.0-37) or later. Install the Rust compiler listed in `/usr/lib/x86_64-linux-gnu/hextk/rustc.txt`, Cargo and a linker. Debian packaging also requires `dpkg-dev`. Release containers prepare the system SDK for their own toolchain before building Umbra. Running the installed editor requires neither Rust nor the SDK.
 
 Then:
 

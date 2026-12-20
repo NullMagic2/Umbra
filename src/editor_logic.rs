@@ -50,7 +50,8 @@ pub fn document_indent(text: &str, fallback: &IndentMode) -> IndentMode {
     if spaces > tabs {
         // Prefer the smaller step on a tie with a deeper continuation line.
         if let Some(width) = (1..widths.len()).rev().max_by_key(|&n| widths[n])
-            && widths[width] != 0
+            // A single space may just be alignment. Keep the configured fallback.
+            && width > 1 && widths[width] != 0
         {
             return IndentMode::Spaces(width as u8);
         }
@@ -67,11 +68,12 @@ pub fn indent_unit(mode: &IndentMode) -> &'static str {
     }
 }
 
-/// Complete a partial level when the caret is still in the left margin.
+/// A literal tab starts a new column interval, even after text.
 pub fn tab_insert(prefix: &str, mode: &IndentMode) -> &'static str {
     let unit = indent_unit(mode);
-    if !unit.is_empty() && matches!(mode, IndentMode::Spaces(_)) && prefix.trim_matches(' ').is_empty() {
-        &unit[prefix.len() % unit.len()..]
+    if !unit.is_empty() && matches!(mode, IndentMode::Spaces(_)) {
+        let column = prefix.rsplit('\t').next().unwrap_or_default().chars().count();
+        &unit[column % unit.len()..]
     } else {
         unit
     }
@@ -185,6 +187,31 @@ mod tests {
         assert_eq!(document_indent("a\n  b\n    c\n  d", &IndentMode::Tabs), IndentMode::Spaces(2));
         assert_eq!(document_indent("a\r\n\tb\r\n\t\tc", &mode), IndentMode::Tabs);
         assert_eq!(document_indent(python, &IndentMode::Disabled), IndentMode::Disabled);
+    }
+
+    #[test]
+    fn one_space_steps_keep_the_configured_indent_after_outdenting() {
+        let js = "class Media {\n constructor() {\n  if (ready) {\n   start()\n  }\n }\n}";
+        let flush = js.replace(" constructor", "constructor");
+        for text in [js, flush.as_str()] {
+            for mode in [IndentMode::Tabs, IndentMode::Spaces(4), IndentMode::Spaces(1)] {
+                assert_eq!(document_indent(text, &mode), mode);
+            }
+        }
+        let start = flush.find("constructor").unwrap();
+        let caret = Selection { start, end: start };
+        let mode = document_indent(js, &IndentMode::Tabs);
+        let edit = tab(&flush, caret, &mode, false);
+        assert_eq!(edit.text, js.replace(" constructor", "\tconstructor"));
+    }
+
+    #[test]
+    fn tab_advances_to_the_next_stop_after_text() {
+        let spaces = IndentMode::Spaces(4);
+        assert_eq!(tab_insert("abc", &spaces), " ");
+        assert_eq!(tab_insert("café", &spaces), "    ");
+        assert_eq!(tab_insert("x\tab", &spaces), "  ");
+        assert_eq!(tab_insert("abc", &IndentMode::Tabs), "\t");
     }
 
     #[test]

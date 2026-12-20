@@ -348,6 +348,8 @@ pub(super) fn bar(
             ("Refresh models", Ui::refresh_models),
             ("Load model", |ui| ui.model_lifecycle(true)),
             ("Unload model", |ui| ui.model_lifecycle(false)),
+            ("Task progress", Ui::show_progress),
+            ("Toggle thinking    Ctrl+T", Ui::toggle_thinking),
             ("Compact conversation", Ui::compact_conversation),
             ("Clear", Ui::clear_conversation),
         ],

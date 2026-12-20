@@ -134,6 +134,7 @@ struct Ui {
     model_refresh: u64,
     cancel: Option<Arc<AtomicBool>>,
     agent_running: bool,
+    progress: Option<dialogs::ProgressView>,
     commands: dialogs::CommandState,
     pending_steer: Option<(String, Vec<ImageAttachment>)>,
     images: Vec<ImageAttachment>,
@@ -598,13 +599,7 @@ impl Ui {
             "Send a message or interrupt the current reply and steer it (Ctrl+Enter)",
         ))?;
         control(
-            action(&controls, "Cancel", &tx, |ui| {
-                ui.pending_steer = None;
-                if let Some(cancel) = &ui.cancel {
-                    cancel.store(true, Ordering::Relaxed);
-                }
-                Ok(())
-            })?,
+            action(&controls, "Cancel", &tx, Self::cancel_task)?,
             "compact",
             84,
             Some("process-stop"),
@@ -709,6 +704,7 @@ impl Ui {
             model_refresh: 0,
             next_discovery: None,
             agent_running: false,
+            progress: None,
             commands: Default::default(),
             pending_steer: None,
             images: vec![],
@@ -798,6 +794,7 @@ impl Ui {
                 0x2c => Ui::settings,
                 0x67 | 0x47 => Ui::goto_line,
                 0x66 | 0x46 | 0x68 | 0x48 => Ui::find_dialog,
+                0x74 | 0x54 if !shift && e.state & tk::accelerator::ACCEL_ALT == 0 => Ui::toggle_thinking,
                 0xff0d => Ui::send,
                 0x71 | 0x51 => Ui::quit,
                 _ => return false,
@@ -952,16 +949,23 @@ pub fn run(model: AppModel) -> Result {
             }
         }
         ui.dialogs.retain(|w| !w.window().widget().is_destroyed());
-        if transcript { ui.poll_models(); }
+        if transcript {
+            ui.poll_models();
+            if ui.agent_running && let Some(view) = &mut ui.progress
+                && let Err(e) = view.tick()
+            {
+                ui.status(e.to_string());
+            }
+        }
         if ui.log.dirty && transcript {
             let buf = ui.transcript.get_buffer();
-            let title = crate::i18n::tr(ui.model.settings.ui_language, "agent.thinking");
+            let preserve_scroll = std::mem::take(&mut ui.log.preserve_scroll);
             let previous = std::mem::take(&mut ui.log.format.spans);
-            let text = ui.log.render(title, ui.cancel.is_some());
+            let text = ui.log.render(ui.model.settings.ui_language, ui.cancel.is_some());
             match ui.log.format.update(&buf, &ui.log.displayed, &text, &previous) {
                 Ok(()) => {
                     ui.log.displayed = text;
-                    if ui.model.settings.autoscroll {
+                    if ui.model.settings.autoscroll && !preserve_scroll {
                         let _ = ui
                             .transcript
                             .scroll_to_iter(buf.end_iter(), 0., true, 0., 1.);

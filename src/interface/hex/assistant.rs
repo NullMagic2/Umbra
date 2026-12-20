@@ -527,6 +527,9 @@ impl Ui {
         if self.cancel.is_some() {
             return Err("Cancel the current task before clearing the conversation.".into());
         }
+        if let Some(view) = self.progress.take() {
+            view.close();
+        }
         self.log = Default::default();
         self.log.dirty = true;
         self.model.clear_conversation();
@@ -599,11 +602,30 @@ impl Ui {
     fn append(&mut self, text: &str) {
         self.log.append(text);
     }
+    pub(super) fn toggle_thinking(&mut self) -> Result {
+        self.log.toggle_thinking();
+        Ok(())
+    }
+    pub(super) fn cancel_task(&mut self) -> Result {
+        self.pending_steer = None;
+        if let Some(cancel) = &self.cancel {
+            cancel.store(true, Ordering::Relaxed);
+            if self.agent_running && let Some(view) = &self.progress {
+                view.activity("Cancelling…")?;
+            }
+        }
+        Ok(())
+    }
     fn event(&mut self, event: AgentEvent) -> Result {
         match event {
             AgentEvent::Reasoning(text) => self.log.reasoning(&text),
             AgentEvent::Delta(text) => self.log.delta(&text),
-            AgentEvent::Progress(msg) => self.status(msg),
+            AgentEvent::Progress(msg) => {
+                if self.agent_running && let Some(view) = &self.progress {
+                    view.activity(&msg)?;
+                }
+                self.status(msg);
+            }
             AgentEvent::ToolStarted { name, args } => self.log.tool_started(&name, &args),
             AgentEvent::ToolFinished {
                 name, ok, summary, ..
@@ -612,23 +634,27 @@ impl Ui {
                 if name == "run_command" {
                     self.refresh_command_edits()?;
                 }
+                if self.agent_running && let Some(view) = &self.progress {
+                    view.activity(summary.as_deref().unwrap_or(if ok {
+                        "Step finished. Waiting for AI…"
+                    } else {
+                        "Step failed. Waiting for AI…"
+                    }))?;
+                }
                 self.log.tool_finished(&format!(
                     "{} {name}  {}",
                     if ok { "✓" } else { "!" },
                     summary.unwrap_or_default()
-                ));
+                ), ok);
             }
             AgentEvent::ValidationFindings(items) => {
                 self.model.validation_findings = items;
                 self.model.validation_generation += 1;
             }
-            AgentEvent::MilestoneProgress(p) => self.status(format!(
-                "{}  {}/{}  {}",
-                p.title,
-                p.completed(),
-                p.milestones.len(),
-                p.message
-            )),
+            AgentEvent::MilestoneProgress(p) if self.agent_running => {
+                self.log.finish_round();
+                self.update_progress(p)?;
+            }
             AgentEvent::ReportSaved(path) => {
                 self.append(&format!("\nReport saved to {}\n", path.display()))
             }
@@ -723,6 +749,9 @@ impl Ui {
         dirs.save_mode = settings.ai_save_mode;
         let graph = m.graph_snapshot();
         let mut history = m.conversation.clone();
+        if let Some(view) = &mut self.progress {
+            view.begin_message()?;
+        }
         self.grants.clear();
         let cancel = agent::shared_cancel_flag();
         self.cancel = Some(cancel.clone());
@@ -787,6 +816,9 @@ impl Ui {
                 ui.cancel = None;
                 ui.log.finish();
                 ui.grants.clear();
+                if let Some(view) = &mut ui.progress && let Err(e) = view.finish(&result) {
+                    ui.status(e.to_string());
+                }
                 if let Some((steer_prompt, steer_images)) = ui.pending_steer.take() {
                     ui.log.user(&steer_prompt, steer_images.len());
                     ui.status("Steering…");

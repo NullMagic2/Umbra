@@ -1168,16 +1168,18 @@ impl AgentClient {
                     call.id
                 };
                 let tool_started = Instant::now();
-                emit(AgentEvent::ToolStarted {
-                    name: call.name.clone(),
-                    args: summarize_tool_args(&call.arguments),
-                });
-                if call.name != "update_progress" {
+                // The progress window receives a structured MilestoneProgress event.
+                // Keep the provider's tool exchange out of the visible transcript.
+                let show_tool = call.name != "update_progress";
+                if show_tool {
+                    emit(AgentEvent::ToolStarted {
+                        name: call.name.clone(),
+                        args: summarize_tool_args(&call.arguments),
+                    });
                     emit(AgentEvent::Progress(tool_running_label(&call.name, 0)));
                 }
                 let output = dispatch(&call.name, &call.arguments, emit);
                 let tool_elapsed = tool_started.elapsed().as_secs();
-                let (ok, summary) = summarize_tool_outcome(&call.name, &output.content, tool_elapsed);
                 if let Some(img) = output.attached_image {
                     captured_images.push(img);
                 }
@@ -1186,16 +1188,20 @@ impl AgentClient {
                     "tool_call_id": call_id,
                     "content": output.content,
                 }));
-                emit(AgentEvent::ToolFinished {
-                    name: call.name.clone(),
-                    ok,
-                    elapsed_secs: tool_elapsed,
-                    summary: summary.clone(),
-                });
-                check_cancel(cancel)?;
-                if let Some(done_msg) = tool_finished_progress(&call.name, ok, tool_elapsed, summary.as_deref()) {
-                    emit(AgentEvent::Progress(done_msg));
+                if show_tool {
+                    let (ok, summary) = summarize_tool_outcome(&call.name, &output.content, tool_elapsed);
+                    let progress = tool_finished_progress(&call.name, ok, tool_elapsed, summary.as_deref());
+                    emit(AgentEvent::ToolFinished {
+                        name: call.name,
+                        ok,
+                        elapsed_secs: tool_elapsed,
+                        summary,
+                    });
+                    if let Some(done_msg) = progress {
+                        emit(AgentEvent::Progress(done_msg));
+                    }
                 }
+                check_cancel(cancel)?;
             }
 
             if model_supports_vision && !captured_images.is_empty() {

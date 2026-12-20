@@ -95,3 +95,5 @@ menubar > menuitem { padding: 4px 9px; }
 #documentClose { padding: 0 4px; border: 0; background-color: transparent; font-size: 16px; }
 #documentClose:hover { background-color: #aeb8c6; }
 #selectionBar button { border: 0; border-radius: 6px; background-color: transparent; }
+progressbar trough { min-height: 8px; background-color: #c7ced9; border-radius: 4px; }
+progressbar progress { min-height: 8px; background-color: #3465b8; border-radius: 4px; }

@@ -1,5 +1,5 @@
 //! Modeless milestone popup. Closing it hides the view and leaves the task running.
-use crate::milestone_progress::{MilestoneStatus, ProgressUpdate};
+use crate::milestone_progress::ProgressUpdate;
 use std::time::Instant;
 use wxdragon::prelude::*;
 
@@ -84,14 +84,7 @@ impl ProgressView {
         self.title.wrap(450);
         self.frame.set_title(&format!("{} — Umbra progress", update.title));
         self.gauge.set_value(update.percent());
-        let rows = update.milestones.iter().map(|milestone| {
-            let marker = match milestone.status {
-                MilestoneStatus::Pending => "[ ]", MilestoneStatus::InProgress => "[>]",
-                MilestoneStatus::Completed => "[✓]", MilestoneStatus::Blocked => "[!]",
-            };
-            format!("{marker} {}", milestone.label)
-        }).collect::<Vec<_>>().join("\n");
-        self.list.change_value(&rows);
+        self.list.change_value(&update.checklist());
         self.activity.set_label(if update.message.is_empty() { "Working…" } else { &update.message });
         self.activity.wrap(450);
         self.update = Some(update);

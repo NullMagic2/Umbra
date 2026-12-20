@@ -501,11 +501,14 @@ impl Ui {
         });
     }
     pub(super) fn update_indent(&self) {
-        let text = self.page.editor.get_buffer().snapshot();
-        self.indent.replace(crate::editor_logic::document_indent(
-            text.text(),
-            &self.model.settings.smart_indent,
-        ));
+        let settings = &self.model.settings;
+        let mode = if settings.detect_indentation {
+            let text = self.page.editor.get_buffer().snapshot();
+            crate::editor_logic::document_indent(text.text(), &settings.smart_indent)
+        } else {
+            settings.smart_indent.clone()
+        };
+        self.indent.replace(mode);
     }
 
     pub(super) fn update_position(&mut self) -> Result {

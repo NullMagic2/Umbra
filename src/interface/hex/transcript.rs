@@ -1,6 +1,19 @@
 // The on-screen transcript is separate from the messages sent to a provider.
 use super::markdown::Formatting;
+use crate::i18n::{UiLanguage, tr};
 use std::ops::Range;
+
+struct ToolBlock {
+    range: Range<usize>,
+    calls: usize,
+    collapsed: bool,
+    failed: bool,
+}
+
+enum Section {
+    Thinking,
+    Tools(usize),
+}
 
 #[derive(Default)]
 struct Turn {
@@ -8,7 +21,7 @@ struct Turn {
     notes: String,
     expanded: bool,
     answer: String,
-    tools: Vec<Range<usize>>,
+    tools: Vec<ToolBlock>,
     inline: bool,
     pending: String,
 }
@@ -16,7 +29,8 @@ struct Turn {
 #[derive(Default)]
 pub(super) struct Transcript {
     turns: Vec<Turn>,
-    headers: Vec<(std::ops::Range<usize>, usize)>,
+    headers: Vec<(Range<usize>, usize, Section)>,
+    pub preserve_scroll: bool,
     pub format: Formatting,
     pub dirty: bool,
     pub displayed: String,
@@ -114,15 +128,31 @@ impl Transcript {
         self.finish_round();
         if let Some(t) = self.turns.last_mut() {
             let start = t.answer.len();
+            // Keep consecutive calls together without moving them past the reply.
+            if let Some(block) = t.tools.last_mut()
+                && t.answer[block.range.end..].trim().is_empty()
+            {
+                t.answer.truncate(block.range.end);
+                t.answer.push_str("\n\n");
+                block.calls += 1;
+            } else {
+                t.tools.push(ToolBlock {
+                    range: start..start,
+                    calls: 1,
+                    collapsed: false,
+                    failed: false,
+                });
+            }
             t.answer.push_str(&format!("› {name}  {args}\n"));
-            t.tools.push(start..t.answer.len());
+            t.tools.last_mut().unwrap().range.end = t.answer.len();
         }
     }
-    pub fn tool_finished(&mut self, result: &str) {
+    pub fn tool_finished(&mut self, result: &str, ok: bool) {
         if let Some(t) = self.turns.last_mut() {
             t.answer.push_str(result.trim_end());
             if let Some(tool) = t.tools.last_mut() {
-                tool.end = t.answer.len();
+                tool.range.end = t.answer.len();
+                tool.failed |= !ok;
             }
             self.dirty = true;
         }
@@ -133,13 +163,29 @@ impl Transcript {
             self.dirty = true;
         }
     }
-    pub fn toggle(&mut self, offset: usize) {
-        if let Some((_, i)) = self.headers.iter().find(|(r, _)| r.contains(&offset)) {
-            self.turns[*i].expanded ^= true;
+    pub fn toggle(&mut self, byte: usize) {
+        if let Some((_, i, section)) = self.headers.iter().find(|(r, ..)| r.contains(&byte)) {
+            let turn = &mut self.turns[*i];
+            match *section {
+                Section::Thinking => turn.expanded ^= true,
+                Section::Tools(index) => turn.tools[index].collapsed ^= true,
+            }
+            self.preserve_scroll = true;
             self.dirty = true;
         }
     }
-    pub fn render(&mut self, title: &str, busy: bool) -> String {
+
+    pub fn toggle_thinking(&mut self) {
+        let expand = !self.turns.iter().any(|t| t.expanded);
+        for turn in self.turns.iter_mut().filter(|t| !t.notes.is_empty()) {
+            turn.expanded = expand;
+            self.dirty = true;
+        }
+    }
+
+    pub fn render(&mut self, lang: UiLanguage, busy: bool) -> String {
+        let title = tr(lang, "agent.thinking");
+        let tools = tr(lang, "menu.tools").trim_start_matches('&');
         self.headers.clear();
         self.format.spans.clear();
         self.format.links.clear();
@@ -161,10 +207,9 @@ impl Transcript {
                     ""
                 };
                 let header = format!("[{arrow} {title}{suffix}]");
-                let start = out.chars().count();
-                self.headers
-                    .push((start..start + header.chars().count(), i));
+                let start = out.len();
                 out.push_str(&header);
+                self.headers.push((start..out.len(), i, Section::Thinking));
                 out.push('\n');
                 if t.expanded {
                     self.format.markdown(&mut out, t.notes.trim());
@@ -178,8 +223,8 @@ impl Transcript {
                 out.push_str("[AI]: ");
                 let start = out.len();
                 let mut cursor = 0;
-                for tool in &t.tools {
-                    let text = t.answer[cursor..tool.start].trim_matches(['\n', '\r']);
+                for (index, tool) in t.tools.iter().enumerate() {
+                    let text = t.answer[cursor..tool.range.start].trim_matches(['\n', '\r']);
                     if !text.trim().is_empty() {
                         if out.len() > start {
                             out.push_str("\n\n");
@@ -189,8 +234,17 @@ impl Transcript {
                     if out.len() > start {
                         out.push_str("\n\n");
                     }
-                    out.push_str(&t.answer[tool.clone()]);
-                    cursor = tool.end;
+                    let header = out.len();
+                    let arrow = if tool.collapsed { "▸" } else { "▾" };
+                    let warning = if tool.failed { " !" } else { "" };
+                    out.push_str(&format!("[{arrow} {tools} · {}{warning}]", tool.calls));
+                    self.headers
+                        .push((header..out.len(), i, Section::Tools(index)));
+                    if !tool.collapsed {
+                        out.push('\n');
+                        out.push_str(&t.answer[tool.range.clone()]);
+                    }
+                    cursor = tool.range.end;
                 }
                 let text = t.answer[cursor..].trim_matches(['\n', '\r']);
                 if !text.is_empty() {
@@ -219,17 +273,20 @@ mod tests {
         let mut chat = Transcript::default();
         chat.user("Olá!", 0);
         chat.reasoning("one");
-        let collapsed = chat.render("Thinking", true);
+        let collapsed = chat.render(UiLanguage::English, true);
         assert_eq!(collapsed, "[User]: Olá!\n\n[▸ Thinking…]\n");
-        chat.toggle(collapsed.find('▸').unwrap() - 1);
+        chat.toggle(collapsed.find('▸').unwrap());
         chat.reasoning(" two");
-        assert!(chat.render("Thinking", true).contains("one two"));
+        assert!(chat.render(UiLanguage::English, true).contains("one two"));
         chat.delta("Hello");
-        assert!(chat.render("Thinking", true).ends_with("[AI]: Hello"));
+        assert!(
+            chat.render(UiLanguage::English, true)
+                .ends_with("[AI]: Hello")
+        );
         chat.delta(" world!");
         chat.finish();
         assert!(
-            chat.render("Thinking", false)
+            chat.render(UiLanguage::English, false)
                 .ends_with("[AI]: Hello world!")
         );
     }
@@ -245,7 +302,7 @@ mod tests {
         chat.delta("x <");
         chat.finish();
         assert_eq!(
-            chat.render("Thinking", false),
+            chat.render(UiLanguage::English, false),
             "[User]: a\n\n[▸ Thinking]\n\n[AI]: Hi\n\n[User]: b\n\n[AI]: x <"
         );
     }
@@ -255,16 +312,44 @@ mod tests {
         let mut chat = Transcript::default();
         chat.user("Check", 0);
         chat.reasoning("Inspect the file.\n");
-        let collapsed = chat.render("Thinking", true);
+        let collapsed = chat.render(UiLanguage::English, true);
         chat.toggle(collapsed.find('▸').unwrap());
         chat.tool_started("read_file", "a.rs");
-        chat.tool_finished("✓ read_file  done");
+        chat.tool_finished("✓ read_file  done", true);
         chat.delta("\n");
         chat.delta("\nLooks good.\n");
         chat.tool_started("read_file", "b.rs");
-        assert!(chat.render("Thinking", true).ends_with(
-            "Inspect the file.\n\n[AI]: › read_file  a.rs\n✓ read_file  done\n\nLooks good.\n\n› read_file  b.rs\n"
+        assert!(chat.render(UiLanguage::English, true).ends_with(
+            "Inspect the file.\n\n[AI]: [▾ Tools · 1]\n› read_file  a.rs\n✓ read_file  done\n\nLooks good.\n\n[▾ Tools · 1]\n› read_file  b.rs\n"
         ));
+    }
+
+    #[test]
+    fn folded_tools_survive_streaming_and_thinking_toggles() {
+        let mut chat = Transcript::default();
+        chat.user("Olá", 0);
+        chat.reasoning("first thought");
+        chat.tool_started("read_file", "one.rs");
+        let text = chat.render(UiLanguage::English, true);
+        chat.toggle(text.find("Tools").unwrap());
+        chat.tool_finished("✓ read_file", true);
+        chat.tool_started("check", "two.rs");
+        chat.tool_finished("! check", false);
+        chat.delta("Review this.");
+        chat.tool_started("test", "three.rs");
+        chat.tool_finished("✓ test", true);
+        chat.user("Next", 0);
+        chat.reasoning("second thought");
+        chat.toggle_thinking();
+        let text = chat.render(UiLanguage::English, true);
+        assert!(text.contains("first thought") && text.contains("second thought"));
+        assert!(text.contains("[▸ Tools · 2 !]\n\nReview this.\n\n[▾ Tools · 1]"));
+        assert!(!text.contains("one.rs") && text.contains("three.rs"));
+        chat.toggle(text.find("Tools").unwrap());
+        chat.toggle_thinking();
+        let text = chat.render(UiLanguage::English, false);
+        assert!(!text.contains("thought"));
+        assert!(text.contains("one.rs\n✓ read_file\n\n› check  two.rs"));
     }
 
     #[test]
@@ -272,7 +357,7 @@ mod tests {
         let mut chat = Transcript::default();
         chat.user("Olá", 0);
         chat.delta("## Notes\n\n**See** `uri_launcher.rs:446` and [the guard](src/check.rs#L12).\n\n```rust\nlet x = a * b;\n```");
-        let text = chat.render("Thinking", false);
+        let text = chat.render(UiLanguage::English, false);
         assert!(
             text.ends_with("Notes\n\nSee uri_launcher.rs:446 and the guard.\n\nlet x = a * b;")
         );

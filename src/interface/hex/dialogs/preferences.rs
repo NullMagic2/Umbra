@@ -351,9 +351,10 @@ impl Ui {
         for b in [&spaces, &tabs, &off] {
             b.widget().set_size_request(-1, self.field_height())?;
         }
-        add(&indent, spaces.clone(), false)?;
-        let count = field_row(&indent, "Number of spaces", 117)?;
-        count.widget().set_margin_left(20)?;
+        let space_row = line(&indent)?;
+        add(&space_row, spaces.clone(), false)?;
+        let count = field_row(&space_row, "Width", 45)?;
+        count.widget().set_margin_left(12)?;
         let n = if let IndentMode::Spaces(n) = s.smart_indent {
             n
         } else {
@@ -361,11 +362,8 @@ impl Ui {
         };
         let spaces_count = self.input(&count, &n.to_string(), 64)?;
         count.widget().set_sensitive(matches!(s.smart_indent, IndentMode::Spaces(_)))?;
-        let enabled = spaces.downgrade();
-        spaces.connect_toggled(move |_| {
-            if let Some(b) = enabled.upgrade() {
-                let _ = count.widget().set_sensitive(b.is_active());
-            }
+        spaces.connect_toggled(move |change| {
+            let _ = count.widget().set_sensitive(change.current);
         })?;
         add(&indent, tabs.clone(), false)?;
         add(&indent, off.clone(), false)?;
@@ -374,6 +372,13 @@ impl Ui {
             IndentMode::Tabs => tabs.set_active(true)?,
             IndentMode::Disabled => off.set_active(true)?,
         }
+        let detect = tick(&indent, "Detect indentation from file", s.detect_indentation)?;
+        detect.widget().set_size_request(-1, self.field_height())?;
+        detect.widget().set_sensitive(!off.is_active())?;
+        let toggle = detect.clone();
+        off.connect_toggled(move |change| {
+            let _ = toggle.widget().set_sensitive(!change.current);
+        })?;
         let display = group(
             self.surface,
             &top,
@@ -592,6 +597,7 @@ impl Ui {
                         .clamp(1, 16),
                 )
             };
+            edited.detect_indentation = detect.is_active();
             edited.max_recent_files = recent
                 .get_text()?
                 .parse::<usize>()
