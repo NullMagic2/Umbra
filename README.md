@@ -62,7 +62,7 @@ When an agent command changes files on disk, Umbra refreshes the affected tabs t
 
 Press **Ctrl+T** to show or hide thinking across the conversation. Click a **Thinking** or **Tools** heading to fold just that section. Consecutive tool calls share a heading with a count and an exclamation mark if a call failed. Folding only changes what you see.
 
-When the agent reports milestones, a progress window opens with the plan, elapsed time, and current activity. **Hide** keeps the task running. Reopen the window from **Agent → Task progress** or use **Stop task** to cancel.
+When the agent reports milestones, a progress window opens with the plan, elapsed time, and current activity. Use the list button beside the image button to show or hide it while the task runs. You can also reopen it from **Agent → Task progress** or use **Stop task** to cancel.
 
 ## CodeGraph and Qwen 4
 

@@ -591,6 +591,12 @@ impl Ui {
             forward_transcript_paste(&transcript, &prompt);
         }
         control(
+            action(&controls, "☷", &tx, Self::toggle_progress)?,
+            "icon",
+            30,
+            Some("view-list-bullet"),
+        )?.widget().set_tooltip_text(Some("Show or hide task progress"))?;
+        control(
             action(&controls, "Send", &tx, Self::send)?,
             "compact",
             75,

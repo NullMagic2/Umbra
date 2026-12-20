@@ -29,6 +29,16 @@ impl Ui {
         Ok(())
     }
 
+    pub(in crate::interface::hex) fn toggle_progress(&mut self) -> Result {
+        if let Some(view) = &self.progress
+            && view.dialog.window().widget().is_visible()
+        {
+            view.dialog.window().widget().hide()?;
+            return Ok(());
+        }
+        self.show_progress()
+    }
+
     pub(in crate::interface::hex) fn update_progress(&mut self, plan: ProgressUpdate) -> Result {
         if let Some(view) = &mut self.progress {
             view.plan = plan;
