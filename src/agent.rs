@@ -43,6 +43,8 @@ pub enum AgentError {
     },
     #[error("{provider} model '{model}' is not loaded. Umbra will refresh the model list. Select/load the intended model, then send the request again. No automatic retry was made.")]
     ModelNotLoaded { provider: &'static str, model: String },
+    #[error("{provider}: {message}")]
+    Stream { provider: &'static str, message: String },
     #[error("invalid {provider} response: {detail}")]
     InvalidResponse {
         provider: &'static str,
@@ -290,8 +292,7 @@ struct StreamToolCall {
     arguments: String,
 }
 
-/// Shared HTTP client with connect timeout only — NO client-side total generation timeout
-/// so long local reasoning/generation streams never time out prematurely.
+/// Shared client. Requests that may load a model set a longer timeout below.
 fn shared_http_client(provider: AiProvider) -> Result<Client, AgentError> {
     static CLIENT: OnceLock<Client> = OnceLock::new();
     if let Some(existing) = CLIENT.get() {
@@ -2024,6 +2025,10 @@ impl AgentClient {
             if let Some(key) = api_key.as_deref() {
                 req = req.bearer_auth(key);
             }
+            // Strata reloads a stopped engine before sending any stream headers.
+            if provider == AiProvider::Strata {
+                req = req.timeout(Duration::from_secs(300));
+            }
             let response = match req.json(&payload_owned).send() {
                 Ok(r) => r,
                 Err(source) => {
@@ -2106,6 +2111,13 @@ impl AgentClient {
                         }
                     })?;
 
+                    // A failed stream can still end with [DONE]. Never use incomplete tool calls.
+                    if let Some(message) = value.pointer("/error/message").and_then(Value::as_str) {
+                        return Err(AgentError::Stream {
+                            provider: self.provider.label(),
+                            message: message.to_owned(),
+                        });
+                    }
                     if let Some(reasoning) = value
                         .pointer("/choices/0/delta/reasoning_content")
                         .or_else(|| value.pointer("/choices/0/delta/reasoning"))
@@ -3579,7 +3591,9 @@ mod loop_tests {
                 loop {let mut line=String::new();assert!(reader.read_line(&mut line).unwrap()>0);if line=="\r\n"{break;}
                     if let Some((name,value))=line.split_once(':'){if name.eq_ignore_ascii_case("content-length"){size=value.trim().parse::<usize>().unwrap();}}}
                 let mut body=vec![0;size];reader.read_exact(&mut body).unwrap();requests.push(serde_json::from_slice(&body).unwrap());
-                let (kind,body)=if status==200 && response.get("input_tokens").is_none() {
+                let (kind,body)=if status == 200 && response.get("error").is_some() {
+                    ("text/event-stream", format!("data: {response}\n\ndata: [DONE]\n\n"))
+                } else if status==200 && response.get("input_tokens").is_none() {
                     let deltas=response.as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(&response));
                     let mut body=String::new();
                     for delta in deltas {body.push_str(&format!("data: {}\n\n",json!({"choices":[{"delta":delta}]})));}
@@ -3592,6 +3606,18 @@ mod loop_tests {
         });
         (format!("http://{address}"),handle)
     }
+    #[test]
+    fn strata_stream_failure_is_not_an_empty_answer() {
+        let (url, server) = scripted_server(vec![(200, json!({"error":{"message":"Engine stopped"}}))]);
+        let client = AgentClient::new(AiProvider::Strata, url, None, 0.0).unwrap();
+        let error = client.send_and_stream_cancellable(
+            &json!({"model":"test", "messages":[], "stream":true}),
+            0, Instant::now(), &AtomicBool::new(false), true, &mut |_| {},
+        ).err().expect("expected the engine error before DONE");
+        assert_eq!(error.to_string(), "Strata: Engine stopped");
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
     #[test]
     fn repeated_editor_context_preserves_user_text_and_tool_results() {
         let mut history = ConversationHistory::default();
