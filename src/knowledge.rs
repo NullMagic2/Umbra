@@ -6,7 +6,6 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 const CHROMA_TENANT: &str = "default_tenant";
 const CHROMA_DATABASE: &str = "default_database";
@@ -35,8 +34,8 @@ pub struct KnowledgeIndexReport {
 
 fn chroma_client() -> Result<Client, String> {
     Client::builder()
-        .connect_timeout(Duration::from_secs(6))
-        .timeout(Duration::from_secs(60))
+        .timeout(None)
+        .pool_idle_timeout(None)
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))
 }

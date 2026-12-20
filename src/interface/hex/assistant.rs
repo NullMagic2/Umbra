@@ -174,8 +174,14 @@ fn read_cli_clipboard_images() -> Vec<ImageAttachment> {
 
 pub(super) fn read_clipboard_images(clipboard: &tk::Clipboard) -> Vec<ImageAttachment> {
     let mut images = Vec::new();
-    // 1. Native HexTk PNG clipboard image.
-    if clipboard.wait_is_image_available().unwrap_or(false)
+    // Umbra's text buffers own their copies. Asking X11 for every advertised
+    // format on each internal paste stalls the UI before the text can arrive.
+    let targets = if clipboard.get_owner().is_some() {
+        Vec::new()
+    } else {
+        clipboard.wait_for_targets().unwrap_or_default()
+    };
+    if tk::selection_data::targets_include_image(&targets, false)
         && let Ok(Some(pixels)) = clipboard.wait_for_image()
     {
         let dims = pixels.dimensions();
@@ -193,50 +199,48 @@ pub(super) fn read_clipboard_images(clipboard: &tk::Clipboard) -> Vec<ImageAttac
             }
         }
     }
-    // 2. Non-PNG / raw image MIME targets (JPEG, WebP, BMP, GIF, PNG) advertised on clipboard.
-    if let Ok(targets) = clipboard.wait_for_targets() {
-        for (mime, label) in [
-            ("image/png", "clipboard.png"),
-            ("image/jpeg", "clipboard.jpg"),
-            ("image/webp", "clipboard.webp"),
-            ("image/bmp", "clipboard.bmp"),
-            ("image/gif", "clipboard.gif"),
-        ] {
-            if targets.iter().any(|t| t.name().eq_ignore_ascii_case(mime))
-                && let Ok(target) = tk::selection_data::SelectionTarget::new(mime)
-                && let Ok(data) = clipboard.wait_for_contents(target)
-                && let Some(raw) = data.data()
-                && let Some(att) = image_from_raw_bytes(label, raw)
-            {
-                images.push(att);
-                return images;
-            }
-        }
-        // GNOME Files / Nautilus / Thunar copied files (`x-special/gnome-copied-files`).
-        if targets
-            .iter()
-            .any(|t| t.name() == "x-special/gnome-copied-files")
-            && let Ok(target) =
-                tk::selection_data::SelectionTarget::new("x-special/gnome-copied-files")
+    // Non-PNG / raw image MIME targets (JPEG, WebP, BMP, GIF, PNG) advertised on clipboard.
+    for (mime, label) in [
+        ("image/png", "clipboard.png"),
+        ("image/jpeg", "clipboard.jpg"),
+        ("image/webp", "clipboard.webp"),
+        ("image/bmp", "clipboard.bmp"),
+        ("image/gif", "clipboard.gif"),
+    ] {
+        if targets.iter().any(|t| t.name().eq_ignore_ascii_case(mime))
+            && let Ok(target) = tk::selection_data::SelectionTarget::new(mime)
             && let Ok(data) = clipboard.wait_for_contents(target)
             && let Some(raw) = data.data()
+            && let Some(att) = image_from_raw_bytes(label, raw)
         {
-            for line in String::from_utf8_lossy(raw).lines().skip(1) {
-                let path = decode_file_uri(line).unwrap_or_else(|| PathBuf::from(line.trim()));
-                if path.is_file()
-                    && tools::is_image_path(&path)
-                    && let Ok(att) = ImageAttachment::from_file(&path)
-                {
-                    images.push(att);
-                }
-            }
-            if !images.is_empty() {
-                return images;
-            }
+            images.push(att);
+            return images;
         }
     }
-    // 3. Standard `text/uri-list` copied image files.
-    if clipboard.wait_is_uris_available().unwrap_or(false)
+    // GNOME Files / Nautilus / Thunar copied files (`x-special/gnome-copied-files`).
+    if targets
+        .iter()
+        .any(|t| t.name() == "x-special/gnome-copied-files")
+        && let Ok(target) =
+            tk::selection_data::SelectionTarget::new("x-special/gnome-copied-files")
+        && let Ok(data) = clipboard.wait_for_contents(target)
+        && let Some(raw) = data.data()
+    {
+        for line in String::from_utf8_lossy(raw).lines().skip(1) {
+            let path = decode_file_uri(line).unwrap_or_else(|| PathBuf::from(line.trim()));
+            if path.is_file()
+                && tools::is_image_path(&path)
+                && let Ok(att) = ImageAttachment::from_file(&path)
+            {
+                images.push(att);
+            }
+        }
+        if !images.is_empty() {
+            return images;
+        }
+    }
+    // Standard `text/uri-list` copied image files.
+    if tk::selection_data::targets_include_uri(&targets)
         && let Ok(Some(uris)) = clipboard.wait_for_uris()
     {
         for uri in uris {
@@ -252,22 +256,22 @@ pub(super) fn read_clipboard_images(clipboard: &tk::Clipboard) -> Vec<ImageAttac
             return images;
         }
     }
-    // 4. Plain-text single-line path or file:// URI to an image file.
+    // Plain-text single-line path or file:// URI to an image file.
     if let Ok(Some(text)) = clipboard.wait_for_text() {
         let trimmed = text.trim();
         if !trimmed.is_empty() && !trimmed.contains('\n') && trimmed.len() <= 2048 {
             let path = decode_file_uri(trimmed)
                 .unwrap_or_else(|| PathBuf::from(trimmed.trim_matches('"').trim_matches('\'')));
-            if path.is_file()
-                && tools::is_image_path(&path)
+            if tools::is_image_path(&path)
+                && path.is_file()
                 && let Ok(att) = ImageAttachment::from_file(&path)
             {
                 images.push(att);
-                return images;
             }
         }
+        return images;
     }
-    // 5. Wayland / X11 CLI clipboard fallback (bridges native Wayland screenshot/browser copies).
+    // Wayland / X11 CLI clipboard fallback (bridges native Wayland screenshot/browser copies).
     read_cli_clipboard_images()
 }
 
@@ -567,13 +571,23 @@ impl Ui {
         let client = self.model.make_agent_client()?;
         let info = self.selected_model().ok_or("Select a model first")?.clone();
         let tx = self.tx.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        if load && self.cancel.is_none() {
+            self.cancel = Some(cancel.clone());
+        }
         thread::spawn(move || {
             let result = if load {
-                client.load_model(&info, &AtomicBool::new(false), |_, _| {})
+                client.load_model(&info, &cancel, |_, _| {})
             } else {
                 client.unload_model(&info)
             };
             let _ = tx.send(Box::new(move |ui| {
+                if ui.cancel.as_ref().is_some_and(|task| Arc::ptr_eq(task, &cancel)) {
+                    ui.cancel = None;
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
                 let message = result?;
                 ui.refresh_models()?;
                 ui.status(message);

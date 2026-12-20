@@ -297,13 +297,9 @@ pub(super) fn bar(
                     .emit_action(TextViewAction::CopyClipboard, false)?)
             }),
             ("Paste", |ui| {
-                let target = if ui.transcript.widget().is_focus() {
-                    ui.prompt.widget().grab_focus()?;
-                    &ui.prompt
-                } else {
-                    ui.edit_view()
-                };
-                Ok(target.emit_action(TextViewAction::PasteClipboard, false)?)
+                Ok(ui
+                    .edit_view()
+                    .emit_action(TextViewAction::PasteClipboard, false)?)
             }),
             ("Select all", |ui| {
                 Ok(ui

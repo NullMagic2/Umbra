@@ -239,6 +239,37 @@ fn configure_view(
     }
     Ok(view)
 }
+
+fn forward_transcript_paste(transcript: &TextView, prompt: &TextView) {
+    let prompt = prompt.downgrade();
+    transcript.connect_before_paste_clipboard(move |_| {
+        let Some(prompt) = prompt.upgrade() else {
+            return false;
+        };
+        let _ = prompt.widget().grab_focus();
+        prompt
+            .emit_action(tk::TextViewAction::PasteClipboard, false)
+            .is_ok()
+    });
+}
+
+#[test]
+fn transcript_paste_reaches_the_prompt_once() -> Result {
+    let transcript = TextView::new()?;
+    transcript.set_editable(false)?;
+    let prompt = TextView::new()?;
+    forward_transcript_paste(&transcript, &prompt);
+    let calls = Rc::new(Cell::new(0));
+    let count = calls.clone();
+    prompt.connect_before_paste_clipboard(move |_| {
+        count.set(count.get() + 1);
+        true
+    });
+    transcript.emit_action(tk::TextViewAction::PasteClipboard, false)?;
+    assert_eq!(calls.get(), 1);
+    Ok(())
+}
+
 fn scrolled(child: impl WidgetObject) -> Result<tk::ScrolledWindow> {
     let child = OwnedWidget::new(child);
     let scroll = tk::ScrolledWindow::new()?;
@@ -556,20 +587,7 @@ impl Ui {
                 let _ = paste_tx.send(Box::new(move |ui| ui.attach_pasted_images(images)));
                 true
             });
-            let prompt_weak = prompt.downgrade();
-            let _ = transcript.widget().intercept_shortcut(
-                tk::accelerator::ACCEL_CONTROL,
-                b'v' as u32,
-                move || {
-                    if let Some(p) = prompt_weak.upgrade() {
-                        let _ = p.widget().grab_focus();
-                        let _ = p.emit_action(tk::TextViewAction::PasteClipboard, false);
-                        true
-                    } else {
-                        false
-                    }
-                },
-            );
+            forward_transcript_paste(&transcript, &prompt);
         }
         control(
             action(&controls, "Send", &tx, Self::send)?,
@@ -855,7 +873,10 @@ pub fn run(model: AppModel) -> Result {
         &provider,
         600,
     );
-    let clips = tk::clipboard::ClipboardRuntime::native(runtime.context(), Rc::new(|| 0));
+    let clips = runtime
+        .event_runtime()
+        .and_then(|events| events.clipboard_runtime())
+        .ok_or("Clipboard unavailable")?;
     let clipboard = tk::text_view::TextViewClipboardServices {
         clipboard: clips.get_default(&display.identity())?,
         context: runtime.context(),

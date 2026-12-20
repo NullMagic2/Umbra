@@ -292,15 +292,15 @@ struct StreamToolCall {
     arguments: String,
 }
 
-/// Shared client. Requests that may load a model set a longer timeout below.
+/// Only an explicit cancellation or a transport error should interrupt a model request.
 fn shared_http_client(provider: AiProvider) -> Result<Client, AgentError> {
     static CLIENT: OnceLock<Client> = OnceLock::new();
     if let Some(existing) = CLIENT.get() {
         return Ok(existing.clone());
     }
     let built = Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .pool_idle_timeout(Duration::from_secs(90))
+        .timeout(None)
+        .pool_idle_timeout(None)
         .build()
         .map_err(|source| AgentError::Request {
             provider: provider.label(),
@@ -409,7 +409,6 @@ impl AgentClient {
             let resp = self
                 .authorized(self.client.post(self.url("/v1/chat/completions")))
                 .json(body)
-                .timeout(Duration::from_secs(90))
                 .send()
                 .map_err(|e| e.to_string())?;
             if !resp.status().is_success() {
@@ -494,7 +493,7 @@ impl AgentClient {
     fn count_request_tokens(&self, payload: &Value) -> Result<usize, String> {
         if self.provider == AiProvider::Strata && self.token_counter_available.load(Ordering::Relaxed)>=0 {
             let response=self.authorized(self.client.post(self.url("/v1/messages/count_tokens")))
-                .json(&crate::context_window::count_request(payload)).timeout(Duration::from_secs(5)).send();
+                .json(&crate::context_window::count_request(payload)).send();
             if let Ok(response)=response {
                 if response.status().is_success() {
                     if let Ok(value)=response.json::<Value>() {
@@ -542,7 +541,6 @@ impl AgentClient {
         &self,
         endpoints: &[&str],
         payload: &Value,
-        timeout: Duration,
         cancel: Option<&AtomicBool>,
         mut on_attempt: F,
     ) -> Result<bool, AgentError>
@@ -556,7 +554,6 @@ impl AgentClient {
             on_attempt(ep);
             match self
                 .authorized(self.client.post(self.url(ep)))
-                .timeout(timeout)
                 .json(payload)
                 .send()
             {
@@ -575,18 +572,10 @@ impl AgentClient {
     }
 
     pub fn list_models(&self) -> Result<Vec<ModelInfo>, AgentError> {
-        self.list_models_with_timeout(Duration::from_secs(10))
-    }
-
-    pub(crate) fn list_models_with_timeout(&self, timeout: Duration) -> Result<Vec<ModelInfo>, AgentError> {
-        let list = |path| {
-            self.authorized(self.client.get(self.url(path)))
-                .timeout(timeout)
-                .send()
-        };
+        let list = |path| self.authorized(self.client.get(self.url(path))).send();
         let response = match list("/v1/models") {
-            // Studio's full catalog scans disk. Its resident-only endpoint skips that scan.
-            Err(e) if e.is_timeout() && self.provider == AiProvider::UnslothStudio => {
+            // Studio can still report resident models when its catalog is unavailable.
+            Ok(r) if self.provider == AiProvider::UnslothStudio && r.status().is_server_error() => {
                 list("/api/inference/loaded-models")
             }
             result => result,
@@ -609,7 +598,6 @@ impl AgentClient {
         {
             if let Ok(resp) = self
                 .authorized(self.client.get(self.url("/props")))
-                .timeout(Duration::from_secs(1))
                 .send()
                 && resp.status().is_success()
                 && let Ok(props) = resp.json::<Value>()
@@ -664,7 +652,6 @@ impl AgentClient {
                 if self.post_model_endpoints(
                     &["/models/load"],
                     &json!({ "model": model.id }),
-                    Duration::from_secs(300),
                     Some(cancel),
                     |_| {},
                 )? {
@@ -685,7 +672,6 @@ impl AgentClient {
                 if self.post_model_endpoints(
                     &endpoints,
                     &payload,
-                    Duration::from_secs(300),
                     Some(cancel),
                     |ep| on_progress(35, &format!("Loading {} via {ep}…", model.id)),
                 )? {
@@ -710,7 +696,7 @@ impl AgentClient {
                 &["/api/models/unload", "/models/unload", "/v1/models/unload"]
             }
         };
-        if self.post_model_endpoints(endpoints, &payload, Duration::from_secs(30), None, |_| {})? {
+        if self.post_model_endpoints(endpoints, &payload, None, |_| {})? {
             Ok(format!("Stopped {}.", model.id))
         } else {
             Ok(format!(
@@ -729,18 +715,18 @@ impl AgentClient {
     where
         F: FnMut(u8, &str),
     {
-        for step in 0..30 {
+        let mut pct = 70;
+        loop {
             check_cancel(cancel)?;
-            if let Ok(models) = self.list_models() {
-                if models.iter().any(|m| m.id == model_id && m.loaded) {
-                    return Ok(());
-                }
+            let models = self.list_models()?;
+            check_cancel(cancel)?;
+            if models.iter().any(|m| m.id == model_id && m.loaded) {
+                return Ok(());
             }
-            let pct = (70 + step).min(95) as u8;
             on_progress(pct, "Loading model weights…");
+            pct = (pct + 1).min(95);
             std::thread::sleep(Duration::from_millis(250));
         }
-        Ok(())
     }
 
     /// Main streaming conversation turn. Records the user's request BEFORE generation so
@@ -2025,10 +2011,6 @@ impl AgentClient {
             if let Some(key) = api_key.as_deref() {
                 req = req.bearer_auth(key);
             }
-            // Strata reloads a stopped engine before sending any stream headers.
-            if provider == AiProvider::Strata {
-                req = req.timeout(Duration::from_secs(300));
-            }
             let response = match req.json(&payload_owned).send() {
                 Ok(r) => r,
                 Err(source) => {
@@ -3067,7 +3049,6 @@ fn probe_provider(provider: AiProvider, base: &str) -> bool {
     for path in probe_paths(provider) {
         if let Ok(response) = client
             .get(format!("{base}{path}"))
-            .timeout(Duration::from_millis(1200))
             .send()
         {
             let status = response.status();

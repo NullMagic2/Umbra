@@ -8,7 +8,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::time::Duration;
 
 const CACHE_VERSION: u32 = 1;
 const MAX_CHUNK_CHARS: usize = 2_400;
@@ -177,8 +176,8 @@ pub fn embed_texts(
     }
     let endpoint = normalize_embeddings_url(base_url);
     let client = Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(120))
+        .timeout(None)
+        .pool_idle_timeout(None)
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
 
@@ -240,8 +239,8 @@ pub fn discover_embedding_models(base_url: &str, api_key: &str) -> Result<Vec<St
         format!("{trimmed}/v1/models")
     };
     let client = Client::builder()
-        .connect_timeout(Duration::from_secs(6))
-        .timeout(Duration::from_secs(15))
+        .timeout(None)
+        .pool_idle_timeout(None)
         .build()
         .map_err(|e| e.to_string())?;
     let mut req = client.get(&url);

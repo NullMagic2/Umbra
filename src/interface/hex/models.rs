@@ -167,7 +167,7 @@ impl Server {
         let mut responding = None;
         for url in &self.urls {
             let result = agent::AgentClient::new(self.provider, url, Some(self.key.clone()), 0.)
-                .and_then(|client| client.list_models_with_timeout(Duration::from_secs(2)));
+                .and_then(|client| client.list_models());
             match result {
                 Ok(models) => {
                     responding.get_or_insert(url);
@@ -410,15 +410,15 @@ mod tests {
     }
 
     #[test]
-    fn studio_uses_resident_models_when_catalog_scan_times_out() {
+    fn studio_uses_resident_models_when_catalog_is_unavailable() {
         let socket = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", socket.local_addr().unwrap());
         let task = thread::spawn(move || {
-            // Keep the full catalog request open until the second request arrives.
-            let (catalog, _) = socket.accept().unwrap();
-            let mut first = String::new();
-            BufReader::new(&catalog).read_line(&mut first).unwrap();
-            assert_eq!(first.trim(), "GET /v1/models HTTP/1.1");
+            let (mut catalog, _) = socket.accept().unwrap();
+            let headers: Vec<_> = BufReader::new(&catalog).lines()
+                .map_while(|line| line.ok()).take_while(|line| !line.is_empty()).collect();
+            assert_eq!(headers[0], "GET /v1/models HTTP/1.1");
+            write!(catalog, "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
             let (mut stream, _) = socket.accept().unwrap();
             let headers: Vec<_> = BufReader::new(&stream)
                 .lines()
@@ -437,9 +437,7 @@ mod tests {
         let client =
             agent::AgentClient::new(AiProvider::UnslothStudio, url, Some("test".into()), 0.)
                 .unwrap();
-        let models = client
-            .list_models_with_timeout(Duration::from_millis(250))
-            .unwrap();
+        let models = client.list_models().unwrap();
         task.join().unwrap();
         assert!(models[0].loaded);
         assert_eq!(models[0].id, "org/model");
