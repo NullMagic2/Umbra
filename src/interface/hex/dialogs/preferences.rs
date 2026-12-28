@@ -16,48 +16,27 @@ fn line(parent: &WidgetBox) -> Result<WidgetBox> {
     add(parent, r.clone(), false)?;
     Ok(r)
 }
-fn group(surface: Pixel, parent: &WidgetBox, name: &str, expand: bool) -> Result<WidgetBox> {
-    let outer = WidgetBox::new(BoxOrientation::Vertical, 6);
-    outer.widget().connect_draw(move |d| {
-        let a = d.widget.allocation();
-        let (x, y, w, h) = (a.x, a.y + 9, a.width, a.height - 9);
-        if w > 2 && h > 2 {
-            for (offset, color) in [(0, Pixel::new(199, 199, 199, 255)), (1, surface)] {
-                if let Ok(rect) = PixelRect::new(
-                    (x + offset).into(),
-                    (y + offset).into(),
-                    (w - 2 * offset) as u32,
-                    (h - 2 * offset) as u32,
-                ) {
-                    let _ = d.context.fill(rect, color);
-                }
-            }
-        }
-        false
-    })?;
-    let cap = line(&outer)?;
-    let title = row();
-    background(&title, surface)?;
-    title.widget().set_margin_left(8);
-    label(&title, name, false)?.widget().set_margins(margins(5, 5, 0, 0));
-    add(&cap, title, false)?;
-    let content = WidgetBox::new(BoxOrientation::Vertical, 6);
-    content.widget().set_margins(WidgetMargins {
+fn group(parent: &WidgetBox, name: &str, expand: bool) -> Result<WidgetBox> {
+    let frame = tk::frame::Frame::new(Some(name))?;
+    frame.set_relief(tk::frame::FrameRelief::Outline)?;
+    frame.set_corner_radius(Some(6.0))?;
+    frame.set_content_padding(tk::FrameInsets {
         left: 12,
         right: 12,
+        top: 6,
         bottom: 9,
-        top: 0,
-    });
-    add(&outer, content.clone(), true)?;
-    add(parent, outer, expand)?;
+    })?;
+    let content = WidgetBox::new(BoxOrientation::Vertical, 6);
+    content.widget().show()?;
+    frame.set_content(Some(OwnedWidget::new(content.clone())))?;
+    add(parent, frame, expand)?;
     Ok(content)
 }
 
 fn tick(parent: &WidgetBox, title: &str, on: bool) -> Result<CheckButton> {
-    let c = check(parent, &format!(" {title}"), on)?;
+    let c = check(parent, title, on)?;
     c.widget().set_name(Some("tick"))?;
-    c.widget().set_size_request(-1, 21);
-    panel::frame(&c.widget(), panel::Frame::Check)?;
+    c.widget().set_size_request(-1, 24);
     Ok(c)
 }
 
@@ -244,19 +223,16 @@ impl Ui {
         }
     }
     fn input(&self, parent: &WidgetBox, value: &str, width: i32) -> Result<Entry> {
-        let box_ = row();
-        box_.widget().set_size_request(width, self.field_height());
-        panel::frame(&box_.widget(), panel::Frame::Button)?;
-        let entry = self.entry(&box_, value)?;
+        let entry = Entry::new(value)?;
+        entry.set_clipboard_services(Some(tk::entry::EntryClipboardServices {
+            clipboard: self.clipboard.clipboard.clone(),
+            context: self.runtime.context(),
+        }))?;
+        picker::entry_menu(&entry, &self.window)?;
         entry.set_width_chars(3);
         entry.widget().set_name(Some("prefEntry"))?;
-        entry.widget().set_margins(WidgetMargins {
-            left: 5,
-            right: 5,
-            top: 2,
-            bottom: 2,
-        });
-        add(parent, box_, width < 0)?;
+        entry.widget().set_size_request(width, self.field_height());
+        add(parent, entry.clone(), width < 0)?;
         Ok(entry)
     }
 
@@ -302,7 +278,7 @@ impl Ui {
         root.widget().set_name(Some("preferences"))?;
         let compact = height < 920;
         root.widget().set_margins(margins(13, 13, 8, 10));
-        if self.surface.red > 200 {
+        if s.appearance != UiAppearance::Dark {
             w.window().widget().set_name(Some("prefWindow"))?;
         }
         if compact {
@@ -336,16 +312,15 @@ impl Ui {
                 .set_size_request(137, 28);
             Ok(r)
         };
-        let indent = group(self.surface, &top, "Indentation", true)?;
-        let spaces = tk::radio_button::RadioButton::new(" Use spaces");
-        let tabs = tk::radio_button::RadioButton::new(" Use tabs");
-        let off = tk::radio_button::RadioButton::new(" Disable smart indent");
+        let indent = group(&top, "Indentation", true)?;
+        let spaces = tk::radio_button::RadioButton::new("Use spaces");
+        let tabs = tk::radio_button::RadioButton::new("Use tabs");
+        let off = tk::radio_button::RadioButton::new("Disable smart indent");
         tabs.join_group(Some(&spaces))?;
         off.join_group(Some(&spaces))?;
         for b in [&spaces, &tabs, &off] {
             b.button().set_xalign(0.);
             b.widget().set_name(Some("indentRadio"))?;
-            panel::frame(&b.widget(), panel::Frame::Radio)?;
         }
         indent.set_spacing(if compact { 3 } else { 6 });
         for b in [&spaces, &tabs, &off] {
@@ -379,12 +354,7 @@ impl Ui {
         off.connect_toggled(move |change| {
             let _ = toggle.widget().set_sensitive(!change.current);
         })?;
-        let display = group(
-            self.surface,
-            &top,
-            "Appearance and display",
-            true,
-        )?;
+        let display = group(&top, "Appearance and display", true)?;
         let appearance = self.select(
             &field(&display, "UI appearance")?,
             &UiAppearance::ALL.map(|a| a.label()),
@@ -403,7 +373,6 @@ impl Ui {
         let lines = tick(&display, "Show line numbers", s.show_line_numbers)?;
         lines.widget().set_size_request(-1, self.field_height());
         let ai = group(
-            self.surface,
             ai_page.as_ref().unwrap_or(general),
             "Local AI and session",
             false,
@@ -553,12 +522,7 @@ impl Ui {
         let reopen = tick(&session, "Reopen previous session", s.reopen_session)?;
         let recover = tick(&session, "Recovery snapshots", s.autosave_recovery)?;
         add(&session, row(), true)?;
-        let review = group(
-            self.surface,
-            general,
-            "Validation criteria (project profile)",
-            true,
-        )?;
+        let review = group(general, "Validation criteria (project profile)", true)?;
         let profile = s.active_profile();
         if compact {
             review.set_spacing(2);

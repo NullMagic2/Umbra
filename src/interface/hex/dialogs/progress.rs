@@ -179,8 +179,12 @@ impl ProgressView {
         self.tick()
     }
 
+    pub(in crate::interface::hex) fn is_ticking(&self) -> bool {
+        self.state == ProgressState::Working && self.dialog.window().widget().is_visible()
+    }
+
     pub(in crate::interface::hex) fn tick_visible(&mut self) -> Result {
-        if self.state == ProgressState::Working && self.dialog.window().widget().is_visible() {
+        if self.is_ticking() {
             self.tick()?;
         }
         Ok(())

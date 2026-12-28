@@ -10,14 +10,14 @@ pub(super) fn margins(l: i16, r: i16, t: i16, b: i16) -> WidgetMargins {
 }
 
 pub(super) fn framed(parent: &WidgetBox, child: impl WidgetObject) -> Result {
-    let edge = column();
-    background(&edge, Pixel::new(199, 199, 199, 255))?;
-    let content = column();
-    pad(&content, 1)?;
-    background(&content, Pixel::new(255, 255, 255, 255))?;
-    add(&content, child, true)?;
-    add(&edge, content, true)?;
-    add(parent, edge, true)
+    let frame = tk::frame::Frame::new(None)?;
+    frame.set_relief(tk::frame::FrameRelief::Outline)?;
+    frame.set_corner_radius(Some(4.0))?;
+    frame.set_padding(1, 1)?;
+    let owned = OwnedWidget::new(child);
+    owned.widget_state().show()?;
+    frame.set_content(Some(owned))?;
+    add(parent, frame, true)
 }
 pub(super) fn list(parent: &WidgetBox) -> Result<WidgetBox> {
     let items = WidgetBox::new(BoxOrientation::Vertical, 0);
@@ -158,13 +158,9 @@ impl Prompt {
             let entry = Entry::new(value)?;
             entry.set_clipboard_services(Some(self.clipboard.clone()))?;
             picker::entry_menu(&entry, &parent)?;
-            let frame = row();
-            frame.widget().set_size_request(-1, 34);
-            panel::frame(&frame.widget(), panel::Frame::Button)?;
             entry.widget().set_name(Some("prefEntry"))?;
-            entry.widget().set_margins(margins(5, 5, 2, 2));
-            add(&frame, entry.clone(), true)?;
-            add(&root, frame, false)?;
+            entry.widget().set_size_request(-1, 34);
+            add(&root, entry.clone(), false)?;
             if palette {
                 let choices = line(&root)?;
                 choices.set_homogeneous(true)?;
@@ -179,7 +175,6 @@ impl Prompt {
                     chip.widget().set_name(Some("colorPicker"))?;
                     chip.widget().set_size_request(30, 32);
                     chip.widget().set_tooltip_text(Some(hex))?;
-                    panel::frame(&chip.widget(), panel::Frame::Button)?;
                     chip.widget().connect_draw(move |d| {
                         swatch(d, hex);
                         false

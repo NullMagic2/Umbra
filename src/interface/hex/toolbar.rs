@@ -299,9 +299,24 @@ impl SelectionActions {
             tracker.set(tracker.get().cancel_pending());
         });
         let tracker = hover.clone();
+        let wake = tx.clone();
         motion.connect_motion(move |p| {
-            tracker.set(tracker.get().motion((p.x, p.y), Instant::now()));
+            let prev = tracker.get();
+            let next = prev.motion((p.x, p.y), Instant::now());
+            tracker.set(next);
+            if next != prev && matches!(next, Hover::Waiting { .. }) {
+                wake.wake();
+            }
         });
+        for adj in [editor.get_vadjustment(), editor.get_hadjustment()] {
+            let tracker = hover.clone();
+            let wake = tx.clone();
+            adj.connect_value_changed(move |_| {
+                if tracker.get() != Hover::Idle {
+                    wake.wake();
+                }
+            });
+        }
         let tracker = hover.clone();
         motion.connect_leave(move |_| tracker.set(tracker.get().cancel_pending()));
         Ok(Self {
@@ -336,6 +351,14 @@ impl SelectionActions {
             Hover::Open { line } => Some(line),
             _ => None,
         }
+    }
+
+    pub(super) fn next_tick(&self, now: Instant, delay_ms: u64) -> Option<Duration> {
+        let Hover::Waiting { since, .. } = self.hover.get() else {
+            return None;
+        };
+        let delay = Duration::from_millis(delay_ms.max(crate::settings::MIN_TOOLBAR_DELAY_MS));
+        Some(delay.saturating_sub(now.duration_since(since)))
     }
 }
 

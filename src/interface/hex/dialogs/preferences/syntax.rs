@@ -15,7 +15,6 @@ impl Color {
         button.widget().set_name(Some("colorPicker"))?;
         button.widget().set_size_request(85, 33);
         button.widget().set_tooltip_text(Some(title))?;
-        panel::frame(&button.widget(), panel::Frame::Button)?;
         let value = Rc::new(RefCell::new(String::from("#FFFFFF")));
         let color = value.clone();
         button.widget().connect_draw(move |d| {
@@ -287,8 +286,7 @@ impl Ui {
         if !languages.iter().any(|s| s.eq_ignore_ascii_case(&active)) {
             languages.push(active.clone());
         }
-        let group_row = group(self.surface, page, "Language and theme", false)?;
-        group_row.widget().set_margins(margins(9, 9, 3, 10));
+        let group_row = group(page, "Language and theme", false)?;
         let toolbar = line(&group_row)?;
         toolbar.set_spacing(8);
         label(&toolbar, "Language:", false)?;
@@ -301,10 +299,10 @@ impl Ui {
         let body = row();
         body.set_spacing(8);
         add(page, body.clone(), true)?;
-        let core = group(self.surface, &body, "Core attributes", true)?;
-        let middle = group(self.surface, &body, "Element styles", false)?;
+        let core = group(&body, "Core attributes", true)?;
+        let middle = group(&body, "Element styles", false)?;
         middle.widget().set_size_request(227, -1);
-        let keywords = group(self.surface, &body, "Language Keywords", false)?;
+        let keywords = group(&body, "Language Keywords", false)?;
         keywords.widget().set_size_request(235, -1);
         let color_row = |left: &str, title, right: &str| -> Result<(WidgetBox, Color)> {
             let r = line(&core)?;

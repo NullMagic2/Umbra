@@ -1,6 +1,6 @@
 window { background-color: #edeef0; color: #202329; font-size: 14px; }
 button { color: #202329; background-color: #ffffff; border: 1px solid #c8c8c8; border-radius: 6px; padding: 6px 10px; }
-entry { color: #343639; background-color: #ffffff; border: 1px solid #c8c8c8; padding: 6px 10px; }
+entry { color: #343639; background-color: #ffffff; border: 1px solid #c8c8c8; border-radius: 6px; padding: 6px 10px; }
 button:hover { background-color: #e5f1fb; border-color: #0078d4; }
 button:active { background-color: #cce4f7; border-color: #005a9e; }
 button:focus, entry:focus { border-color: #0078d4; }
@@ -16,12 +16,11 @@ menuitem:disabled { color: #9a9fa8; }
 #languageChoice check:checked { color: #175fc4; }
 #project, #agent { background-color: #edeef0; }
 #section { color: #616975; font-size: 13px; }
-#icon, #compact, #clear { background-color: transparent; border: 0; padding: 0; }
+#icon, #compact, #clear { padding: 0; }
 #compact { padding: 0 1px; }
 #clear { color: #e32d28; }
 #agentTitle { font-size: 13px; font-weight: bold; }
 #autoScroll { font-size: 13px; }
-#autoScroll check, #autoScroll check:checked { background-color: transparent; border: 0; }
 #provider { font-size: 13.25px; }
 #images { font-size: 13.25px; }
 #primary { color: #ffffff; background-color: #315ea9; border-color: #315ea9; }
@@ -51,12 +50,9 @@ scrollbar:hover slider { background-color: #687789; }
 #thumbRemove:active { background-color: #f7c7cb; color: #a11c10; }
 #menuBar { background-color: #f6f6f7; border: 0; padding: 0 6px; }
 #review { padding: 1px 8px; }
-#prefEntry { border: 0; padding: 0 3px; background-color: #ffffff; }
-#tick check, #tick check:checked { background-color: transparent; border: 0; }
-#prefButton { background-color: transparent; border: 0; padding: 0 12px; }
-#indentRadio radio, #indentRadio radio:checked { color: transparent; background-color: transparent; border: 0; }
+#prefEntry { padding: 2px 6px; background-color: #ffffff; }
+#prefButton { padding: 0 12px; }
 #criterion { color: #202329; }
-#criterion check, #criterion check:checked { background-color: transparent; border: 0; }
 #criterionRow, #criterionSelected { color: #202329; background-color: #ffffff; border: 0; padding: 0 2px; }
 #criterionRow:hover { background-color: #f1f3f6; }
 #criterionSelected { color: #ffffff; background-color: #d84e1c; }
@@ -66,10 +62,9 @@ scrollbar:hover slider { background-color: #687789; }
 #listRow, #listSelected { background-color: #ffffff; color: #111111; padding: 0 4px; border: 0; }
 #listRow:hover { background-color: #eeeeee; }
 #listSelected { background-color: #e95420; color: #ffffff; }
-#colorPicker { background-color: transparent; border: 0; padding: 0; }
+#colorPicker { padding: 0; }
 #preferences #fontSample { font-family: monospace; font-size: 16px; }
 #prefButton:disabled { color: #a2a2a2; }
-#tick check:checked, #criterion check:checked { color: #ffffff; }
 #selectionBar { background-color: #303641; border-radius: 8px; border: 1px solid #535c6b; }
 #selectionBar button { font-size: 13px; padding: 7px 9px; border-radius: 0; color: #edf0f6; background-color: #303641; border: 1px solid #535c6b; }
 #selectionBar button:disabled { color: #969fac; }

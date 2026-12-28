@@ -312,16 +312,20 @@ impl Ui {
             return Ok(());
         }
         for (idx, att) in self.images.iter().enumerate() {
-            let chip = WidgetBox::new(BoxOrientation::Horizontal, 4);
-            chip.widget().set_name(Some("thumbChip"))?;
-            chip.widget()
+            let frame = tk::frame::Frame::new(None)?;
+            frame.set_relief(tk::frame::FrameRelief::Outline)?;
+            frame.set_corner_radius(Some(6.0))?;
+            frame.set_padding(2, 2)?;
+            frame.widget().set_name(Some("thumbChip"))?;
+            frame
+                .widget()
                 .set_margins(tk::widget_layout::WidgetMargins {
                     left: 0,
                     right: 0,
                     top: 2,
                     bottom: 2,
                 });
-            panel::frame(&chip.widget(), panel::Frame::Chip)?;
+            let chip = WidgetBox::new(BoxOrientation::Horizontal, 4);
 
             let mut has_thumb = false;
             if let Some(pixels) = thumbnail_image_pixels(&att.data_url, 32) {
@@ -390,8 +394,10 @@ impl Ui {
                 }));
             })?;
             add(&chip, remove, false)?;
+            chip.widget().show()?;
+            frame.set_content(Some(OwnedWidget::new(chip)))?;
 
-            add(&self.thumb_row, chip, false)?;
+            add(&self.thumb_row, frame, false)?;
         }
         self.thumb_scroll.widget().set_no_show_all(false)?;
         self.thumb_scroll.widget().show_all()?;

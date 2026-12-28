@@ -97,7 +97,6 @@ struct Ui {
     syntax: crate::syntax::SyntaxWorkerPool,
     input_page: Rc<std::cell::RefCell<Rc<editor::Page>>>,
     review: Button,
-    surface: tk::surface::RgbaPixel,
     indent: Rc<std::cell::RefCell<crate::settings::IndentMode>>,
     language: Rc<std::cell::RefCell<String>>,
     tabs: tk::Notebook,
@@ -494,10 +493,9 @@ impl Ui {
         label(&heading, "Umbra Agent", true)?
             .widget()
             .set_name(Some("agentTitle"))?;
-        let autoscroll = tk::CheckButton::new(" Autoscroll");
+        let autoscroll = tk::CheckButton::new("Autoscroll");
         autoscroll.widget().set_name(Some("autoScroll"))?;
-        autoscroll.widget().set_size_request(84, 26);
-        panel::frame(&autoscroll.widget(), panel::Frame::Check)?;
+        autoscroll.widget().set_size_request(92, 26);
         autoscroll.set_active(model.settings.autoscroll)?;
         let sender = tx.clone();
         autoscroll.connect_toggled(move |change| {
@@ -580,22 +578,19 @@ impl Ui {
         add(&compose, thumb_scroll.clone(), false)?;
         thumb_scroll.widget().hide()?;
 
-        let prompt_box = WidgetBox::new(BoxOrientation::Horizontal, 0);
+        let prompt_box = tk::frame::Frame::new(None)?;
+        prompt_box.set_relief(tk::frame::FrameRelief::Outline)?;
+        prompt_box.set_corner_radius(Some(6.0))?;
+        prompt_box.set_padding(1, 1)?;
+        prompt_box.widget().set_name(Some("promptFrame"))?;
         prompt_box.widget().set_size_request(-1, MIN_PROMPT_H);
-        panel::frame(&prompt_box.widget(), panel::Frame::Prompt)?;
         let prompt = text_view(&clipboard, false, true)?;
         prompt.widget().set_name(Some("prompt"))?;
         let prompt_scroll = scrolled(prompt.clone())?;
-        prompt_scroll
-            .widget()
-            .set_margins(tk::widget_layout::WidgetMargins {
-                left: 4,
-                right: 4,
-                top: 2,
-                bottom: 2,
-            });
-        prompt.set_left_margin(2);
-        add(&prompt_box, prompt_scroll, true)?;
+        prompt.set_left_margin(6);
+        prompt.set_right_margin(6);
+        prompt_scroll.widget().show()?;
+        prompt_box.set_content(Some(OwnedWidget::new(prompt_scroll)))?;
         add(&compose, prompt_box, true)?;
 
         let controls = WidgetBox::new(BoxOrientation::Horizontal, 4);
@@ -711,18 +706,16 @@ impl Ui {
             runtime,
             window,
             styles,
-            surface: if model.settings.appearance == crate::settings::UiAppearance::Dark {
-                tk::surface::RgbaPixel::new(39, 42, 48, 255)
-            } else {
-                tk::surface::RgbaPixel::new(237, 238, 240, 255)
-            },
             indent: Rc::new(std::cell::RefCell::new(model.settings.smart_indent.clone())),
             model,
+            syntax: {
+                let wake = tx.clone();
+                crate::syntax::SyntaxWorkerPool::with_wake(move || wake.wake())
+            },
             tx,
             clipboard,
             page,
             pages: Vec::new(),
-            syntax: Default::default(),
             input_page,
             review,
 
@@ -868,6 +861,13 @@ impl Ui {
 }
 
 fn apply_style(provider: &tk::css::CssProvider, s: &Settings, t: &crate::syntax::Theme) {
+    tk::theme::set_theme_variant(
+        if s.appearance == crate::settings::UiAppearance::Dark {
+            tk::theme::ThemeVariant::Dark
+        } else {
+            tk::theme::ThemeVariant::Light
+        },
+    );
     let face = t.font_face.as_ref().unwrap_or(&s.editor_font_face).replace(
         |c: char| !c.is_alphanumeric() && !matches!(c, ' ' | '-' | '_'),
         "",
@@ -980,7 +980,12 @@ pub fn run(model: AppModel) -> Result {
     if let Err(e) = ui.refresh_models() {
         ui.status(e.to_string());
     }
+    let ml_handle = ml.handle();
+    let mut timer: Option<(tk::context::MainSourceId, std::time::Instant)> = None;
     let step = move |transcript: bool| {
+        if transcript {
+            timer = None;
+        }
         for window in
             std::iter::once(ui.window.clone()).chain(ui.dialogs.iter().map(|d| d.window()))
         {
@@ -993,7 +998,7 @@ pub fn run(model: AppModel) -> Result {
         }
         if let Err(e) = ui
             .sync()
-            .and_then(|_| if transcript { ui.refresh_syntax() } else { Ok(()) })
+            .and_then(|_| ui.refresh_syntax())
             .and_then(|_| ui.update_position())
             .and_then(|_| ui.update_toolbar())
         {
@@ -1005,6 +1010,9 @@ pub fn run(model: AppModel) -> Result {
                 eprintln!("{e}");
             }
             if ui.window.widget().is_destroyed() {
+                if let Some((old, _)) = timer.take() {
+                    ml_handle.source_remove(old);
+                }
                 return false;
             }
         }
@@ -1035,22 +1043,121 @@ pub fn run(model: AppModel) -> Result {
             }
             ui.log.dirty = false;
         }
+        // Only arm a one-shot timer for the earliest pending deadline so an
+        // idle window does not wake the main loop 15 times a second.
+        let now = std::time::Instant::now();
+        let next = next_timer_deadline(
+            now,
+            ui.log.dirty,
+            ui.page.syntax_due(),
+            ui.page
+                .toolbar
+                .borrow()
+                .next_tick(now, ui.model.settings.selection_toolbar_delay_ms),
+            ui.progress
+                .as_ref()
+                .is_some_and(dialogs::ProgressView::is_ticking),
+            ui.next_discovery,
+        );
+        match next {
+            Some(want) => {
+                let keep = timer.is_some_and(|(_, scheduled)| {
+                    scheduled <= want + Duration::from_millis(5)
+                });
+                if !keep {
+                    if let Some((old, _)) = timer.take() {
+                        ml_handle.source_remove(old);
+                    }
+                    let delay_ms = want
+                        .saturating_duration_since(now)
+                        .as_millis()
+                        .clamp(15, u128::from(u64::MAX)) as u64;
+                    if let Ok(id) = ml_handle.timeout_add(delay_ms, || {
+                        let alive = pump(true);
+                        if !alive {
+                            PUMP.with(|slot| slot.take());
+                        }
+                        false
+                    }) {
+                        timer = Some((id, now + Duration::from_millis(delay_ms)));
+                    }
+                }
+            }
+            None => {
+                if let Some((old, _)) = timer.take() {
+                    ml_handle.source_remove(old);
+                }
+            }
+        }
         true
     };
     PUMP.with(|slot| slot.replace(Some(Box::new(step))));
-    // Edits and jobs wake the loop themselves. The timer follows the caret
-    // for the status bar and draws streamed transcript text.
-    ml.timeout_add(65, || {
-        let alive = pump(true);
-        if !alive {
-            PUMP.with(|slot| slot.take());
-        }
-        alive
-    })?;
+    pump(false);
     let result = ml.main();
     PUMP.with(|slot| slot.take());
     result?;
     Ok(())
+}
+
+fn next_timer_deadline(
+    now: std::time::Instant,
+    transcript_dirty: bool,
+    syntax_due: Option<std::time::Instant>,
+    hover_wait: Option<Duration>,
+    progress_ticking: bool,
+    next_discovery: Option<std::time::Instant>,
+) -> Option<std::time::Instant> {
+    let mut next: Option<std::time::Instant> = None;
+    let mut arm = |at: std::time::Instant| {
+        next = Some(next.map_or(at, |cur| cur.min(at)));
+    };
+    if transcript_dirty {
+        arm(now + Duration::from_millis(65));
+    }
+    if let Some(due) = syntax_due {
+        arm(due);
+    }
+    if let Some(wait) = hover_wait {
+        arm(now + wait);
+    }
+    if progress_ticking {
+        arm(now + Duration::from_millis(250));
+    }
+    if let Some(at) = next_discovery {
+        arm(at);
+    }
+    next
+}
+
+#[test]
+fn idle_window_schedules_no_periodic_timer() {
+    let now = std::time::Instant::now();
+    assert_eq!(next_timer_deadline(now, false, None, None, false, None), None);
+    let discovery = now + Duration::from_secs(20);
+    assert_eq!(
+        next_timer_deadline(now, false, None, None, false, Some(discovery)),
+        Some(discovery)
+    );
+    assert_eq!(
+        next_timer_deadline(now, true, None, None, false, Some(discovery)),
+        Some(now + Duration::from_millis(65))
+    );
+    let syntax = now + Duration::from_millis(120);
+    assert_eq!(
+        next_timer_deadline(now, false, Some(syntax), None, false, Some(discovery)),
+        Some(syntax)
+    );
+    assert_eq!(
+        next_timer_deadline(
+            now,
+            false,
+            Some(syntax),
+            Some(Duration::from_millis(40)),
+            true,
+            Some(discovery),
+        ),
+        Some(now + Duration::from_millis(40))
+    );
 }
 
 // Keep the window hint well below the X11 request limit, even with its

@@ -1555,16 +1555,22 @@ pub struct SyntaxWorkerPool {
 
 impl SyntaxWorkerPool {
     pub fn new() -> Self {
+        Self::with_wake(|| {})
+    }
+
+    pub fn with_wake(wake: impl Fn() + Send + Sync + 'static) -> Self {
         let (job_tx, job_rx) = std::sync::mpsc::channel::<SyntaxJob>();
         let (res_tx, res_rx) = std::sync::mpsc::channel::<SyntaxResult>();
         let shared_rx = std::sync::Arc::new(Mutex::new(job_rx));
         let latest_revision: std::sync::Arc<Mutex<HashMap<u64, u64>>> =
             std::sync::Arc::new(Mutex::new(HashMap::new()));
+        let wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(wake);
 
         for idx in 0..2 {
             let rx = std::sync::Arc::clone(&shared_rx);
             let tx = res_tx.clone();
             let revisions = std::sync::Arc::clone(&latest_revision);
+            let wake = std::sync::Arc::clone(&wake);
             let _ = std::thread::Builder::new()
                 .name(format!("umbra-syntax-{idx}"))
                 .spawn(move || loop {
@@ -1588,13 +1594,17 @@ impl SyntaxWorkerPool {
                         .ok()
                         .and_then(|map| map.get(&job.tab_key).copied())
                         .is_none_or(|latest| latest <= job.revision);
-                    if still_current {
-                        let _ = tx.send(SyntaxResult {
-                            tab_key: job.tab_key,
-                            revision: job.revision,
-                            hash,
-                            spans,
-                        });
+                    if still_current
+                        && tx
+                            .send(SyntaxResult {
+                                tab_key: job.tab_key,
+                                revision: job.revision,
+                                hash,
+                                spans,
+                            })
+                            .is_ok()
+                    {
+                        wake();
                     }
                 });
         }

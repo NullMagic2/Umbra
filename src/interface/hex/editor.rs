@@ -167,6 +167,9 @@ pub(super) fn document_history(tx: &Sender) -> field_history::Action {
 }
 
 impl Page {
+    pub(super) fn syntax_due(&self) -> Option<std::time::Instant> {
+        self.syntax_due.get()
+    }
     fn populate(
         &self,
         doc: &crate::document::EditorDocument,
