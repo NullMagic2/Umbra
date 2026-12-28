@@ -278,6 +278,149 @@ fn is_context_menu_event(event: &tk::gdk_event::GdkEvent) -> bool {
         && event.get_button() == Some(3)
 }
 
+fn is_titlebar_widget(window: &Window, widget: &tk::widget::WidgetState) -> bool {
+    if widget
+        .get_style_context()
+        .is_ok_and(|s| s.has_class("titlebutton") || s.has_class("titlebar"))
+    {
+        return true;
+    }
+    window
+        .titlebar()
+        .is_some_and(|tb| widget.is_ancestor(&tb.widget_state()).unwrap_or(false))
+}
+
+fn disarm_titlebar_buttons(window: &Window) {
+    let Some(tb) = window.titlebar() else {
+        return;
+    };
+    if let Some(bar) = tb.downcast_ref::<tk::HeaderBar>() {
+        for (_, btn) in bar.window_controls() {
+            let _ = btn.set_focus_on_click(false);
+            let _ = btn.widget().set_can_focus(false);
+        }
+    }
+}
+
+/// Keep default-decoration window buttons (minimize, maximize/restore, close)
+/// from stealing keyboard focus when clicked or rebuilt on maximize/unmaximize.
+pub(super) fn disarm_window_control_focus(window: &Window) {
+    use std::cell::{Cell, RefCell};
+
+    disarm_titlebar_buttons(window);
+    let last_content: Rc<RefCell<Option<tk::widget::WeakWidgetState>>> = Default::default();
+    let restoring = Rc::new(Cell::new(false));
+
+    let restore = |w: &Window,
+                   last: &Rc<RefCell<Option<tk::widget::WeakWidgetState>>>,
+                   guard: &Rc<Cell<bool>>| {
+        if guard.replace(true) {
+            return;
+        }
+        disarm_titlebar_buttons(w);
+        let restored = last
+            .borrow()
+            .as_ref()
+            .and_then(|weak| weak.upgrade())
+            .filter(|target| {
+                !target.is_destroyed()
+                    && target.is_visible()
+                    && target.can_focus()
+                    && !is_titlebar_widget(w, target)
+            })
+            .and_then(|target| target.owned_body())
+            .is_some_and(|owned| w.set_focus(Some(&owned)).is_ok());
+        if !restored {
+            let _ = w.set_focus(None);
+        }
+        guard.set(false);
+    };
+
+    // Re-attach post-HeaderBar hooks whenever HexTk installs/replaces the titlebar.
+    let notify_handle: Rc<RefCell<Option<tk::HandlerId>>> = Default::default();
+    let bar_handle: Rc<RefCell<Option<(tk::WeakHeaderBar, tk::HandlerId)>>> = Default::default();
+    let attach_titlebar_hooks = {
+        let last = last_content.clone();
+        let guard = restoring.clone();
+        let handle_slot = notify_handle.clone();
+        let bar_slot = bar_handle.clone();
+        move |w: &Window| {
+            disarm_titlebar_buttons(w);
+            if let Some(old) = handle_slot.borrow_mut().take() {
+                w.disconnect_property_notify(old);
+            }
+            if let Some((old_bar, old_id)) = bar_slot.borrow_mut().take()
+                && let Some(bar) = old_bar.upgrade()
+            {
+                bar.disconnect_changed(old_id);
+            }
+            if let Some(tb) = w.titlebar()
+                && let Some(bar) = tb.downcast_ref::<tk::HeaderBar>()
+            {
+                let weak_w = w.downgrade();
+                let id = bar.connect_changed(move |_| {
+                    if let Some(w) = weak_w.upgrade() {
+                        disarm_titlebar_buttons(&w);
+                    }
+                });
+                *bar_slot.borrow_mut() = Some((bar.downgrade(), id));
+            }
+            let weak = w.downgrade();
+            let last = last.clone();
+            let guard = guard.clone();
+            let id = w.connect_property_notify(move |ev| {
+                if ev.name == "is-maximized"
+                    && let Some(w) = weak.upgrade()
+                {
+                    disarm_titlebar_buttons(&w);
+                    let in_titlebar = w
+                        .get_focus()
+                        .is_none_or(|f| is_titlebar_widget(&w, &f.widget_state()));
+                    if in_titlebar {
+                        restore(&w, &last, &guard);
+                    }
+                }
+            });
+            *handle_slot.borrow_mut() = Some(id);
+        }
+    };
+    attach_titlebar_hooks(window);
+
+    let weak = window.downgrade();
+    window.connect_changed(move |change| {
+        use tk::window::{WindowChangeKind, WindowSlot};
+        if let Some(w) = weak.upgrade() {
+            match change.kind {
+                WindowChangeKind::Slot(WindowSlot::Titlebar) => attach_titlebar_hooks(&w),
+                WindowChangeKind::ChildState(WindowSlot::Titlebar)
+                | WindowChangeKind::Resizable
+                | WindowChangeKind::Deletable => {
+                    disarm_titlebar_buttons(&w);
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let last = last_content.clone();
+    let guard = restoring.clone();
+    window.connect_set_focus(true, move |req| {
+        if guard.get() {
+            return;
+        }
+        let Some(target) = &req.target else {
+            return;
+        };
+        let state = target.widget_state();
+        if is_titlebar_widget(&req.window, &state) {
+            let _ = state.set_can_focus(false);
+            restore(&req.window, &last, &guard);
+        } else {
+            *last.borrow_mut() = Some(state.downgrade());
+        }
+    });
+}
+
 fn scrolled(child: impl WidgetObject) -> Result<tk::ScrolledWindow> {
     let child = OwnedWidget::new(child);
     let scroll = tk::ScrolledWindow::new()?;
@@ -327,6 +470,7 @@ impl Ui {
         styles: tk::css::CssProvider,
     ) -> Result<Self> {
         let window = Window::with_environment(&runtime.window_environment())?;
+        disarm_window_control_focus(&window);
         if let Some(icon) = application_icon() {
             runtime.context().wait_future(
                 window.set_icon(Some(icon)),
@@ -1083,4 +1227,40 @@ fn packaged_window_icon_decodes() {
     let size = application_icon().unwrap().dimensions();
     let bytes = (2 + size.width() * size.height()) as usize * 4;
     assert!(bytes <= tk::x11::MAX_X11_PROPERTY_BYTES);
+}
+
+#[test]
+fn window_controls_never_steal_focus_when_maximizing() -> Result {
+    let window = Window::new();
+    disarm_window_control_focus(&window);
+    let editor = TextView::new()?;
+    window.set_child(Some(&OwnedWidget::new(editor.clone())))?;
+
+    let bar = tk::HeaderBar::new()?;
+    bar.widget().get_style_context()?.add_class("default-decoration")?;
+    bar.set_show_close_button(true);
+    window.set_titlebar(Some(&OwnedWidget::new(bar.clone())))?;
+    bar.update_window_buttons()?;
+    window.widget().show_all()?;
+    window.set_focus(Some(&OwnedWidget::new(editor.clone())))?;
+
+    assert!(!bar.window_controls().is_empty());
+    // Simulate HexTk rebuilding default-decoration controls on maximize/unmaximize.
+    bar.update_window_buttons()?;
+
+    for (_, btn) in bar.window_controls() {
+        assert!(!btn.widget().can_focus(), "titlebar button should not accept focus");
+    }
+    let focused = window.get_focus().expect("editor should remain focused");
+    assert!(focused.downcast_ref::<TextView>().is_some());
+    assert!(!is_titlebar_widget(&window, &focused.widget_state()));
+
+    // Even if a titlebar button is forcibly re-enabled and focused, focus returns to the editor.
+    let (_, first_btn) = &bar.window_controls()[0];
+    first_btn.widget().set_can_focus(true)?;
+    let _ = window.set_focus(Some(&OwnedWidget::new(first_btn.clone())));
+    let focused = window.get_focus().expect("focus should return to editor");
+    assert!(focused.downcast_ref::<TextView>().is_some());
+    assert!(!first_btn.widget().can_focus());
+    Ok(())
 }
