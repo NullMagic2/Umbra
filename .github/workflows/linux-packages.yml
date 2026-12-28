@@ -72,8 +72,6 @@ jobs:
           set -euo pipefail
           VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
           cd packages
-          sha256sum *.deb > SHA256SUMS
-          cat SHA256SUMS
           cat > notes.md <<NOTES
           Install the package built for your system:
 
@@ -88,8 +86,8 @@ jobs:
           umbra-code-editor
           \`\`\`
 
-          Each package was built and test-installed on the system it is named for. \`SHA256SUMS\` lists the checksums.
+          Each package was built and test-installed on the system it is named for.
           NOTES
           sed -i 's/^          //' notes.md
-          gh release create "v${VERSION}" *.deb SHA256SUMS --target "$GITHUB_SHA" \
+          gh release create "v${VERSION}" *.deb --target "$GITHUB_SHA" \
             --title "Umbra Code Editor ${VERSION}" --notes-file notes.md
