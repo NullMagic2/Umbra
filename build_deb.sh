@@ -99,8 +99,10 @@ install -m 0644 "$SCRIPT_DIR/README.md" \
 install -m 0644 "$SCRIPT_DIR/LICENSE" "$STAGE_DIR/usr/share/doc/${PKG_NAME}/copyright"
 sdk_sources="${HEXTK_SDK_ROOT:-}/usr/share/hextk/rust-vendor"
 doc="$STAGE_DIR/usr/share/doc/$PKG_NAME"
-install -m 0644 "$sdk_sources/hex-toolkit-0.6.0/LICENSE" "$doc/HexTk-LGPL"
-install -m 0644 "$sdk_sources/harfrust-0.14.0+hex.1/LICENSE" "$doc/HarfRust-LICENSE"
+hextk_license="$(find "$sdk_sources" -maxdepth 2 -path "$sdk_sources/hex-toolkit-*/LICENSE" | head -n 1)"
+harfrust_license="$(find "$sdk_sources" -maxdepth 2 -path "$sdk_sources/harfrust-*/LICENSE" | head -n 1)"
+install -m 0644 "$hextk_license" "$doc/HexTk-LGPL"
+install -m 0644 "$harfrust_license" "$doc/HarfRust-LICENSE"
 install -m 0644 ARCHITECTURE.md "$doc/"
 # Include the editor sources and instructions for relinking against the SDK.
 tar --exclude=target --exclude=.git -czf "$doc/source.tar.gz" \

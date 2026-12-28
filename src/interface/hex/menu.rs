@@ -63,7 +63,7 @@ pub(super) fn text_menu(
     view.widget().connect_specific_event(
         tk::widget::WidgetEventKind::ButtonPress,
         move |event| {
-            if !event.event.triggers_context_menu() {
+            if !is_context_menu_event(&event.event) {
                 return false;
             }
             let Some(view) = weak.upgrade() else {

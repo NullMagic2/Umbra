@@ -94,12 +94,12 @@ impl ProjectTree {
         let view = TreeView::new()?;
         view.set_headers_visible(false)?;
         view.set_activate_on_single_click(true);
-        view.insert_column_with_attributes(
-            -1,
+        let column = tk::TreeViewColumn::new_with_attributes(
             "",
-            &tk::cell_renderer::CellRendererText::new().renderer(),
+            &tk::CellRendererText::new().renderer(),
             &[("text", 0)],
         )?;
+        view.append_column(&column)?;
         view.set_tooltip_column(1)?;
         let restoring = Rc::new(Cell::new(false));
         let handler = |expand: Option<bool>| {
@@ -393,8 +393,17 @@ impl Ui {
             if let Some(row) = rows.active {
                 let path = rows.store.model().get_path(&row)?;
                 view.set_cursor(&path, None, false)?;
-                if reveal {
-                    view.scroll_to_cell(Some(&path), None, None)?;
+                if reveal && let Ok(area) = view.get_cell_area(Some(&path), None) {
+                    let vadj = view.get_vadjustment();
+                    let top = f64::from(area.y);
+                    let bottom = top + f64::from(area.height);
+                    let cur = vadj.get_value();
+                    let page = vadj.get_page_size();
+                    if top < cur {
+                        let _ = vadj.set_value(top);
+                    } else if page > 0.0 && bottom > cur + page {
+                        let _ = vadj.set_value(bottom - page);
+                    }
                 }
             }
             Ok(())

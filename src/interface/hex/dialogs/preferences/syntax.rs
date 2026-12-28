@@ -13,7 +13,7 @@ impl Color {
     fn new(parent: &WidgetBox, dialog: &Prompt, title: &'static str) -> Result<Self> {
         let button = Button::new("");
         button.widget().set_name(Some("colorPicker"))?;
-        button.widget().set_size_request(85, 33)?;
+        button.widget().set_size_request(85, 33);
         button.widget().set_tooltip_text(Some(title))?;
         panel::frame(&button.widget(), panel::Frame::Button)?;
         let value = Rc::new(RefCell::new(String::from("#FFFFFF")));
@@ -288,9 +288,9 @@ impl Ui {
             languages.push(active.clone());
         }
         let group_row = group(self.surface, page, "Language and theme", false)?;
-        group_row.widget().set_margins(margins(9, 9, 3, 10))?;
+        group_row.widget().set_margins(margins(9, 9, 3, 10));
         let toolbar = line(&group_row)?;
-        toolbar.set_spacing(8)?;
+        toolbar.set_spacing(8);
         label(&toolbar, "Language:", false)?;
         let language = Selector::new(&toolbar, 155)?;
         label(&toolbar, "Theme:", false)?;
@@ -299,19 +299,19 @@ impl Ui {
         let delete = action_face(&toolbar, "Delete theme", 120)?;
 
         let body = row();
-        body.set_spacing(8)?;
+        body.set_spacing(8);
         add(page, body.clone(), true)?;
         let core = group(self.surface, &body, "Core attributes", true)?;
         let middle = group(self.surface, &body, "Element styles", false)?;
-        middle.widget().set_size_request(227, -1)?;
+        middle.widget().set_size_request(227, -1);
         let keywords = group(self.surface, &body, "Language Keywords", false)?;
-        keywords.widget().set_size_request(235, -1)?;
+        keywords.widget().set_size_request(235, -1);
         let color_row = |left: &str, title, right: &str| -> Result<(WidgetBox, Color)> {
             let r = line(&core)?;
-            r.set_spacing(8)?;
-            label(&r, left, false)?.widget().set_size_request(79, 33)?;
+            r.set_spacing(8);
+            label(&r, left, false)?.widget().set_size_request(79, 33);
             let picker = Color::new(&r, dialog, title)?;
-            label(&r, right, false)?.widget().set_size_request(73, 33)?;
+            label(&r, right, false)?.widget().set_size_request(73, 33);
             Ok((r, picker))
         };
         let (r, bg) = color_row("Background:", "Background color", "Text:")?;
@@ -323,10 +323,10 @@ impl Ui {
         let font_row = line(&core)?;
         label(&font_row, "Font px:", false)?;
         let size = self.input(&font_row, "12", 56)?;
-        font_row.set_spacing(6)?;
+        font_row.set_spacing(6);
         let flags = line(&core)?;
-        flags.set_spacing(21)?;
-        flags.widget().set_margins(margins(4, 0, 0, 0))?;
+        flags.set_spacing(21);
+        flags.widget().set_margins(margins(4, 0, 0, 0));
         let flags = [
             tick(&font_row, "Editor bold", false)?,
             tick(&font_row, "Editor italic", false)?,
@@ -336,36 +336,36 @@ impl Ui {
             tick(&flags, "AI italic", false)?,
         ];
         for flag in &flags[..2] {
-            flag.widget().set_margins(margins(11, 0, 0, 0))?;
+            flag.widget().set_margins(margins(11, 0, 0, 0));
         }
         label(&core, "Monospace font:", false)?
             .widget()
-            .set_size_request(-1, 27)?;
+            .set_size_request(-1, 27);
         let fonts = list(&core)?;
         let sample = label(&core, "Sample Text 0123 () => {}", false)?;
         sample.widget().set_name(Some("fontSample"))?;
-        sample.widget().set_size_request(-1, 26)?;
+        sample.widget().set_size_request(-1, 26);
         let elements = list(&middle)?;
         let element_row = line(&middle)?;
-        element_row.widget().set_margins(margins(0, 0, 6, 0))?;
+        element_row.widget().set_margins(margins(0, 0, 6, 0));
         label(&element_row, "Element color:", false)?;
         let item_color = Color::new(&element_row, dialog, "Element color")?;
         label(&keywords, "Primary Keywords:", false)?;
         let primary = self.pref_text(&keywords, "")?;
         label(&keywords, "Secondary Keywords:", false)?
             .widget()
-            .set_margins(margins(0, 0, 4, 0))?;
+            .set_margins(margins(0, 0, 4, 0));
         let secondary = self.pref_text(&keywords, "")?;
         for view in [&primary, &secondary] {
-            view.widget().set_margins(margins(0, 0, 9, 9))?;
-            view.set_top_margin(0)?;
-            view.set_left_margin(10)?;
-            view.set_right_margin(10)?;
-            view.set_pixels_above_lines(2)?;
-            view.set_pixels_below_lines(2)?;
+            view.widget().set_margins(margins(0, 0, 9, 9));
+            view.set_top_margin(0);
+            view.set_left_margin(10);
+            view.set_right_margin(10);
+            view.set_pixels_above_lines(2);
+            view.set_pixels_below_lines(2);
         }
         let actions = line(page)?;
-        actions.set_spacing(8)?;
+        actions.set_spacing(8);
         label(&actions, "", true)?;
         let revert = action_face(&actions, "Revert settings", 127)?;
         let defaults = action_face(&actions, "Save as defaults", 132)?;

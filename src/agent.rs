@@ -2,7 +2,7 @@ use crate::codegraph_service::CodeGraphSnapshot;
 use crate::editor_logic::unified_diff;
 use crate::embeddings;
 use crate::knowledge;
-use crate::settings::{AiProvider, Settings, ToolExecutionMode, DEFAULT_SYSTEM_PROMPT};
+use crate::settings::{AiProvider, Settings, ThinkingEffort, ThinkingFamily, ThinkingOptions, ToolExecutionMode, DEFAULT_SYSTEM_PROMPT};
 use crate::tools::{self, ImageAttachment, ToolOutput};
 use crate::validation::{
     self, build_validation_prompt, finding_fingerprint, parse_validation_findings, ValidationCriterion,
@@ -80,8 +80,7 @@ pub struct AgentClient {
     /// Qwen3/Qwen4 models reason only when the chat template is told to; sent as
     /// `chat_template_kwargs.enable_thinking` unless request overrides replace it.
     enable_thinking: bool,
-    pub qwen4_effort: crate::settings::ThinkingEffort,
-    pub qwen4_alias: Option<String>,
+    thinking: Option<(ThinkingFamily, Option<ThinkingEffort>)>,
     /// Extra top-level fields merged into every chat request (provider-specific sampling).
     request_overrides: serde_json::Map<String, Value>,
     compaction: crate::compaction::CompactionConfig,
@@ -94,13 +93,24 @@ pub struct AgentClient {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelInfo {
     pub id: String,
+    pub display_name: Option<String>,
+    pub instance_id: Option<String>,
     pub supports_vision: bool,
-    pub qwen4: bool,
+    pub thinking: ThinkingOptions,
     pub model_path: Option<String>,
     pub loaded: bool,
     pub router_mode: bool,
     pub is_lora_adapter: bool,
     pub context_window: Option<usize>,
+}
+
+impl ModelInfo {
+    pub fn display_label(&self) -> &str {
+        self.display_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.id)
+    }
 }
 
 pub fn selectable_models(mut models: Vec<ModelInfo>) -> Vec<ModelInfo> {
@@ -155,6 +165,8 @@ pub struct EditorAgentContext {
     pub active_file_text: Option<String>,
     pub active_language: Option<String>,
     pub selected_text: Option<String>,
+    /// (source location, unsaved editor text) captured when Send was pressed.
+    pub chat_selections: Vec<(String, String)>,
     pub project_key: Option<String>,
     /// Folder where `save_report` writes (`<project dir>/reports`); no tool without it.
     pub report_dir: Option<std::path::PathBuf>,
@@ -326,8 +338,7 @@ impl AgentClient {
             api_key,
             temperature: temperature.clamp(0.0, 2.0),
             enable_thinking: true,
-            qwen4_effort: Default::default(),
-            qwen4_alias: None,
+            thinking: None,
             request_overrides: Default::default(),
             compaction: crate::compaction::CompactionConfig::default(),
             client,
@@ -345,6 +356,24 @@ impl AgentClient {
     pub fn with_request_overrides(mut self, overrides: serde_json::Map<String, Value>) -> Self {
         self.request_overrides = overrides;
         self
+    }
+
+    pub fn set_thinking(&mut self, options: &ThinkingOptions, settings: &Settings) {
+        self.thinking = Some((options.family, options.selected(settings)));
+    }
+
+    fn thinking_for(&self, model: &str) -> (ThinkingFamily, Option<ThinkingEffort>) {
+        self.thinking.unwrap_or_else(|| {
+            let family = ThinkingFamily::detect(model);
+            let level = match family {
+                ThinkingFamily::Other => None,
+                ThinkingFamily::NemoChonk => Some(ThinkingEffort::High),
+                _ if !self.enable_thinking => Some(ThinkingEffort::Off),
+                ThinkingFamily::Qwen38 => Some(ThinkingEffort::XHigh),
+                ThinkingFamily::Qwen4 => Some(ThinkingEffort::High),
+            };
+            (family, level)
+        })
     }
 
     /// Turns the Qwen3/Qwen4 reasoning mode on or off for every chat request.
@@ -572,6 +601,10 @@ impl AgentClient {
     }
 
     pub fn list_models(&self) -> Result<Vec<ModelInfo>, AgentError> {
+        self.list_models_with_refresh(false)
+    }
+
+    pub fn list_models_with_refresh(&self, force_refresh: bool) -> Result<Vec<ModelInfo>, AgentError> {
         let list = |path| self.authorized(self.client.get(self.url(path))).send();
         let response = match list("/v1/models") {
             // Studio can still report resident models when its catalog is unavailable.
@@ -591,29 +624,183 @@ impl AgentClient {
         }
         let value = decode_response(self.provider, response)?;
         let mut models = extract_model_infos(&value);
-        // Single-model llama-server exposes vision support under `/props` -> `modalities.vision`
-        // even when `/v1/models` omits it.
-        if matches!(self.provider, AiProvider::LlamaCpp)
-            && models.iter().any(|m| m.loaded && !m.supports_vision && !m.router_mode)
+        // Polystrata-Gamma's `/v1/models` only lists currently loaded instances.
+        // Merge with `/api/native` so installed-but-unloaded models and removals
+        // stay in sync with Polystrata-Gamma's actual library.
+        if self.provider == AiProvider::Strata
+            && let Some(native) = self.fetch_polystrata_native(force_refresh)
         {
-            if let Ok(resp) = self
-                .authorized(self.client.get(self.url("/props")))
-                .send()
-                && resp.status().is_success()
-                && let Ok(props) = resp.json::<Value>()
-                && props
-                    .pointer("/modalities/vision")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-            {
-                for m in &mut models {
-                    if m.loaded {
-                        m.supports_vision = true;
-                    }
-                }
+            models = merge_polystrata_native_models(&native, models);
+        }
+        // Single-model llama-server exposes template capabilities and vision in /props.
+        if self.provider == AiProvider::LlamaCpp
+            && let [model] = models.as_mut_slice()
+            && model.loaded && !model.router_mode
+            && let Ok(resp) = self.authorized(self.client.get(self.url("/props"))).send()
+            && resp.status().is_success()
+            && let Ok(props) = resp.json::<Value>()
+        {
+            model.supports_vision |= props.pointer("/modalities/vision") == Some(&Value::Bool(true));
+            if model.thinking.family == ThinkingFamily::Other {
+                model.thinking = ThinkingOptions::detect(
+                    [props["model_path"].as_str(), props["model_alias"].as_str()].into_iter().flatten()
+                );
             }
+            model.thinking.restrict(&props);
         }
         Ok(models)
+    }
+
+    fn fetch_polystrata_native(&self, force_refresh: bool) -> Option<Value> {
+        let path = if force_refresh {
+            "/api/native?refresh=1"
+        } else {
+            "/api/native"
+        };
+        let timeout = Duration::from_secs(if force_refresh { 10 } else { 3 });
+        let resp = self
+            .authorized(self.client.get(self.url(path)).timeout(timeout))
+            .send()
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let val = resp.json::<Value>().ok()?;
+        (val.get("available").and_then(Value::as_bool) == Some(true)
+            && val.pointer("/installed/models").is_some_and(Value::is_array))
+        .then_some(val)
+    }
+
+    fn load_polystrata_native<F>(
+        &self,
+        model: &ModelInfo,
+        cancel: &AtomicBool,
+        on_progress: &mut F,
+    ) -> Result<Option<String>, AgentError>
+    where
+        F: FnMut(u8, &str),
+    {
+        check_cancel(cancel)?;
+        on_progress(25, &format!("Loading {} via Polystrata…", model.display_label()));
+        let resp = self
+            .authorized(self.client.post(self.url("/api/native/operations")))
+            .json(&json!({
+                "kind": "load",
+                "args": { "model": model.id },
+            }))
+            .send()
+            .map_err(|source| AgentError::Request {
+                provider: self.provider.label(),
+                source,
+            })?;
+        let status = resp.status();
+        if status.as_u16() == 404 || status.as_u16() == 405 {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(http_error(self.provider, resp));
+        }
+        let job = resp.json::<Value>().unwrap_or(Value::Null);
+        let job_id = job.get("id").and_then(Value::as_str).map(str::to_owned);
+        let mut pct = 45u8;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                if let Some(id) = job_id.as_deref() {
+                    let _ = self
+                        .authorized(
+                            self.client
+                                .post(self.url(&format!("/api/native/operations/{id}/cancel")))
+                                .timeout(Duration::from_secs(3)),
+                        )
+                        .send();
+                }
+                return Err(AgentError::Cancelled);
+            }
+            if let Some(native) = self.fetch_polystrata_native(false) {
+                if let Some(id) = job_id.as_deref()
+                    && let Some(cur) = native
+                        .get("jobs")
+                        .and_then(Value::as_array)
+                        .and_then(|jobs| jobs.iter().find(|j| j.get("id").and_then(Value::as_str) == Some(id)))
+                {
+                    let state = cur.get("state").and_then(Value::as_str).unwrap_or("");
+                    match state {
+                        "done" => {
+                            on_progress(100, "Model loaded.");
+                            return Ok(Some(format!("Loaded {}.", model.display_label())));
+                        }
+                        "error" => {
+                            let msg = cur
+                                .get("error")
+                                .or_else(|| cur.get("summary"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("Failed to load model.");
+                            return Err(AgentError::ModelLifecycle(msg.to_owned()));
+                        }
+                        "cancelled" => return Err(AgentError::Cancelled),
+                        _ => {
+                            if let Some(summary) = cur.get("summary").and_then(Value::as_str) {
+                                on_progress(pct, summary);
+                            }
+                        }
+                    }
+                }
+                if native
+                    .get("instances")
+                    .and_then(Value::as_array)
+                    .is_some_and(|insts| {
+                        insts.iter().any(|i| {
+                            i.get("status").and_then(Value::as_str) == Some("ready")
+                                && (i.get("model").and_then(Value::as_str) == Some(model.id.as_str())
+                                    || i.get("apiModelId").and_then(Value::as_str)
+                                        == Some(model.id.as_str()))
+                        })
+                    })
+                {
+                    on_progress(100, "Model loaded.");
+                    return Ok(Some(format!("Loaded {}.", model.display_label())));
+                }
+            }
+            pct = (pct + 2).min(95);
+            std::thread::sleep(Duration::from_millis(400));
+        }
+    }
+
+    fn unload_polystrata_native(&self, model: &ModelInfo) -> Result<Option<String>, AgentError> {
+        let instance_id = model.instance_id.clone().or_else(|| {
+            let native = self.fetch_polystrata_native(false)?;
+            native
+                .get("instances")
+                .and_then(Value::as_array)?
+                .iter()
+                .find(|i| {
+                    i.get("model").and_then(Value::as_str) == Some(model.id.as_str())
+                        || i.get("apiModelId").and_then(Value::as_str) == Some(model.id.as_str())
+                })
+                .and_then(|i| i.get("id").and_then(Value::as_str))
+                .map(str::to_owned)
+        });
+        let Some(id) = instance_id else {
+            return Ok(None);
+        };
+        let resp = self
+            .authorized(
+                self.client
+                    .post(self.url(&format!("/api/native/instances/{id}/unload"))),
+            )
+            .send()
+            .map_err(|source| AgentError::Request {
+                provider: self.provider.label(),
+                source,
+            })?;
+        let status = resp.status();
+        if status.as_u16() == 404 || status.as_u16() == 405 {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(http_error(self.provider, resp));
+        }
+        Ok(Some(format!("Stopped {}.", model.display_label())))
     }
 
     /// Loads the selected model on Unsloth Studio, llama.cpp (router mode), or Strata,
@@ -634,7 +821,7 @@ impl AgentClient {
             )));
         }
         check_cancel(cancel)?;
-        on_progress(10, &format!("Requesting load for {}…", model.id));
+        on_progress(10, &format!("Requesting load for {}…", model.display_label()));
 
         let mut payload = json!({ "model": model.id });
         if let Some(mp) = &model.model_path {
@@ -646,7 +833,7 @@ impl AgentClient {
                     on_progress(100, "Single-model llama.cpp server is already loaded.");
                     return Ok(format!(
                         "{} is already active on single-model llama.cpp server.",
-                        model.id
+                        model.display_label()
                     ));
                 }
                 if self.post_model_endpoints(
@@ -658,34 +845,57 @@ impl AgentClient {
                     on_progress(70, "Waiting for llama.cpp model readiness…");
                     self.poll_model_loaded(&model.id, cancel, &mut on_progress)?;
                     on_progress(100, "Model loaded.");
-                    Ok(format!("Loaded {} on llama.cpp.", model.id))
+                    Ok(format!("Loaded {} on llama.cpp.", model.display_label()))
                 } else {
                     on_progress(100, "Single-model llama.cpp server detected.");
                     Ok(format!(
                         "llama.cpp is running in single-model mode; {} is already served.",
-                        model.id
+                        model.display_label()
                     ))
                 }
             }
-            AiProvider::UnslothStudio | AiProvider::Strata => {
+            AiProvider::Strata => {
+                if let Some(msg) = self.load_polystrata_native(model, cancel, &mut on_progress)? {
+                    return Ok(msg);
+                }
                 let endpoints = ["/api/models/load", "/models/load", "/v1/models/load"];
                 if self.post_model_endpoints(
                     &endpoints,
                     &payload,
                     Some(cancel),
-                    |ep| on_progress(35, &format!("Loading {} via {ep}…", model.id)),
+                    |ep| on_progress(35, &format!("Loading {} via {ep}…", model.display_label())),
                 )? {
                     on_progress(100, "Model loaded.");
-                    Ok(format!("Loaded {}.", model.id))
+                    Ok(format!("Loaded {}.", model.display_label()))
                 } else {
                     on_progress(100, "Model ready (on-demand backend).");
-                    Ok(format!("{} selected (backend loads on demand).", model.id))
+                    Ok(format!("{} selected (backend loads on demand).", model.display_label()))
+                }
+            }
+            AiProvider::UnslothStudio => {
+                let endpoints = ["/api/models/load", "/models/load", "/v1/models/load"];
+                if self.post_model_endpoints(
+                    &endpoints,
+                    &payload,
+                    Some(cancel),
+                    |ep| on_progress(35, &format!("Loading {} via {ep}…", model.display_label())),
+                )? {
+                    on_progress(100, "Model loaded.");
+                    Ok(format!("Loaded {}.", model.display_label()))
+                } else {
+                    on_progress(100, "Model ready (on-demand backend).");
+                    Ok(format!("{} selected (backend loads on demand).", model.display_label()))
                 }
             }
         }
     }
 
     pub fn unload_model(&self, model: &ModelInfo) -> Result<String, AgentError> {
+        if self.provider == AiProvider::Strata
+            && let Some(msg) = self.unload_polystrata_native(model)?
+        {
+            return Ok(msg);
+        }
         let mut payload = json!({ "model": model.id });
         if let Some(mp) = &model.model_path {
             payload["model_path"] = Value::String(mp.clone());
@@ -697,7 +907,7 @@ impl AgentClient {
             }
         };
         if self.post_model_endpoints(endpoints, &payload, None, |_| {})? {
-            Ok(format!("Stopped {}.", model.id))
+            Ok(format!("Stopped {}.", model.display_label()))
         } else {
             Ok(format!(
                 "Stop/unload endpoint is not exposed by this {} server (single-model mode).",
@@ -902,7 +1112,9 @@ impl AgentClient {
         D: FnMut(&str, &str, &mut F) -> ToolOutput,
     {
         let mut final_answer = String::new();
-        let qwen4 = crate::settings::is_qwen4(model) || self.qwen4_alias.as_deref() == Some(model);
+        let (family, effort) = self.thinking_for(model);
+        let enabled = effort.map_or(self.enable_thinking, |level| level != ThinkingEffort::Off);
+        let preserve = family == ThinkingFamily::Qwen4 && effort.is_some() && enabled;
         let mut current_task = messages.len().saturating_sub(1);
         let started = Instant::now();
         let mut last_failed_compact_fp: Option<u64> = None;
@@ -928,14 +1140,31 @@ impl AgentClient {
                 "temperature": self.temperature,
                 "stream": true,
                 "stream_options": {"include_usage": true},
-                "chat_template_kwargs": {"enable_thinking": self.enable_thinking},
             });
-            if qwen4 && self.enable_thinking {
-                payload["reasoning_effort"] = json!(self.qwen4_effort);
+            if family == ThinkingFamily::Other || effort.is_some() {
+                payload["chat_template_kwargs"] = json!({"enable_thinking": enabled});
+            }
+            if let Some(level) = effort {
+                // Studio reads top-level controls. llama.cpp passes template kwargs
+                // through to Jinja, while Strata normalizes the OpenAI effort field.
+                if self.provider == AiProvider::UnslothStudio {
+                    payload["enable_thinking"] = json!(enabled);
+                }
+                if enabled {
+                    if self.provider == AiProvider::LlamaCpp {
+                        payload["chat_template_kwargs"]["reasoning_effort"] = json!(level);
+                    } else {
+                        payload["reasoning_effort"] = json!(level);
+                    }
+                } else {
+                    payload["reasoning_effort"] = json!("none");
+                }
+            }
+            if preserve {
                 payload["chat_template_kwargs"]["preserve_thinking"] = json!(true);
             }
             for (key, value) in &self.request_overrides {
-                if key == "chat_template_kwargs" && value.is_object() {
+                if key == "chat_template_kwargs" && value.is_object() && payload[key].is_object() {
                     payload[key].as_object_mut().unwrap().extend(value.as_object().unwrap().clone());
                 } else {
                     payload[key] = value.clone();
@@ -1024,7 +1253,7 @@ impl AgentClient {
                         }
                         emit(AgentEvent::Usage { prompt_tokens, completion_tokens });
                     }
-                    AgentEvent::Reasoning(chunk) if qwen4 && self.enable_thinking => {
+                    AgentEvent::Reasoning(chunk) if preserve => {
                         reasoning.push_str(&chunk);
                         emit(AgentEvent::Reasoning(chunk));
                     }
@@ -1066,7 +1295,7 @@ impl AgentClient {
                                         }
                                         emit(AgentEvent::Usage { prompt_tokens, completion_tokens });
                                     }
-                                    AgentEvent::Reasoning(chunk) if qwen4 && self.enable_thinking => {
+                                    AgentEvent::Reasoning(chunk) if preserve => {
                                         reasoning.push_str(&chunk);
                                         emit(AgentEvent::Reasoning(chunk));
                                     }
@@ -1252,13 +1481,6 @@ impl AgentClient {
             }
         };
 
-        if name == "codegraph_open_file" {
-            let Some(path) = args.get("path").and_then(Value::as_str) else {
-                return ToolOutput::text(json!({"ok": false, "error": "codegraph_open_file requires 'path'."}).to_string());
-            };
-            let path = tools::resolve_tool_path(path, context.working_directory.as_deref());
-            return run_computer_tool("codegraph_open_file", &json!({"path": path}), emit);
-        }
         if name.starts_with("codegraph_") {
             return run_computer_tool(name, &args, emit);
         }
@@ -1418,6 +1640,7 @@ impl AgentClient {
                     .get("code")
                     .and_then(Value::as_str)
                     .map(str::to_owned)
+                    .or_else(|| context.chat_selections.last().map(|(_, text)| text.clone()))
                     .or_else(|| context.selected_text.clone())
                     .or_else(|| context.active_file_text.clone())
                     .unwrap_or_default();
@@ -1747,7 +1970,7 @@ impl AgentClient {
             }),
         ];
         emit(AgentEvent::Progress("Researching…".to_owned()));
-        let tools = Value::Array(codegraph_tool_definitions().as_array().unwrap().iter().filter(|tool| tool["function"]["name"] != "codegraph_open_file").cloned().collect());
+        let tools = Value::Array(indexed_tool_definitions());
         let answer = self.run_tool_loop(
             model,
             false,
@@ -1941,7 +2164,7 @@ impl AgentClient {
             &mut emit,
             |name, args, _| {
                 tools::codegraph_tool(name, args, context.working_directory.as_deref(), &mut |req| {
-                    if let tools::AppToolRequest::OpenCodeFile { path } = &req {
+                    if let tools::AppToolRequest::OpenCodeFile { path, .. } = &req {
                         use crate::directory_access::normalize;
                         let target = normalize(path).map_err(|e| e.to_string())?;
                         let in_scope = context.project_roots.iter().chain(&context.approved_directories)
@@ -2202,12 +2425,12 @@ impl AgentClient {
         let mut p = base.to_owned();
         p.push_str("\n\nYou must obtain explicit approval from the user before adding any package or dependency to the project. This includes manifest changes, package manager commands, and copying or vendoring library files. If approval is missing, name the package and explain why it is needed, then wait for the user's permission. Tool access and automatic execution do not grant this permission.");
         let TurnTools::Chat(tool_mode) = turn else {
-            p.push_str("\n\nWork on the exact editor selection supplied in this request. Use read-only CodeGraph lookups only if more context is needed. You can open outlines for editor files and project sources, then inspect symbols and their callers. Return the requested answer or replacement for review. Do not write files or run commands.");
+            p.push_str("\n\nWork on the exact editor selection supplied in this request. Use read-only CodeGraph lookups only if more context is needed. Use codegraph_get_symbol(path, name) for known definitions, or inspect outlines and callers. Return the requested answer or replacement for review. Do not write files or run commands.");
             return p;
         };
         p.push_str("\n\nFor multi-step work you may call update_progress with a short milestone plan and update it as milestones start, finish or get blocked; it opens a live progress window. Skip it for simple answers.");
         p.push_str("\n\nFilesystem: relative paths resolve against the opened project. run_command runs in the opened project by default; other directory IDs come from list_directory or request_directory_access. Report commands and tests that failed or did not run as such.");
-        p.push_str("\n\nCode retrieval: CodeGraph tools are always available. For supported source files use codegraph_search_symbols or codegraph_open_file to get an outline and symbol IDs, then codegraph_symbol_source for the functions and types you need; opening a code file indexes it on demand. Prefer a single symbol even in small files. For supported code, unbounded read_file requests return an outline first. Use explicit start_line and end_line ranges for gaps, or read_file for configuration and other text. After an edit, line numbers and symbol IDs of that file may have changed, so look them up again before the next edit.");
+        p.push_str("\n\nUse project-relative paths without repeating the project folder. For Python, Rust, C, C++ and Pascal call codegraph_get_symbol(path, name) directly for a known function, variable, constant or type. Otherwise use codegraph_open_file for names or codegraph_search_symbols across files, then codegraph_symbol_source(module, symbol_id). After an outline, fetch only the needed definitions. Reserve read_file for text, unsupported files and gaps such as imports. Look up IDs again after edits.");
         if !code.is_empty() {
             let modules = code.module_names();
             p.push_str("\n\nIndexed modules (module is a CodeGraph identifier; file is the filesystem path for read_file):\n");
@@ -2562,10 +2785,13 @@ fn format_user_turn(code: &CodeGraphSnapshot, context: &EditorAgentContext, prom
         }
         sections.push(block);
     }
+    for (location, text) in &context.chat_selections {
+        sections.push(format!("Editor selection from {location}:\n```text\n{text}\n```"));
+    }
     if let Some(sel) = context.selected_text.as_deref().filter(|s| !s.is_empty()) {
         sections.push(format!(
             "Current exact editor selection:\n```text\n{}\n```",
-            truncate(sel, MAX_SELECTION_CHARS)
+            sel
         ));
     }
     if sections.is_empty() {
@@ -2729,9 +2955,7 @@ fn build_tool_definitions(
 fn research_worker_tool_definitions(code: &CodeGraphSnapshot, settings: &Settings) -> Value {
     let mut defs = Vec::new();
     if !code.is_empty() {
-        if let Value::Array(cg) = codegraph_tool_definitions() {
-            defs.extend(cg.into_iter().filter(|tool| tool["function"]["name"] != "codegraph_open_file"));
-        }
+        defs.extend(indexed_tool_definitions());
         defs.push(trace_tool_def());
     }
     if settings.project_embeddings.enabled {
@@ -2764,8 +2988,17 @@ fn knowledge_tool_definitions() -> Value {
     ])
 }
 
+// Snapshot-only workers cannot open files through the editor.
+fn indexed_tool_definitions() -> Vec<Value> {
+    let Value::Array(mut tools) = codegraph_tool_definitions() else { unreachable!() };
+    tools.retain(|tool| !matches!(tool["function"]["name"].as_str(),
+        Some("codegraph_open_file" | "codegraph_get_symbol")));
+    tools
+}
+
 fn codegraph_tool_definitions() -> Value {
     json!([
+        {"type":"function","function":{"name":"codegraph_get_symbol","description":"Read one definition directly by file path and exact name, including a function, method, variable, constant or type. Indexes the live file on demand. No previous outline or ID needed.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Project-relative or absolute file path."},"name":{"type":"string","description":"Exact identifier without parentheses or a type prefix."}},"required":["path","name"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"codegraph_open_file","description":"Index a supported code file locally on demand and return only its CodeGraph outline with symbol IDs. Does not send the entire file. Use codegraph_symbol_source or dependencies to fetch the required pieces. Works even if the project index is initially empty.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}},
         {"type":"function","function":{"name":"codegraph_project_overview","description":"List indexed code objects, 50 modules per page. Choose a module outline or search symbols to fetch only needed code.","parameters":{"type":"object","properties":{"page":{"type":"integer","minimum":1}},"additionalProperties":false}}},
         {"type":"function","function":{"name":"codegraph_module_outline","description":"Return the structured symbol outline for one module.","parameters":{"type":"object","properties":{"module":{"type":"string"}},"required":["module"],"additionalProperties":false}}},
@@ -2794,6 +3027,13 @@ fn extract_model_infos(value: &Value) -> Vec<ModelInfo> {
 
     let mut models = Vec::new();
     for item in items.into_iter().flatten() {
+        if item
+            .get("alias_of")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            continue;
+        }
         let Some(id) = item
             .get("id")
             .or_else(|| item.get("name"))
@@ -2803,6 +3043,22 @@ fn extract_model_infos(value: &Value) -> Vec<ModelInfo> {
         else {
             continue;
         };
+        let display_name = item
+            .pointer("/meta/label")
+            .or_else(|| item.get("display_name"))
+            .or_else(|| item.get("label"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != id)
+            .map(str::to_owned);
+        let instance_id = item
+            .pointer("/meta/instanceId")
+            .or_else(|| item.get("instanceId"))
+            .or_else(|| item.get("instance_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let model_path = item
             .get("model_path")
             .or_else(|| item.get("path"))
@@ -2813,23 +3069,37 @@ fn extract_model_infos(value: &Value) -> Vec<ModelInfo> {
             .or_else(|| item.get("status"))
             .and_then(Value::as_str)
             .unwrap_or("");
+        if status_str.eq_ignore_ascii_case("unavailable") || item["available"] == false {
+            continue;
+        }
         let loaded = if status_str.is_empty() {
             item.get("loaded").and_then(Value::as_bool).unwrap_or(!router_mode)
         } else {
             status_str.eq_ignore_ascii_case("loaded") || status_str.eq_ignore_ascii_case("ready")
         };
-        let combined_id = match model_path.as_deref() {
-            Some(path) if !path.is_empty() => format!("{id} {path}"),
-            _ => id.to_owned(),
-        };
+        let combined_id = format!(
+            "{id} {} {}",
+            display_name.as_deref().unwrap_or(""),
+            model_path.as_deref().unwrap_or("")
+        );
         let supports_vision = detect_model_vision(item, &combined_id);
         let is_lora_adapter = detect_lora_adapter(item, id, model_path.as_deref());
-        let qwen4 = [Some(id), model_path.as_deref(), item["architecture"].as_str(),
-                item.pointer("/meta/architecture").and_then(Value::as_str), item["name"].as_str()]
-                .into_iter().flatten().any(crate::settings::is_qwen4);
+        let mut thinking = ThinkingOptions::detect([
+            Some(id),
+            display_name.as_deref(),
+            item["name"].as_str(),
+            item["architecture"].as_str(),
+            item["arch"].as_str(),
+            item.pointer("/meta/architecture").and_then(Value::as_str),
+            model_path.as_deref(),
+        ].into_iter().flatten());
+        thinking.restrict(item);
+        thinking.restrict(&item["meta"]);
         models.push(ModelInfo {
             id: id.to_owned(),
-            qwen4,
+            display_name,
+            instance_id,
+            thinking,
             supports_vision,
             model_path,
             loaded,
@@ -2841,6 +3111,147 @@ fn extract_model_infos(value: &Value) -> Vec<ModelInfo> {
     models.sort_by(|a, b| a.id.cmp(&b.id));
     models.dedup_by(|a, b| a.id == b.id);
     models
+}
+
+fn merge_polystrata_native_models(native: &Value, mut live: Vec<ModelInfo>) -> Vec<ModelInfo> {
+    let instances = native
+        .get("instances")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    for model in &mut live {
+        model.router_mode = true;
+        if let Some(inst) = instances.iter().find(|i| {
+            i.get("apiModelId").and_then(Value::as_str) == Some(model.id.as_str())
+                || i.get("model").and_then(Value::as_str) == Some(model.id.as_str())
+        }) {
+            if model.instance_id.is_none() {
+                model.instance_id = inst
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+            }
+            if model.display_name.is_none() {
+                model.display_name = inst
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != model.id)
+                    .map(str::to_owned);
+            }
+        }
+    }
+
+    let Some(installed) = native.pointer("/installed/models").and_then(Value::as_array) else {
+        return live;
+    };
+
+    for item in installed {
+        if item.get("ready").and_then(Value::as_bool) == Some(false)
+            || item.get("partsMissing").and_then(Value::as_u64).unwrap_or(0) > 0
+            || item
+                .get("missing")
+                .and_then(Value::as_array)
+                .is_some_and(|m| !m.is_empty())
+        {
+            continue;
+        }
+        let Some(id) = item
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let display_name = item
+            .get("display_name")
+            .or_else(|| item.get("model_name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != id)
+            .map(str::to_owned);
+        let running_api_id = instances
+            .iter()
+            .find(|i| {
+                i.get("status").and_then(Value::as_str) == Some("ready")
+                    && i.get("model").and_then(Value::as_str) == Some(id)
+            })
+            .and_then(|i| i.get("apiModelId").and_then(Value::as_str));
+
+        if let Some(existing) = live.iter_mut().find(|m| {
+            m.id == id || running_api_id.is_some_and(|api_id| m.id == api_id)
+        }) {
+            if existing.display_name.is_none() {
+                existing.display_name = display_name;
+            }
+            if existing.thinking.family == ThinkingFamily::Other {
+                existing.thinking = ThinkingOptions::detect(
+                    [
+                        Some(existing.id.as_str()),
+                        existing.display_name.as_deref(),
+                        item.get("base_family").and_then(Value::as_str),
+                        item.get("model_name").and_then(Value::as_str),
+                    ]
+                    .into_iter()
+                    .flatten(),
+                );
+            }
+            continue;
+        }
+
+        let model_path = item
+            .get("configPath")
+            .or_else(|| item.get("ownGgufDir"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let context_window = item
+            .get("context")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|&v| v > 0);
+        let supports_vision = item
+            .get("images")
+            .and_then(Value::as_str)
+            .is_some_and(|s| {
+                s.eq_ignore_ascii_case("yes")
+                    || s.eq_ignore_ascii_case("on")
+                    || s.eq_ignore_ascii_case("true")
+            })
+            || item
+                .get("visionEnabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let thinking = ThinkingOptions::detect(
+            [
+                Some(id),
+                display_name.as_deref(),
+                item.get("base_family").and_then(Value::as_str),
+                item.get("model_name").and_then(Value::as_str),
+            ]
+            .into_iter()
+            .flatten(),
+        );
+        live.push(ModelInfo {
+            id: id.to_owned(),
+            display_name,
+            instance_id: None,
+            supports_vision,
+            thinking,
+            model_path,
+            loaded: false,
+            router_mode: true,
+            is_lora_adapter: false,
+            context_window,
+        });
+    }
+
+    live.sort_by(|a, b| (!a.loaded).cmp(&!b.loaded).then_with(|| a.display_label().cmp(b.display_label())));
+    live.dedup_by(|a, b| a.id == b.id);
+    live
 }
 
 pub fn detect_lora_adapter(item: &Value, id: &str, model_path: Option<&str>) -> bool {
@@ -3320,7 +3731,7 @@ mod tests {
     #[test]
     fn codegraph_tools_remain_available_without_an_initial_index_and_with_computer_tools_off() {
         let definitions=build_tool_definitions(&CodeGraphService::new().snapshot(),&Settings::default(),ToolExecutionMode::Off,false).unwrap();
-        for name in ["codegraph_open_file","codegraph_search_symbols","codegraph_symbol_source","codegraph_module_outline"] {
+        for name in ["codegraph_get_symbol","codegraph_open_file","codegraph_search_symbols","codegraph_symbol_source","codegraph_module_outline"] {
             assert!(definitions.as_array().unwrap().iter().any(|tool| tool["function"]["name"]==name));
         }
     }
@@ -3606,6 +4017,21 @@ mod loop_tests {
     }
 
     #[test]
+    fn chat_includes_exact_selection_beyond_the_edit_action_limit() {
+        let graph = crate::codegraph_service::CodeGraphService::new().snapshot();
+        let text = format!("    {}\n    return café()\n", "x".repeat(8_001));
+        let mut context = EditorAgentContext::default();
+        context.chat_selections.push(("app.py:8-9".into(), text.clone()));
+        let turn = TurnTools::Chat(ToolExecutionMode::Automatic);
+        let message = format_user_turn(&graph, &context, "Explain this", turn);
+        assert!(message.contains("app.py:8-9"));
+        assert!(message.contains(&text));
+        assert!(message.ends_with("Explain this"));
+        context.chat_selections.clear();
+        assert_eq!(format_user_turn(&graph, &context, "Next", turn), "Next");
+    }
+
+    #[test]
     fn repeated_editor_context_preserves_user_text_and_tool_results() {
         let mut history = ConversationHistory::default();
         history.push_user("context: user supplied");
@@ -3639,7 +4065,7 @@ mod loop_tests {
         let (url, server) = scripted_server(vec![
             call("a", "codegraph_open_file", json!({"path": "wiki.py"})),
             call("b", "codegraph_symbol_source", json!({"module": "wiki", "symbol_id": "get"})),
-            call("c", "codegraph_open_file", json!({"path": "../other.py"})),
+            call("c", "codegraph_get_symbol", json!({"path": "../other.py", "name": "other"})),
             call("d", "run_command", json!({"command": "unavailable"})),
             (200, json!({"content": "<replacement>fixed()</replacement>"})),
         ]);
@@ -3656,7 +4082,7 @@ mod loop_tests {
             Some("model"), &graph, &context, &mut ConversationHistory::default(),
             FocusedEditAction::Fix, Some(&[]), &AtomicBool::new(false), |_| {},
             |req| match req {
-                tools::AppToolRequest::OpenCodeFile { path } => {
+                tools::AppToolRequest::OpenCodeFile { path, .. } => {
                     assert_eq!(path, root.join("wiki.py"));
                     Ok(ToolOutput::text("outline"))
                 }
@@ -3802,13 +4228,83 @@ mod loop_tests {
         assert_eq!(request["chat_template_kwargs"]["enable_thinking"],true);
     }
     #[test]
+    fn efforts_follow_model_metadata_and_backend_limits() {
+        use ThinkingEffort::*;
+        let models = extract_model_infos(&json!({"data":[
+            {"id":"alias1","model_path":"/models/ThinkingCap-Qwen3.8-Flash-Next-Q4.gguf"},
+            {"id":"alias2","meta":{"architecture":"nemochonk"}},
+            {"id":"alias3","name":"Qwen4-35B","reasoning_effort_levels":["low","high"]},
+            {"id":"alias4","name":"NemoChonk","chat_template_caps":{"reasoning_effort_rejected":["max"]}},
+            {"id":"alias5","name":"Qwen4","chat_template_caps":{"supports_reasoning_effort":false}},
+            {"id":"Qwen3-8B"}
+        ]}));
+        let levels = |name: &str| models.iter().find(|m| m.id == name).unwrap().thinking.levels.as_slice();
+        assert_eq!(levels("alias1"), &[Off, Low, Medium, XHigh]);
+        assert_eq!(levels("alias2"), &[Low, High, Max]);
+        assert_eq!(levels("alias3"), &[Off, Low, High]);
+        assert_eq!(levels("alias4"), &[Low, High]);
+        assert!(levels("alias5").is_empty());
+        assert!(levels("Qwen3-8B").is_empty());
+    }
+
+    #[test]
+    fn thinking_choices_persist_independently_and_preserve_legacy_settings() {
+        use ThinkingEffort::*;
+        let mut settings: Settings = serde_json::from_value(json!({"qwen4_effort":"xhigh"})).unwrap();
+        let q4 = ThinkingOptions::detect(["Qwen4"]);
+        let flash = ThinkingOptions::detect(["Qwen3.8"]);
+        let nemo = ThinkingOptions::detect(["NemoChonk"]);
+        assert_eq!(q4.selected(&settings), Some(XHigh));
+        flash.save(&mut settings, Medium);
+        nemo.save(&mut settings, Max);
+        q4.save(&mut settings, Off);
+        let saved = serde_json::to_value(settings).unwrap();
+        let settings: Settings = serde_json::from_value(saved).unwrap();
+        assert_eq!(q4.selected(&settings), Some(Off));
+        assert_eq!(flash.selected(&settings), Some(Medium));
+        assert_eq!(nemo.selected(&settings), Some(Max));
+    }
+
+    #[test]
+    fn effort_reaches_each_backend_for_aliases() {
+        use ThinkingEffort::*;
+        for provider in AiProvider::ALL {
+            for (name, level, word) in [
+                ("Qwen4", XHigh, "xhigh"), ("Qwen3.8", Medium, "medium"),
+                ("NemoChonk", Max, "max"), ("Qwen4", Off, "none"),
+            ] {
+                let (url, server) = scripted_server(vec![(200, json!({"content":"ok"}))]);
+                let mut client = AgentClient::new(provider, url, Some("test".into()), 0.).unwrap();
+                let options = ThinkingOptions::detect([name]);
+                let mut settings = Settings::default();
+                options.save(&mut settings, level);
+                client.set_thinking(&options, &settings);
+                let mut messages = vec![json!({"role":"user","content":"test"})];
+                client.run_tool_loop("alias", false, &mut messages, None, None,
+                    &AtomicBool::new(false), false, &mut |_| {}, |_,_,_| ToolOutput::text("")).unwrap();
+                let request = &server.join().unwrap()[0];
+                let kwargs = &request["chat_template_kwargs"];
+                assert_eq!(kwargs["enable_thinking"], level != Off);
+                if provider == AiProvider::UnslothStudio {
+                    assert_eq!(request["enable_thinking"], level != Off);
+                }
+                if provider == AiProvider::LlamaCpp && level != Off {
+                    assert_eq!(kwargs["reasoning_effort"], word);
+                } else {
+                    assert_eq!(request["reasoning_effort"], word);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn detects_qwen4_names_and_model_metadata() {
         for name in ["qwen4exp", "Qwen-4.gguf", "Qwen 4", "local/Qwen4-35B"] {
             assert!(crate::settings::is_qwen4(name));
         }
         assert!(!crate::settings::is_qwen4("qwen3-4b"));
         let info=extract_model_infos(&json!({"data":[{"id":"local","architecture":"qwen4exp"}]}));
-        assert!(info[0].qwen4);
+        assert_eq!(info[0].thinking.family, ThinkingFamily::Qwen4);
     }
 
     #[test]
@@ -3817,12 +4313,14 @@ mod loop_tests {
         let live = "thinkingcap-qwen4-35b-a3b-q4_k_m";
         let mut models = selectable_models(extract_model_infos(&json!({"data": [
             {"id": "adapter.gguf", "is_adapter": true, "status": {"value": "loaded"}},
+            {"id": "gone", "status": {"value": "unavailable"}},
+            {"id": "absent", "available": false},
             {"id": old, "status": {"value": "unloaded"}},
             {"id": live, "status": {"value": "loaded"}}
         ]})));
         assert_eq!(models.len(), 2);
         assert_eq!(models[0].id, live);
-        assert!(models[0].qwen4);
+        assert_eq!(models[0].thinking.family, ThinkingFamily::Qwen4);
         assert_eq!(preferred_model(&models, Some(old)), Some(0));
         assert_eq!(preferred_model(&models[..1], Some(old)), Some(0));
         models[1].loaded = true;
@@ -3891,5 +4389,90 @@ mod loop_tests {
         );
         let requests = server.join().unwrap();
         assert_eq!(requests.len(), 3, "expected tool call + empty round + nudged reply");
+    }
+
+    #[test]
+    fn polystrata_native_load_and_unload_use_native_endpoints() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    reader.read_exact(&mut body).unwrap();
+                }
+                let req = req_line.trim().to_owned();
+                seen.push((req.clone(), String::from_utf8_lossy(&body).into_owned()));
+                let (status, resp) = if req.starts_with("POST /api/native/operations ") {
+                    ("202 Accepted", r#"{"id":"job-1","kind":"load","state":"running"}"#)
+                } else if req.starts_with("GET /api/native ") {
+                    (
+                        "200 OK",
+                        r#"{"available":true,"installed":{"models":[]},"jobs":[{"id":"job-1","state":"done","summary":"Ready."}],"instances":[{"id":"inst-42","model":"muse-glimmer-hf-1","apiModelId":"muse-glimmer-hf-1","status":"ready"}]}"#,
+                    )
+                } else if req.starts_with("POST /api/native/instances/inst-42/unload ") {
+                    ("200 OK", r#"{"ok":true}"#)
+                } else {
+                    panic!("Unexpected request: {req}");
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                    resp.len()
+                )
+                .unwrap();
+            }
+            seen
+        });
+
+        let client = AgentClient::new(AiProvider::Strata, url, None, 0.0).unwrap();
+        let mut model = ModelInfo {
+            id: "muse-glimmer-hf-1".into(),
+            display_name: Some("Muse-Glimmer-1.5-30B".into()),
+            instance_id: None,
+            supports_vision: false,
+            thinking: ThinkingOptions::detect(["muse-glimmer"]),
+            model_path: None,
+            loaded: false,
+            router_mode: true,
+            is_lora_adapter: false,
+            context_window: Some(32768),
+        };
+        let loaded = client
+            .load_model(&model, &AtomicBool::new(false), |_, _| {})
+            .unwrap();
+        assert_eq!(loaded, "Loaded Muse-Glimmer-1.5-30B.");
+
+        model.loaded = true;
+        model.instance_id = Some("inst-42".into());
+        let unloaded = client.unload_model(&model).unwrap();
+        assert_eq!(unloaded, "Stopped Muse-Glimmer-1.5-30B.");
+
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 3);
+        let load_body: Value = serde_json::from_str(&seen[0].1).unwrap();
+        assert_eq!(load_body["kind"], "load");
+        assert_eq!(load_body["args"]["model"], "muse-glimmer-hf-1");
     }
 }

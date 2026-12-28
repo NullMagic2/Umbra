@@ -8,7 +8,7 @@ On Linux, Umbra statically links the system HexTk SDK and runs on Wayland, X11 a
 
 The HexTk interface has a project and symbol tree on the left, a tabbed editor in the center and Umbra Agent on the right. It includes closable tabs, line numbers, syntax highlighting, undo and redo, find and replace, folder navigation, session recovery and a streaming assistant. Use **Ctrl+,** for Preferences and **Ctrl+Enter** to send a message. Use **Ctrl++** and **Ctrl+−** to zoom text. In file dialogs, click the location or press **Ctrl+L** to edit or copy it. Use **Alt+Left** and **Alt+Right** to navigate folder history.
 
-In text fields, use **Alt+Left** or **Alt+Right** to move one word at a time. Hold the arrow to repeat, or add **Shift** to select by word. These shortcuts work on X11 and Wayland, including in the read-only agent transcript. Alt+arrows stop at the current line’s edges. **Ctrl+Left** and **Ctrl+Right** can cross lines.
+In text fields, use **Alt+Left** or **Alt+Right** to move one word at a time. Hold the arrow to repeat, or add **Shift** to select by word. These shortcuts work on X11 and Wayland, including in the read-only agent transcript. At the end of a word, **Alt+Left** returns to its start. From the first word’s start, it moves to the end of the previous line’s last word. **Alt+Right** mirrors this, skipping blank lines in either direction.
 
 In **Tools → Preferences → General settings → Indentation**, **Use tabs** inserts a literal tab and **Use spaces** advances to the next tab stop at the chosen width. Enable **Detect indentation from file** to follow the document instead. For ambiguous or single-space indentation, Umbra uses your configured preference. Changing the setting leaves existing text untouched.
 
@@ -58,17 +58,27 @@ These controls apply to `edit_module` and `write_file`. In manual and ask modes,
 
 When an agent command changes files on disk, Umbra refreshes the affected tabs that have no unsaved edits. You can undo and redo each refresh. If a tab has unsaved edits, Umbra keeps your draft and asks before you overwrite the disk copy.
 
+On Linux, select code in the active tab and type your question in the agent panel. **Selection** above the message box shows the filename and lines that will accompany your message. Clicking in the agent panel keeps the code selection. To clear highlighted conversation text, click elsewhere in the transcript, the message box, or the editor. Use Ctrl+C and Ctrl+V to copy and paste between them. Each time you send, Umbra includes the code that is still highlighted, including unsaved changes. Click in the editor to clear the highlight when you no longer need that context.
+
 ## Following the agent
 
-Press **Ctrl+T** to show or hide thinking across the conversation. Click a **Thinking** or **Tools** heading to fold just that section. Consecutive tool calls share a heading with a count and an exclamation mark if a call failed. Folding only changes what you see.
+Press **Ctrl+T** to show or hide thinking across the conversation. **Tools** groups start collapsed. Click a **Thinking** or **Tools** heading to expand or collapse that section. Consecutive tool calls share a heading with a count and an exclamation mark if a call failed. Folding only changes what you see.
 
-When the agent reports milestones, a progress window opens with the plan, elapsed time, and current activity. Use the list button beside the image button to show or hide it while the task runs. You can also reopen it from **Agent → Task progress** or use **Stop task** to cancel.
+The first milestone report opens a floating progress window if the editor is active. You can move the window and continue editing while it shows the plan, elapsed time, and current activity. Closing it with × or **Hide** keeps it dismissed until you reopen it. When all milestones are complete, the timer stops and the window shows whether the agent is still running or has finished. Use **Goals** above the message box or **Agent → Task progress** to reopen the window. While the agent runs, **Hide** leaves it working and **Stop task** cancels it. Once the task ends, **Close** dismisses the window. You can still review the last plan through **Goals**.
 
 ## CodeGraph and Qwen 4
 
-CodeGraph indexes Rust, Python, C, C++ and Pascal. When a usable outline is available, even a small file read without a line range returns symbols first. The assistant can fetch just a function with `codegraph_symbol_source` or request specific lines. Pending edits are included in the index.
+CodeGraph indexes Rust, Python, C, C++ and Pascal. The assistant can fetch a function, variable, constant or type directly by path and name with `codegraph_get_symbol`. If several definitions match, it can select one by ID. Broad file reads default to an outline. Pending edits are included in the index.
 
-When Umbra recognizes Qwen 4 by model name or server metadata, **Thinking effort** offers **Off**, **Low**, **High** and **Extra high**. For thinking requests Umbra sends the effort and carries the reasoning through tool calls in that turn.
+On Linux, choose **Thinking effort** above the message box. Umbra recognizes the model by name or server metadata and remembers your choice for each family. The choice applies to your next message. The backend can limit the available levels.
+
+| Model | Thinking effort |
+| --- | --- |
+| Qwen 4 | Off, Low, High, X-High |
+| Qwen 3.8 | Off, Low, Medium, X-High |
+| NemoChonk | Low, High, Max |
+
+For Qwen 4 thinking requests, Umbra carries reasoning through tool calls in the current turn.
 
 ## Installing on Debian, Ubuntu or Linux Mint
 
@@ -85,7 +95,7 @@ To build the package yourself, run `./build_deb.sh`. A package only installs on 
 
 ### Linux
 
-For the Wayland refresh fix and word navigation, use [libhextk-dev 0.6.0-37](https://github.com/NullMagic2/HexTk/releases/tag/v0.6.0-37) or later. Install the Rust compiler listed in `/usr/lib/x86_64-linux-gnu/hextk/rustc.txt`, Cargo and a linker. Debian packaging also requires `dpkg-dev`. Release containers prepare the system SDK for their own toolchain before building Umbra. Running the installed editor requires neither Rust nor the SDK.
+Building this version requires [libhextk-dev 0.8.5-2](https://github.com/NullMagic2/HexTk/releases/tag/v0.8.5-2) or later. Install the Rust compiler listed in `/usr/lib/x86_64-linux-gnu/hextk/rustc.txt`, Cargo and a linker. Debian packaging also requires `dpkg-dev`. Release containers prepare the system SDK for their own toolchain before building Umbra. Running the installed editor requires neither Rust nor the SDK.
 
 Then:
 
@@ -108,9 +118,9 @@ build.bat
 
 ## Connecting a model
 
-On Linux, the agent panel checks Unsloth Studio and Strata at startup and every 20 seconds while idle. Open the model list to see each model with its provider. Choosing a model switches the provider for subsequent requests. Unloaded models are marked and can be started with **Load**. Use **Refresh** to check immediately.
+On Linux, the agent panel checks Unsloth Studio and Strata at startup and every 20 seconds while idle. Open the model list to see each model with its provider. Choosing a model switches the provider for subsequent requests. Unavailable models are hidden. Unloaded models are marked and can be started with **Load**. Use **Refresh** to check immediately.
 
-When a local server is offline or lists no models, Umbra labels downloaded models **on disk**. It checks Unsloth Studio’s models and exports folders, the Hugging Face hub cache (including `HF_HOME` and `HF_HUB_CACHE`), and the Models folder in Strata’s configured data directory. Shared cache entries indicate local files, not guaranteed Studio compatibility. Split GGUF downloads appear once all parts are present and nonempty. Selecting a file remembers your choice. Start the provider to use it. If it advertises a different name with no matching file path, choose the live entry.
+When a local server is offline or lists no models, Umbra labels downloaded models **on disk**. It checks Unsloth Studio’s models and exports folders, the Hugging Face hub cache (including `HF_HOME` and `HF_HUB_CACHE`), and Polystrata-Gamma / Strata’s installed model manifests (falling back to Strata’s configured `Models` folder when no install manifests exist). When Polystrata-Gamma is running, Umbra merges live `/v1/models` instances with `/api/native` so installed-but-unloaded models stay in sync and can be loaded or stopped directly. Shared cache entries indicate local files, not guaranteed Studio compatibility. Split GGUF downloads appear once all parts are present and nonempty. Selecting a file remembers your choice. Start the provider to use it. If it advertises a different name with no matching file path, choose the live entry.
 
 For Unsloth Studio, Umbra tries the full catalog and falls back to the loaded-model list if the catalog times out. A **Studio detected · Check API access** notice means Studio rejected the request. For keyless model listing and chat, check Studio’s **Keyless API access** setting. **Inference only** covers both. You can also use a Studio API key. Umbra keeps checking while idle, or you can use **Refresh** after a change.
 
@@ -124,7 +134,7 @@ Configure server addresses and API keys under **Tools → Preferences → Genera
 
 Each provider keeps its own address and optional API key.
 
-Under **Local AI and session**, set the temperature and line limit for file reads. Selecting Strata also shows its repetition controls. When Umbra detects Qwen 4, **Thinking effort** appears beside **AI edits**.
+Under **Local AI and session**, set the temperature and line limit for file reads. Selecting Strata also shows its repetition controls. On Linux, **Thinking effort** mirrors the agent panel for supported models.
 
 ## Model adapters
 

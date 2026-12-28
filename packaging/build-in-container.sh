@@ -16,11 +16,11 @@ curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profi
 
 # Keep HexTk outside the editor tree. Pin the source so a replaced GitHub
 # release cannot silently change the statically linked toolkit.
-hextk_commit=c7716d592e5f4d7dc2a32226665df6f08d790397
+hextk_commit=ead01f90259b3a0356b8f7694a5c7b672e03eb74
 HEXTK_SDK_ROOT=$(mktemp -d)
 export HEXTK_SDK_ROOT
 if [[ -n "${HEXTK_SDK_DEB:-}" ]]; then
-    echo "a9fb15a62fc01ff1771fab1e7c95aff9be373034e7ff4371a9a6bd53f4672034  $HEXTK_SDK_DEB" | sha256sum -c -
+    echo "2e57af7b33ed04bcc17693821bf04ec0a118c56e7ebbb3d5ac742d101f0ce594  $HEXTK_SDK_DEB" | sha256sum -c -
     sdk=./usr/lib/x86_64-linux-gnu/hextk
     if rustc -vV | cmp -s - <(dpkg-deb --fsys-tarfile "$HEXTK_SDK_DEB" | tar -xOf - "$sdk/rustc.txt"); then
         dpkg-deb -x "$HEXTK_SDK_DEB" "$HEXTK_SDK_ROOT"
@@ -42,7 +42,7 @@ if [[ ! -d "$HEXTK_SDK_ROOT/usr/lib" ]]; then
     git -C "$repo" archive "$hextk_commit" | tar -x -C "$source_dir"
     vendor="$HEXTK_SDK_ROOT/usr/share/hextk/rust-vendor"
     cargo vendor --versioned-dirs --locked --manifest-path "$source_dir/Cargo.toml" "$vendor"
-    crate="$vendor/hex-toolkit-0.6.0"
+    crate="$vendor/hex-toolkit-0.8.5"
     mv "$source_dir" "$crate"
     install -Dm644 "$crate/vendor/harfrust/LICENSE" "$vendor/harfrust-0.14.0+hex.1/LICENSE"
     # Cargo checks every crate in its directory source, including the local root.

@@ -22,7 +22,7 @@ pub(super) fn framed(parent: &WidgetBox, child: impl WidgetObject) -> Result {
 pub(super) fn list(parent: &WidgetBox) -> Result<WidgetBox> {
     let items = WidgetBox::new(BoxOrientation::Vertical, 0);
     // The row label adds another 4 px inside the selection highlight.
-    items.widget().set_margins(margins(6, 6, 9, 9))?;
+    items.widget().set_margins(margins(6, 6, 9, 9));
     items.widget().show()?;
     framed(parent, scrolled(items.clone())?)?;
     Ok(items)
@@ -38,8 +38,8 @@ pub(super) fn populate(
     let weak = Rc::new(rows.iter().map(|b| b.downgrade()).collect::<Vec<_>>());
     let change = Rc::new(change);
     for (i, b) in rows.into_iter().enumerate() {
-        b.set_xalign(0.)?;
-        b.widget().set_size_request(-1, 22)?;
+        b.set_xalign(0.);
+        b.widget().set_size_request(-1, 22);
         b.widget().set_name(Some(if selected == Some(i) {
             "listSelected"
         } else {
@@ -75,7 +75,7 @@ pub(super) fn action_button(
 pub(super) fn action_face(parent: &WidgetBox, title: &str, width: i32) -> Result<Button> {
     let b = panel::control(Button::new(title), "prefButton", width, None)?;
     add(parent, b.clone(), false)?;
-    b.widget().set_size_request(width, 34)?;
+    b.widget().set_size_request(width, 34);
     Ok(b)
 }
 
@@ -83,7 +83,7 @@ pub(super) fn field_row(parent: &WidgetBox, title: &str, width: i32) -> Result<W
     let r = line(parent)?;
     label(&r, title, false)?
         .widget()
-        .set_size_request(width, 28)?;
+        .set_size_request(width, 28);
     Ok(r)
 }
 
@@ -148,9 +148,9 @@ impl Prompt {
             } else {
                 126
             },
-        )?;
-        dialog.get_action_area().widget().set_margin_right(24)?;
-        dialog.get_action_area().widget().set_margin_bottom(10)?;
+        );
+        dialog.get_action_area().widget().set_margin_right(24);
+        dialog.get_action_area().widget().set_margin_bottom(10);
         let root = dialog.get_content_area();
         pad(&root, 14)?;
         label(&root, title, false)?;
@@ -159,10 +159,10 @@ impl Prompt {
             entry.set_clipboard_services(Some(self.clipboard.clone()))?;
             picker::entry_menu(&entry, &parent)?;
             let frame = row();
-            frame.widget().set_size_request(-1, 34)?;
+            frame.widget().set_size_request(-1, 34);
             panel::frame(&frame.widget(), panel::Frame::Button)?;
             entry.widget().set_name(Some("prefEntry"))?;
-            entry.widget().set_margins(margins(5, 5, 2, 2))?;
+            entry.widget().set_margins(margins(5, 5, 2, 2));
             add(&frame, entry.clone(), true)?;
             add(&root, frame, false)?;
             if palette {
@@ -177,7 +177,7 @@ impl Prompt {
                         let _ = target.set_text(hex);
                     })?;
                     chip.widget().set_name(Some("colorPicker"))?;
-                    chip.widget().set_size_request(30, 32)?;
+                    chip.widget().set_size_request(30, 32);
                     chip.widget().set_tooltip_text(Some(hex))?;
                     panel::frame(&chip.widget(), panel::Frame::Button)?;
                     chip.widget().connect_draw(move |d| {
@@ -192,7 +192,7 @@ impl Prompt {
         };
         let error = label(&root, "", true)?;
         error.set_ellipsize(tk::TextEllipsizeMode::End)?;
-        error.set_width_chars(1)?;
+        error.set_width_chars(1);
         use tk::dialog::ResponseId;
         dialog.add_button("Cancel", ResponseId::CANCEL)?;
         dialog.add_button(accept, ResponseId::ACCEPT)?;
@@ -229,9 +229,9 @@ impl Ui {
     pub(super) fn pref_text(&self, parent: &WidgetBox, text: &str) -> Result<TextView> {
         let v = self.dialog_text(false, true)?;
         v.widget().set_name(Some("prefText"))?;
-        v.set_left_margin(0)?;
-        v.set_top_margin(1)?;
-        v.set_right_margin(0)?;
+        v.set_left_margin(0);
+        v.set_top_margin(1);
+        v.set_right_margin(0);
         v.get_buffer().set_text(text)?;
         framed(parent, scrolled(v.clone())?)?;
         Ok(v)

@@ -4,7 +4,7 @@ use std::time::Instant;
 use tk::event_controller::{
     ControllerError, EventController, EventControllerClass, PropagationPhase,
 };
-use tk::gdk_event::{GdkEvent, GdkEventType};
+use tk::gdk_event::{GdkEvent, GdkEventPoint, GdkEventType};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Hover {
@@ -45,10 +45,10 @@ impl Hover {
     }
 }
 
-fn line_at(view: &TextView, x: i32, y: i32) -> Result<usize> {
+fn iter_at(view: &TextView, x: i32, y: i32) -> Result<tk::TextIter> {
     let (x, y) = view.window_to_buffer_coords(tk::text_view::TextViewWindowType::Widget, x, y)?;
     let (iter, _) = view.get_iter_at_location(x, y)?;
-    Ok(iter.get_line(&view.get_buffer().snapshot())?)
+    Ok(iter)
 }
 
 // A Wayland overlay can be painted over the editor while the underlying
@@ -56,6 +56,25 @@ fn line_at(view: &TextView, x: i32, y: i32) -> Result<usize> {
 // before a text gesture can collapse the selection.
 struct ToolbarClicks {
     page: Rc<std::cell::RefCell<Rc<editor::Page>>>,
+    agent: tk::widget::WeakWidgetState,
+    transcript: tk::TextBuffer,
+}
+
+struct SelectionPress {
+    start: GdkEventPoint,
+    editor: Option<u64>,
+    transcript: Option<u64>,
+}
+
+impl SelectionPress {
+    fn clear_transcript(&self, buf: &tk::TextBuffer) {
+        // A native click, word selection or drag already updated the marks.
+        if self.transcript == Some(buf.revision())
+            && let Ok(cursor) = buf.iter_at_mark(buf.insert_mark())
+        {
+            let _ = buf.place_cursor(cursor);
+        }
+    }
 }
 
 impl EventControllerClass for ToolbarClicks {
@@ -77,10 +96,24 @@ impl EventControllerClass for ToolbarClicks {
         let page = self.page.borrow().clone();
         let bar = page.toolbar.borrow();
         let hover = bar.hover.get();
-        if hover == Hover::Idle || (!press && bar.pressed.get().is_none()) {
+        let view = &page.editor;
+        let buf = view.get_buffer();
+        let primary = event.get_button().unwrap_or(1) == 1;
+        let check_selection = press
+            && primary
+            && (buf.has_selection() || self.transcript.has_selection())
+            && event.get_state().unwrap_or(0) & tk::accelerator::ACCEL_SHIFT == 0
+            && !is_context_menu_event(event);
+        let pending = bar.selection_press.take();
+        if press && hover == Hover::Idle && !check_selection {
             return Ok(false);
         }
-        let window = controller.get_widget().ok_or(ControllerError::Expired)?;
+        if !press && (!primary || (pending.is_none() && bar.pressed.get().is_none())) {
+            return Ok(false);
+        }
+        let window = controller.get_widget().ok_or_else(|| {
+            tk::ToolkitError::new(tk::ErrorDomain::Input, tk::ErrorKind::Destroyed, "expired")
+        })?;
         let p = controller.event_point(event)?;
         let local = |widget: &tk::widget::WidgetState| {
             window
@@ -92,9 +125,29 @@ impl EventControllerClass for ToolbarClicks {
                         && (0..widget.allocated_height()).contains(&y)
                 })
         };
+        // A line-number click targets column one, even when scrolled right.
+        let point = local(&view.widget()).or_else(|| {
+            let gutter = page.gutter.widget();
+            if !gutter.is_visible() {
+                return None;
+            }
+            let (_, y) = local(&gutter)?;
+            Some((-(view.get_hadjustment().get_value() as i32), y))
+        });
         if !press {
-            if event.get_button().unwrap_or(1) != 1 {
-                return Ok(false);
+            // The pane splitter can intercept a press inside the editor.
+            // If HexTk already moved either mark, keep its click or drag.
+            if let Some(click) = pending
+                && !interaction::is_drag(p.x - click.start.x, p.y - click.start.y)
+            {
+                click.clear_transcript(&self.transcript);
+                if click.editor == Some(buf.revision())
+                    && let Some((x, y)) = point
+                    && let Ok(iter) = iter_at(view, x, y)
+                {
+                    view.widget().grab_focus()?;
+                    let _ = buf.place_cursor(iter);
+                }
             }
             let Some(index) = bar.pressed.take() else {
                 return Ok(false);
@@ -107,7 +160,7 @@ impl EventControllerClass for ToolbarClicks {
         }
         bar.pressed.set(None);
         if bar.bar.widget().is_visible() && local(&bar.bar.widget()).is_some() {
-            if event.get_button().unwrap_or(1) == 1 {
+            if primary {
                 let index = bar
                     .buttons
                     .iter()
@@ -117,8 +170,29 @@ impl EventControllerClass for ToolbarClicks {
             }
             return Ok(true);
         }
-        let view = &page.editor;
-        let clicked = local(&view.widget()).and_then(|(x, y)| line_at(view, x, y).ok());
+        if check_selection {
+            // Code is context for the next message. Only an editor click
+            // dismisses it. Conversation text is an ordinary copy selection.
+            let editor = (point.is_some() && buf.has_selection()).then(|| buf.revision());
+            let in_panel = point.is_some()
+                || self
+                    .agent
+                    .upgrade()
+                    .is_some_and(|w| w.get_mapped() && local(&w).is_some());
+            let transcript =
+                (in_panel && self.transcript.has_selection()).then(|| self.transcript.revision());
+            bar.selection_press.set(Some(SelectionPress {
+                start: p,
+                editor,
+                transcript,
+            }));
+        }
+        if hover == Hover::Idle {
+            return Ok(false);
+        }
+        let clicked = point
+            .and_then(|(x, y)| iter_at(view, x, y).ok())
+            .and_then(|iter| iter.get_line(&buf.snapshot()).ok());
         if !hover.keep_on_click(clicked) {
             let _ = bar.hide();
         }
@@ -128,6 +202,7 @@ impl EventControllerClass for ToolbarClicks {
     fn reset(&self, _: &EventController) -> std::result::Result<(), ControllerError> {
         if let Ok(bar) = self.page.borrow().toolbar.try_borrow() {
             bar.pressed.set(None);
+            bar.selection_press.set(None);
         }
         Ok(())
     }
@@ -160,6 +235,7 @@ pub(super) struct SelectionActions {
     scroll: (f64, f64),
     close: Button,
     pressed: Cell<Option<usize>>,
+    selection_press: Cell<Option<SelectionPress>>,
     _motion: tk::event_controller::EventControllerMotion,
 }
 
@@ -239,6 +315,7 @@ impl SelectionActions {
             scroll: (0., 0.),
             close,
             pressed: Cell::new(None),
+            selection_press: Cell::new(None),
             _motion: motion,
         })
     }
@@ -282,6 +359,8 @@ impl Ui {
             &self.window.widget(),
             Rc::new(ToolbarClicks {
                 page: self.input_page.clone(),
+                agent: self.assistant.widget().downgrade(),
+                transcript: self.transcript.get_buffer(),
             }),
         )?;
         controller.set_propagation_phase(PropagationPhase::Capture)?;
@@ -290,6 +369,10 @@ impl Ui {
 
     pub(super) fn update_toolbar(&mut self) -> Result {
         let mut bar = self.page.toolbar.borrow_mut();
+        let hover = bar.hover.get();
+        if hover == Hover::Idle {
+            return Ok(());
+        }
         let view = &self.page.editor;
         let buf = view.get_buffer();
         let sel = buf.get_selection_bounds();
@@ -298,19 +381,20 @@ impl Ui {
             view.get_hadjustment().get_value(),
             view.get_vadjustment().get_value(),
         );
-        let moved = range != bar.selection || scroll != bar.scroll;
+        let scrolled = scroll != bar.scroll;
+        let moved = range != bar.selection || scrolled;
         bar.scroll = scroll;
         bar.selection = range;
         let busy = self.cancel.is_some();
         let busy_changed = busy != bar.busy;
         bar.busy = busy;
-        let hover = bar.hover.get();
         let open = matches!(hover, Hover::Open { .. });
-        if !self.dialogs.is_empty() {
+        // Once the anchor scrolls away, the panel would cover unrelated text
+        // and block reuse of the editor's pixels on every subsequent scroll.
+        if (open && scrolled) || !self.dialogs.is_empty() {
             return bar.hide();
         }
         if open {
-            // The anchor is fixed until an actual press elsewhere or a tab switch.
             if !busy_changed {
                 return Ok(());
             }
@@ -334,7 +418,7 @@ impl Ui {
             else {
                 return Ok(());
             };
-            let line = line_at(view, x, y)?;
+            let line = iter_at(view, x, y)?.get_line(&buf.snapshot())?;
             bar.anchor.set((x, y));
             bar.hover.set(Hover::Open { line });
         }
@@ -357,6 +441,32 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcript_click_clears_only_the_original_selection() -> Result {
+        let buf = tk::TextBuffer::new();
+        buf.set_text("First reply\nSecond reply")?;
+        buf.select_range(buf.end_iter(), buf.start_iter())?;
+        let press = SelectionPress {
+            start: GdkEventPoint::default(),
+            editor: None,
+            transcript: Some(buf.revision()),
+        };
+        press.clear_transcript(&buf);
+        assert!(!buf.has_selection());
+        assert_eq!(buf.cursor_position(), buf.character_count());
+
+        buf.select_range(buf.end_iter(), buf.start_iter())?;
+        let press = SelectionPress {
+            transcript: Some(buf.revision()),
+            ..press
+        };
+        buf.select_range(buf.end_iter(), buf.iter_at_line(1))?;
+        let selected = buf.selection_bounds();
+        press.clear_transcript(&buf);
+        assert_eq!(buf.selection_bounds(), selected);
+        Ok(())
+    }
 
     #[test]
     fn panel_tracks_pointer_and_stays_inside_editor() {

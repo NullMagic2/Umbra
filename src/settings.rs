@@ -406,22 +406,11 @@ impl SaveMode {
     pub const ALL: [Self; 3] = [Self::Automatic, Self::Manual, Self::Ask];
 }
 
-/// Qwen4's chat template uses high by default. Off is the existing enable_thinking flag.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ThinkingEffort {
-    Low,
-    #[default]
-    High,
-    XHigh,
-}
+mod thinking;
+pub use thinking::{Family as ThinkingFamily, ThinkingEffort, ThinkingOptions};
 
 pub fn is_qwen4(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.match_indices("qwen").any(|(i, _)| {
-        let suffix = lower[i + 4..].trim_start_matches(['-', '_', ' ']);
-        suffix.strip_prefix('4').is_some_and(|tail| !tail.starts_with(|c: char| c.is_ascii_digit()))
-    })
+    ThinkingFamily::detect(name) == ThinkingFamily::Qwen4
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -463,6 +452,8 @@ pub struct Settings {
     /// chat request. Off means the model answers without a long reasoning phase.
     pub ai_enable_thinking: bool,
     pub qwen4_effort: ThinkingEffort,
+    pub qwen38_effort: Option<ThinkingEffort>,
+    pub nemochonk_effort: ThinkingEffort,
     pub ai_save_mode: SaveMode,
     /// Extra sampling fields sent with every Strata chat request (see `default_strata_sampling`).
     pub strata_sampling: serde_json::Map<String, serde_json::Value>,
@@ -543,6 +534,8 @@ impl Default for Settings {
             ai_temperature: 0.2,
             ai_enable_thinking: true,
             qwen4_effort: ThinkingEffort::default(),
+            qwen38_effort: None,
+            nemochonk_effort: ThinkingEffort::High,
             ai_save_mode: SaveMode::default(),
             strata_sampling: default_strata_sampling(),
             autoscroll: true,

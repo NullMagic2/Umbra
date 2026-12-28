@@ -14,13 +14,13 @@ fn field(group: &WidgetBox, name: &str) -> Result<WidgetBox> {
     let line = row();
     label(&line, name, false)?
         .widget()
-        .set_size_request(184, 32)?;
+        .set_size_request(184, 32);
     add(group, line.clone(), false)?;
     Ok(line)
 }
 fn check(group: &WidgetBox, title: &str, on: bool) -> Result<CheckButton> {
     let c = CheckButton::new(title);
-    c.button().set_xalign(0.)?;
+    c.button().set_xalign(0.);
     c.set_active(on)?;
     add(group, c.clone(), false)?;
     Ok(c)
@@ -75,17 +75,19 @@ impl Ui {
             &self.runtime.window_environment(),
         )?;
         let window = dialog.window();
+        let class = self.window.get_wmclass();
+        window.set_wmclass(class.name.as_deref(), class.class.as_deref())?;
         window.set_transient_for(Some(&self.window))?;
         window.set_destroy_with_parent(true);
         self.runtime.context().wait_future(
             window.set_icon(self.window.get_icon()), Duration::from_secs(2),
         )??;
         window.set_modal(modal)?;
-        window.set_default_size(w, h)?;
-        dialog.get_action_area().widget().set_margin_right(24)?;
-        dialog.get_action_area().widget().set_margin_bottom(10)?;
+        window.set_default_size(w, h);
+        dialog.get_action_area().widget().set_margin_right(24);
+        dialog.get_action_area().widget().set_margin_bottom(10);
         let root = dialog.get_content_area();
-        root.set_spacing(8)?;
+        root.set_spacing(8);
         Ok((dialog, root))
     }
     fn footer(
@@ -369,7 +371,7 @@ impl Ui {
     pub(super) fn find_dialog(&mut self) -> Result {
         // Leave room for the client-side title bar, validation text and action row.
         let (w, root) = self.dialog("Find and replace", 580, 340)?;
-        w.window().widget().set_size_request(480, 340)?;
+        w.window().widget().set_size_request(480, 340);
         let needle = self.entry(
             &field(&root, "Find")?,
             &self.selection().unwrap_or_default(),

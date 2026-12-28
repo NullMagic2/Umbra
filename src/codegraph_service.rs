@@ -37,6 +37,13 @@ pub enum GraphError {
     EmptyProject,
 }
 
+#[derive(Debug, Clone)]
+pub enum CodeLookup {
+    Outline,
+    Name(String),
+    Lines { start: usize, end: usize },
+}
+
 pub struct CodeGraphService {
     registry: ParserRegistry,
     modules: HashMap<String, Arc<ModuleSource>>,
@@ -329,10 +336,63 @@ impl CodeGraphService {
 
     // Use the same key as index_source_if_changed. A tab opened from a
     // relative path and an absolute tool request can share one parsed buffer.
-    pub(crate) fn indexed_tree(&self, path: &Path) -> Option<(String, ModuleTree)> {
-        let key = self.module_key(path);
-        let tree = self.modules.get(&key)?.tree()?;
-        Some((key, tree))
+    pub(crate) fn agent_file(&self, path: &Path, lookup: &CodeLookup) -> Value {
+        let module = self.module_key(path);
+        let Some(file) = self.modules.get(&module).and_then(|m| m.parsed()) else {
+            return json!({"ok": false, "error": "File was not indexed.", "path": path});
+        };
+
+        // Filter before limiting the outline so late definitions and nested locals are reachable.
+        fn collect<'a>(nodes: &'a [Symbol], lookup: &CodeLookup, hits: &mut Vec<&'a Symbol>) {
+            for node in nodes {
+                if hits.len() > 100 { break; }
+                let include = match lookup {
+                    CodeLookup::Outline => true,
+                    CodeLookup::Name(name) => *name == node.name,
+                    CodeLookup::Lines { start, end } => node.span.start_line <= *end && node.span.end_line >= *start,
+                };
+                if include {
+                    hits.push(node);
+                }
+                collect(&node.children, lookup, hits);
+            }
+        }
+        let mut hits = Vec::new();
+        collect(&file.outline.symbols, lookup, &mut hits);
+        if let CodeLookup::Name(name) = lookup {
+            match hits.as_slice() {
+                [] => return json!({"ok": false, "path": path, "error": format!("No definition named {name}. Use codegraph_open_file to check the names.")}),
+                [symbol] => return match symbol_source(file, &module, symbol, false) {
+                    Ok(source) => json!({"ok": true, "module": module, "symbol_id": symbol.id.as_str(),
+                        "content": truncate_utf8(source, MAX_TOOL_SOURCE_CHARS, "\n… [symbol source truncated]"),
+                        "summary": format!("{}:{}-{} · {name}", path.display(), symbol.span.start_line, symbol.span.end_line)}),
+                    Err(e) => json!({"ok": false, "error": e.to_string()}),
+                },
+                _ => {}
+            }
+        }
+        if let CodeLookup::Lines { .. } = lookup {
+            let symbols: Vec<_> = hits.iter().take(100).map(|s| json!({
+                "name": s.name, "start_line": s.span.start_line, "end_line": s.span.end_line
+            })).collect();
+            return json!({"ok": true, "status": "codegraph_outline", "path": path, "module": module,
+                "symbols": symbols, "symbols_truncated": hits.len() > 100,
+                "summary": format!("CodeGraph definitions in range: {}", path.display()),
+                "hint": "Call codegraph_get_symbol with this path and a name. For exact text spanning definitions, supply start_line, end_line and raw=true to read_file."});
+        }
+        let symbols: Vec<_> = hits.iter().take(100).map(|s| json!({
+            "id": s.id.as_str(), "name": s.name, "kind": s.kind.label(),
+            "signature": s.signature.chars().take(240).collect::<String>(),
+            "start_line": s.span.start_line, "end_line": s.span.end_line
+        })).collect();
+        if let CodeLookup::Name(name) = lookup {
+            return json!({"ok": false, "module": module, "symbols": symbols, "symbols_truncated": hits.len() > 100,
+                "error": format!("Multiple definitions named {name}. Choose an id by line and call codegraph_symbol_source with module and symbol_id.")});
+        }
+        json!({"ok": true, "status": "codegraph_outline", "path": path, "module": module,
+            "symbols": symbols, "symbols_truncated": hits.len() > 100,
+            "summary": format!("CodeGraph outline: {}", path.display()),
+            "hint": "Next call codegraph_get_symbol with this path and one name, or codegraph_symbol_source with module and symbol_id. Use codegraph_search_symbols for missing names."})
     }
 
     pub fn remove_path(&mut self, path: impl AsRef<Path>) {
@@ -628,27 +688,7 @@ impl CodeGraphSnapshot {
             module: key.clone(),
             symbol: symbol_id.to_owned(),
         })?;
-        let span = if body_only { symbol.body_span.unwrap_or(symbol.span) } else { symbol.span };
-        let body = source_slice(&m.source, span.start_byte, span.end_byte)?;
-        let (above, below) = adjacent_comments(&m.source, symbol.span.start_line, symbol.span.end_line);
-        let mut out = format!(
-            "// Citation: {}:{}-{} (module: {key}, symbol: {})\n",
-            m.path.display(),
-            span.start_line,
-            span.end_line,
-            symbol.name
-        );
-        if !above.is_empty() {
-            out.push_str("// [Adjacent comment above]\n");
-            out.push_str(&above);
-            out.push('\n');
-        }
-        out.push_str(body);
-        if !below.is_empty() {
-            out.push_str("\n// [Adjacent comment below]\n");
-            out.push_str(&below);
-        }
-        Ok(out)
+        symbol_source(m, &key, symbol, body_only)
     }
 
     pub fn dependencies(&self, module: &str, symbol_id: &str) -> Result<Value, GraphError> {
@@ -1439,6 +1479,30 @@ fn format_dependency_with_lines(edge: &codegraph::DependencyEdge, m: &ModuleSnap
         "resolution": format!("{:?}", edge.resolution),
         "occurrences": edge.occurrences,
     })
+}
+
+fn symbol_source(m: &ModuleSnapshot, key: &str, symbol: &Symbol, body_only: bool) -> Result<String, GraphError> {
+    let span = if body_only { symbol.body_span.unwrap_or(symbol.span) } else { symbol.span };
+    let body = source_slice(&m.source, span.start_byte, span.end_byte)?;
+    let (above, below) = adjacent_comments(&m.source, symbol.span.start_line, symbol.span.end_line);
+    let mut out = format!(
+        "// Citation: {}:{}-{} (module: {key}, symbol: {})\n",
+        m.path.display(),
+        span.start_line,
+        span.end_line,
+        symbol.name
+    );
+    if !above.is_empty() {
+        out.push_str("// [Adjacent comment above]\n");
+        out.push_str(&above);
+        out.push('\n');
+    }
+    out.push_str(body);
+    if !below.is_empty() {
+        out.push_str("\n// [Adjacent comment below]\n");
+        out.push_str(&below);
+    }
+    Ok(out)
 }
 
 fn source_slice(source: &str, start: usize, end: usize) -> Result<&str, GraphError> {

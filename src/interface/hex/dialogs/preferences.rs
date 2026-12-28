@@ -5,7 +5,7 @@ use super::*;
 use crate::validation::{ValidationCriterion, ValidationSeverity};
 use crate::{
     i18n::{UiLanguage, tr},
-    settings::{AiProvider, IndentMode, SaveMode, ThinkingEffort, UiAppearance},
+    settings::{AiProvider, IndentMode, SaveMode, ThinkingOptions, UiAppearance},
 };
 use controls::*;
 use std::cell::RefCell;
@@ -38,8 +38,8 @@ fn group(surface: Pixel, parent: &WidgetBox, name: &str, expand: bool) -> Result
     let cap = line(&outer)?;
     let title = row();
     background(&title, surface)?;
-    title.widget().set_margin_left(8)?;
-    label(&title, name, false)?.widget().set_margins(margins(5, 5, 0, 0))?;
+    title.widget().set_margin_left(8);
+    label(&title, name, false)?.widget().set_margins(margins(5, 5, 0, 0));
     add(&cap, title, false)?;
     let content = WidgetBox::new(BoxOrientation::Vertical, 6);
     content.widget().set_margins(WidgetMargins {
@@ -47,7 +47,7 @@ fn group(surface: Pixel, parent: &WidgetBox, name: &str, expand: bool) -> Result
         right: 12,
         bottom: 9,
         top: 0,
-    })?;
+    });
     add(&outer, content.clone(), true)?;
     add(parent, outer, expand)?;
     Ok(content)
@@ -56,7 +56,7 @@ fn group(surface: Pixel, parent: &WidgetBox, name: &str, expand: bool) -> Result
 fn tick(parent: &WidgetBox, title: &str, on: bool) -> Result<CheckButton> {
     let c = check(parent, &format!(" {title}"), on)?;
     c.widget().set_name(Some("tick"))?;
-    c.widget().set_size_request(-1, 21)?;
+    c.widget().set_size_request(-1, 21);
     panel::frame(&c.widget(), panel::Frame::Check)?;
     Ok(c)
 }
@@ -67,13 +67,13 @@ fn command(parent: &WidgetBox, title: &str, f: impl Fn() + 'static) -> Result {
 }
 
 fn notebook(root: &WidgetBox, pages: &[(&WidgetBox, &str)]) -> Result {
-    let book = tk::notebook::Notebook::new();
+    let book = tk::Notebook::new();
     book.set_scrollable(true)?;
     for &(page, title) in pages {
         let tab = Label::new(title);
-        tab.widget().set_margins(margins(8, 8, 6, 6))?;
+        tab.widget().set_margins(margins(8, 8, 6, 6));
         tab.widget().show()?;
-        page.widget().set_margins(margins(8, 8, 8, 8))?;
+        page.widget().set_margins(margins(8, 8, 8, 8));
         page.widget().show()?;
         book.append_page(&OwnedWidget::new(page.clone()), &OwnedWidget::new(tab))?;
     }
@@ -91,7 +91,7 @@ impl Ui {
         background(&list, Pixel::new(255, 255, 255, 255))?;
         let viewport = scrolled(list.clone())?;
         // Keep all five default criteria visible, even with Strata's extra row.
-        viewport.set_min_content_height(5 * ROW_HEIGHT)?;
+        viewport.set_min_content_height(5 * ROW_HEIGHT);
         framed(parent, viewport)?;
         let data = Rc::new(RefCell::new(initial));
         let selection = Rc::new(Cell::new(None));
@@ -102,11 +102,11 @@ impl Ui {
                 let rows = Rc::new(RefCell::new(Vec::new()));
                 for (i, c) in data.borrow().iter().enumerate() {
                     let r = WidgetBox::new(BoxOrientation::Horizontal, 6);
-                    r.widget().set_size_request(-1, ROW_HEIGHT)?;
-                    r.widget().set_margin_left(5)?;
+                    r.widget().set_size_request(-1, ROW_HEIGHT);
+                    r.widget().set_margin_left(5);
                     add(&list, r.clone(), false)?;
                     let check = tick(&r, "", c.enabled)?;
-                    check.widget().set_size_request(18, ROW_HEIGHT)?;
+                    check.widget().set_size_request(18, ROW_HEIGHT);
                     check.widget().set_name(Some("criterion"))?;
                     let criteria = data.clone();
                     let weak = check.downgrade();
@@ -117,7 +117,7 @@ impl Ui {
                     })?;
                     let text = format!("[{}] {} — {}", c.severity.label(), c.name, c.description);
                     let option = Button::new(editor::short(&text, 124));
-                    option.set_xalign(0.)?;
+                    option.set_xalign(0.);
                     option.widget().set_tooltip_text(Some(&text))?;
                     option
                         .widget()
@@ -245,7 +245,7 @@ impl Ui {
     }
     fn input(&self, parent: &WidgetBox, value: &str, width: i32) -> Result<Entry> {
         let box_ = row();
-        box_.widget().set_size_request(width, self.field_height())?;
+        box_.widget().set_size_request(width, self.field_height());
         panel::frame(&box_.widget(), panel::Frame::Button)?;
         let entry = self.entry(&box_, value)?;
         entry.set_width_chars(3);
@@ -255,7 +255,7 @@ impl Ui {
             right: 5,
             top: 2,
             bottom: 2,
-        })?;
+        });
         add(parent, box_, width < 0)?;
         Ok(entry)
     }
@@ -301,12 +301,12 @@ impl Ui {
         let (w, root) = self.dialog_shell(tr(lang, "prefs.title"), width, height)?;
         root.widget().set_name(Some("preferences"))?;
         let compact = height < 920;
-        root.widget().set_margins(margins(13, 13, 8, 10))?;
+        root.widget().set_margins(margins(13, 13, 8, 10));
         if self.surface.red > 200 {
             w.window().widget().set_name(Some("prefWindow"))?;
         }
         if compact {
-            root.set_spacing(4)?;
+            root.set_spacing(4);
         }
         let [general, syntax, system, report, perm, access, emb] = &std::array::from_fn(|_| column());
         // On short displays keep the criteria and their actions on General
@@ -325,15 +325,15 @@ impl Ui {
             (emb, tr(lang, "prefs.embeddings")),
         ]);
         notebook(&root, &pages)?;
-        general.set_spacing(if compact { 3 } else { 8 })?;
+        general.set_spacing(if compact { 3 } else { 8 });
         let top = line(general)?;
         top.set_homogeneous(true)?;
-        top.set_spacing(12)?;
+        top.set_spacing(12);
         let field = |group: &WidgetBox, title: &str| -> Result<WidgetBox> {
             let r = line(group)?;
             label(&r, title, false)?
                 .widget()
-                .set_size_request(137, 28)?;
+                .set_size_request(137, 28);
             Ok(r)
         };
         let indent = group(self.surface, &top, "Indentation", true)?;
@@ -343,18 +343,18 @@ impl Ui {
         tabs.join_group(Some(&spaces))?;
         off.join_group(Some(&spaces))?;
         for b in [&spaces, &tabs, &off] {
-            b.button().set_xalign(0.)?;
+            b.button().set_xalign(0.);
             b.widget().set_name(Some("indentRadio"))?;
             panel::frame(&b.widget(), panel::Frame::Radio)?;
         }
-        indent.set_spacing(if compact { 3 } else { 6 })?;
+        indent.set_spacing(if compact { 3 } else { 6 });
         for b in [&spaces, &tabs, &off] {
-            b.widget().set_size_request(-1, self.field_height())?;
+            b.widget().set_size_request(-1, self.field_height());
         }
         let space_row = line(&indent)?;
         add(&space_row, spaces.clone(), false)?;
         let count = field_row(&space_row, "Width", 45)?;
-        count.widget().set_margin_left(12)?;
+        count.widget().set_margin_left(12);
         let n = if let IndentMode::Spaces(n) = s.smart_indent {
             n
         } else {
@@ -373,7 +373,7 @@ impl Ui {
             IndentMode::Disabled => off.set_active(true)?,
         }
         let detect = tick(&indent, "Detect indentation from file", s.detect_indentation)?;
-        detect.widget().set_size_request(-1, self.field_height())?;
+        detect.widget().set_size_request(-1, self.field_height());
         detect.widget().set_sensitive(!off.is_active())?;
         let toggle = detect.clone();
         off.connect_toggled(move |change| {
@@ -399,9 +399,9 @@ impl Ui {
         )?;
         let recents = field_row(&display, "Max recent files", 137)?;
         let recent = self.input(&recents, &s.max_recent_files.to_string(), 64)?;
-        label(&recents, "0 disables history", false)?.widget().set_margin_left(6)?;
+        label(&recents, "0 disables history", false)?.widget().set_margin_left(6);
         let lines = tick(&display, "Show line numbers", s.show_line_numbers)?;
-        lines.widget().set_size_request(-1, self.field_height())?;
+        lines.widget().set_size_request(-1, self.field_height());
         let ai = group(
             self.surface,
             ai_page.as_ref().unwrap_or(general),
@@ -409,14 +409,14 @@ impl Ui {
             false,
         )?;
         if compact {
-            display.set_spacing(3)?;
-            ai.set_spacing(3)?;
+            display.set_spacing(3);
+            ai.set_spacing(3);
         }
         // Each pair shares the same label and input columns. The shorter
         // numeric controls share a three-column grid across both rows.
         let grid = || -> Result<WidgetBox> {
             let r = line(&ai)?;
-            r.set_spacing(18)?;
+            r.set_spacing(18);
             r.set_homogeneous(true)?;
             Ok(r)
         };
@@ -425,7 +425,7 @@ impl Ui {
             let cell = row();
             label(&cell, title, false)?
                 .widget()
-                .set_size_request(label_width, 28)?;
+                .set_size_request(label_width, 28);
             add(grid, cell.clone(), true)?;
             Ok(cell)
         };
@@ -480,36 +480,27 @@ impl Ui {
         add(&options, right.clone(), true)?;
         let reasoning = cell(&right, "Thinking effort")?;
         reasoning.widget().set_no_show_all(true)?;
-        let effort = self.select(
-            &reasoning,
-            &["Off", "Low", "High", "Extra high"],
-            if !s.ai_enable_thinking {
-                0
-            } else {
-                match s.qwen4_effort {
-                    ThinkingEffort::Low => 1,
-                    ThinkingEffort::High => 2,
-                    ThinkingEffort::XHigh => 3,
-                }
-            },
-            |_| {},
-        )?;
+        let effort = Selector::new(&reasoning, 80)?;
         let scroll_cell = row();
         add(&options, scroll_cell.clone(), true)?;
         let scroll = tick(&scroll_cell, "Autoscroll", s.autoscroll)?;
-        let aliases = self
-            .models
-            .iter()
-            .filter(|m| m.info.qwen4)
-            .map(|m| (m.provider, m.info.id.clone()))
-            .collect::<Vec<_>>();
-        let show_effort = move |settings: &Settings| {
-            let id = settings.active_model_key().unwrap_or_default();
-            let _ = reasoning
-                .widget()
-                .set_visible(settings::is_qwen4(id) || aliases.iter().any(|(p, alias)| *p == settings.ai_provider && alias == id));
+        let profiles = AiProvider::ALL.map(|provider| {
+            let mut active = s.clone();
+            active.ai_provider = provider;
+            self.models.iter().find(|m| m.selected(&active))
+                .map(|m| m.info.thinking.clone())
+                .unwrap_or_else(|| ThinkingOptions::detect(active.active_model_key()))
+        });
+        let show_effort = {
+            let picker = effort.clone();
+            let profiles = profiles.clone();
+            move |settings: &Settings| -> Result {
+                let options = &profiles[settings.ai_provider.index()];
+                reasoning.widget().set_visible(!options.levels.is_empty())?;
+                picker.set_efforts(options, settings)
+            }
         };
-        show_effort(&s);
+        show_effort(&s)?;
         let strata = grid()?;
         let (a, b, c) = settings::strata_dry(&s.strata_sampling);
         let strength = self.input(&cell(&strata, "DRY strength")?, &a.to_string(), -1)?;
@@ -541,7 +532,7 @@ impl Ui {
                         let _ = b.set_label("Show");
                     }
                     let _ = key.set_text(active.active_ai_api_key());
-                    show_effort(&active);
+                    let _ = show_effort(&active);
                 },
             )?
         };
@@ -570,7 +561,7 @@ impl Ui {
         )?;
         let profile = s.active_profile();
         if compact {
-            review.set_spacing(2)?;
+            review.set_spacing(2);
         }
         let criteria = self.criteria(&review, profile.validation_criteria.clone())?;
         let dialog = Prompt::new(&w.window(), self);
@@ -625,12 +616,12 @@ impl Ui {
             edited.ai_provider = AiProvider::ALL[selected.get()];
             edited.set_active_ai_url(server.get_text()?.trim().to_string());
             edited.set_active_ai_api_key(key.get_text()?);
-            edited.ai_enable_thinking = effort.get() != 0;
-            edited.qwen4_effort = match effort.get() {
-                1 => ThinkingEffort::Low,
-                3 => ThinkingEffort::XHigh,
-                _ => ThinkingEffort::High,
-            };
+            let options = &profiles[edited.ai_provider.index()];
+            if let Some(&level) = options.levels.get(effort.index()?)
+                && Some(level) != options.selected(&s)
+            {
+                options.save(&mut edited, level);
+            }
             edited.ai_save_mode = SaveMode::ALL[save.get()];
             if temp.get_text()? != format!("{:.2}", s.ai_temperature) {
                 edited.ai_temperature = temp.get_text()?.parse::<f32>()?;

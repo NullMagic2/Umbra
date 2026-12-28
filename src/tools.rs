@@ -1,3 +1,4 @@
+use crate::codegraph_service::CodeLookup;
 use crate::settings::{SaveMode, ToolExecutionMode};
 use base64::prelude::{BASE64_STANDARD, Engine};
 use image::{ImageEncoder, ImageFormat};
@@ -113,7 +114,7 @@ pub fn encode_rgba_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, 
 pub enum AppToolRequest {
     /// Request project-scoped permission for a directory or a file write.
     AuthorizePath { path: PathBuf, directory: bool, reason: String },
-    OpenCodeFile { path: PathBuf },
+    OpenCodeFile { path: PathBuf, lookup: CodeLookup },
     QueryCodeGraph { name: String, args: Value },
     ConfirmDelete { path: PathBuf, permanent: bool },
     GetState,
@@ -369,10 +370,12 @@ pub fn computer_tool_definitions(perms: &crate::settings::ToolPermissions) -> Ve
     defs
 }
 
+const CODE_SNIPPET_LINES: usize = 60;
+
 fn base_computer_tool_definitions() -> Vec<Value> {
     use crate::util::strict_tool_def;
     let read_desc = format!(
-        "For code use codegraph_symbol_source first. Without a range, supported code returns a CodeGraph outline when available. Use start_line and end_line (1-based, inclusive) for specific lines. Other text starts at line 1. One call returns up to {} lines, with line numbers; if truncated is true, continue from next_start_line. Archives use inspect_archive.",
+        "Read text, configuration, unsupported files or small gaps in source. For code definitions call codegraph_get_symbol(path, name). Indexed code returns an outline unless you specify up to {CODE_SNIPPET_LINES} lines or explicitly request a wider raw range. One call returns up to {} lines, with line numbers; if truncated is true, continue from next_start_line. Archives use inspect_archive.",
         read_file_max_lines()
     );
     vec![
@@ -402,7 +405,8 @@ fn base_computer_tool_definitions() -> Vec<Value> {
             json!({
                 "path": { "type": "string", "description": "Exact observed file path, including extension." },
                 "start_line": { "type": "integer", "description": "1-based start line." },
-                "end_line": { "type": "integer", "description": "1-based inclusive end line." }
+                "end_line": { "type": "integer", "description": "1-based inclusive end line." },
+                "raw": { "type": "boolean", "description": "Set true with line bounds only for cross-definition reads or exact text that symbols cannot provide." }
             }),
             &["path"],
         ),
@@ -768,21 +772,24 @@ pub(crate) fn codegraph_tool(
     name: &str, args: &Value, default_cwd: Option<&Path>,
     app_bridge: &mut dyn FnMut(AppToolRequest) -> Result<ToolOutput, String>,
 ) -> ToolOutput {
-    if name == "codegraph_open_file" {
-        return open_code_file_tool(args, default_cwd, app_bridge);
+    if matches!(name, "codegraph_open_file" | "codegraph_get_symbol") {
+        let Some(raw) = args["path"].as_str() else {
+            return ToolOutput::text(format!("ERROR: {name} requires 'path'."));
+        };
+        let lookup = if name == "codegraph_get_symbol" {
+            let Some(symbol) = args["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return ToolOutput::text("ERROR: codegraph_get_symbol requires a symbol name.");
+            };
+            CodeLookup::Name(symbol.to_owned())
+        } else {
+            CodeLookup::Outline
+        };
+        let path = resolve_tool_path(raw, default_cwd);
+        return app_bridge(AppToolRequest::OpenCodeFile { path, lookup })
+            .unwrap_or_else(|error| ToolOutput::text(json!({"ok": false, "error": error}).to_string()));
     }
     app_bridge(AppToolRequest::QueryCodeGraph { name: name.to_owned(), args: args.clone() })
         .unwrap_or_else(|e| ToolOutput::text(format!("ERROR: {e}")))
-}
-
-pub fn open_code_file_tool(args: &Value, default_cwd: Option<&Path>,
-    app_bridge: &mut dyn FnMut(AppToolRequest) -> Result<ToolOutput, String>) -> ToolOutput {
-    let Some(raw) = args["path"].as_str() else {
-        return ToolOutput::text(json!({"ok": false, "error": "codegraph_open_file requires 'path'."}).to_string());
-    };
-    let path = resolve_tool_path(raw, default_cwd);
-    app_bridge(AppToolRequest::OpenCodeFile { path }).unwrap_or_else(|error|
-        ToolOutput::text(json!({"ok": false, "error": error}).to_string()))
 }
 
 pub fn read_file_tool(
@@ -799,15 +806,23 @@ pub fn read_file_tool(
         return ToolOutput::text(json!({"ok": false, "status": "archive_requires_tool", "path": resolved,
             "error": "This is an archive, not a UTF-8 text file. Use inspect_archive to list or preview its contents; extract_archive to unpack it."}).to_string());
     }
-    if crate::codegraph_service::CodeGraphService::supports_path(&resolved)
-        && args["start_line"].as_u64().is_none() && args["end_line"].as_u64().is_none()
+    let start = args["start_line"].as_u64().unwrap_or(1).max(1) as usize;
+    let end = args["end_line"].as_u64().map(|line| line as usize);
+    let broad = end.is_none_or(|line| line.saturating_sub(start) >= CODE_SNIPPET_LINES);
+    if broad && !(args["raw"] == true && end.is_some())
+        && crate::codegraph_service::CodeGraphService::supports_path(&resolved)
     {
-        if let Ok(out) = app_bridge(AppToolRequest::OpenCodeFile { path: resolved.clone() }) {
-            if serde_json::from_str::<Value>(&out.content).is_ok_and(|v| {
+        let lookup = if end.is_some() || args["start_line"].is_u64() {
+            CodeLookup::Lines { start, end: end.unwrap_or(usize::MAX) }
+        } else {
+            CodeLookup::Outline
+        };
+        if let Ok(out) = app_bridge(AppToolRequest::OpenCodeFile { path: resolved.clone(), lookup })
+            && serde_json::from_str::<Value>(&out.content).is_ok_and(|v| {
                 v["ok"] == true && v["symbols"].as_array().is_some_and(|symbols| !symbols.is_empty())
-            }) {
-                return out;
-            }
+            })
+        {
+            return out;
         }
     }
     // Prefer the live editor buffer if this file is currently open in Umbra so `read_file`
@@ -844,8 +859,7 @@ pub fn read_file_tool(
     // The size bound follows the line setting, so one very long line cannot exceed it.
     let max_lines = read_file_max_lines();
     let max_chars = max_lines.saturating_mul(200);
-    let start = args.get("start_line").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
-    let requested_end = args.get("end_line").and_then(Value::as_u64).map(|v| v as usize).unwrap_or(lines.len());
+    let requested_end = end.unwrap_or(lines.len());
     if requested_end < start && !lines.is_empty() {
         return ToolOutput::text(json!({"ok": false, "error": "end_line must be at least start_line."}).to_string());
     }
@@ -918,7 +932,7 @@ fn failed_file_read(path: &Path, default_cwd: Option<&Path>, error: &std::io::Er
         "error": error.to_string(),
         "summary": format!("Cannot read '{}': {}", path.display(), error),
         "listed_directory": directory, "directory_entries": entries, "entries_truncated": truncated,
-        "hint": "Choose an exact file path from directory_entries, including its extension. If needed, use list_directory on listed_directory. Do not repeat the same nonexistent path or fabricate another spelling.",
+        "hint": "Use an exact path from directory_entries. Relative paths already start inside cwd. Omit the project folder name. If needed, use list_directory on listed_directory. Do not repeat the same nonexistent path or fabricate another spelling.",
     }).to_string())
 }
 

@@ -1456,10 +1456,10 @@ impl UiController {
 
     fn handle_app_tool_request(&mut self, req: AppToolRequest) -> Result<ToolOutput, String> {
         match req {
-            AppToolRequest::OpenCodeFile { path } => {
+            AppToolRequest::OpenCodeFile { path, lookup } => {
                 let _ = self.sync_active_editor();
                 let mut m = self.model.lock().map_err(|_| "editor state lock poisoned".to_owned())?;
-                Ok(ToolOutput::text(m.agent_open_code_file(&path).to_string()))
+                Ok(ToolOutput::text(m.agent_open_code_file(&path, lookup).to_string()))
             }
             AppToolRequest::QueryCodeGraph { name, args } => {
                 let _ = self.sync_active_editor();
@@ -1909,7 +1909,9 @@ impl UiController {
             .and_then(|mut m| {
                 m.refresh_graph_buffers();
                 let mut client = m.make_agent_client().map_err(|e| e.to_string())?;
-                client.qwen4_alias = self.selected_model_info().filter(|info| info.qwen4).map(|info|info.id);
+                if let Some(info) = self.selected_model_info() {
+                    client.set_thinking(&info.thinking, &m.settings);
+                }
                 client.set_context_window(context_window);
                 let report_dir = project_dir_for(
                     &m.settings,

@@ -694,7 +694,7 @@ pub fn open_preferences_window(
     ai_options.add(&save_choice, 0, aligned, 16);
     let effort_choice = initial_settings.active_model_key().filter(|name| crate::settings::is_qwen4(name)).map(|_| {
         use crate::settings::ThinkingEffort::*;
-        let index = if !initial_settings.ai_enable_thinking { 0 } else { match initial_settings.qwen4_effort { Low => 1, High => 2, XHigh => 3 } };
+        let index = if !initial_settings.ai_enable_thinking { 0 } else { match initial_settings.qwen4_effort { Low => 1, XHigh => 3, _ => 2 } };
         let choice = Choice::builder(&general_page)
             .with_choices(vec!["Off".into(), "Low".into(), "High".into(), "Extra high".into()])
             .with_selection(Some(index)).build();

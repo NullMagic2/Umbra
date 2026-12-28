@@ -139,7 +139,7 @@ impl Transcript {
                 t.tools.push(ToolBlock {
                     range: start..start,
                     calls: 1,
-                    collapsed: false,
+                    collapsed: true,
                     failed: false,
                 });
             }
@@ -152,9 +152,11 @@ impl Transcript {
             t.answer.push_str(result.trim_end());
             if let Some(tool) = t.tools.last_mut() {
                 tool.range.end = t.answer.len();
+                self.dirty |= !tool.collapsed || (!ok && !tool.failed);
                 tool.failed |= !ok;
+            } else {
+                self.dirty = true;
             }
-            self.dirty = true;
         }
     }
     pub fn append(&mut self, text: &str) {
@@ -319,6 +321,10 @@ mod tests {
         chat.delta("\n");
         chat.delta("\nLooks good.\n");
         chat.tool_started("read_file", "b.rs");
+        let text = chat.render(UiLanguage::English, true);
+        assert!(text.ends_with("[AI]: [▸ Tools · 1]\n\nLooks good.\n\n[▸ Tools · 1]"));
+        chat.toggle(text.find("Tools").unwrap());
+        chat.toggle(text.rfind("Tools").unwrap());
         assert!(chat.render(UiLanguage::English, true).ends_with(
             "Inspect the file.\n\n[AI]: [▾ Tools · 1]\n› read_file  a.rs\n✓ read_file  done\n\nLooks good.\n\n[▾ Tools · 1]\n› read_file  b.rs\n"
         ));
@@ -331,12 +337,15 @@ mod tests {
         chat.reasoning("first thought");
         chat.tool_started("read_file", "one.rs");
         let text = chat.render(UiLanguage::English, true);
-        chat.toggle(text.find("Tools").unwrap());
+        assert!(text.ends_with("[▸ Tools · 1]"));
+        assert!(!text.contains("one.rs"));
         chat.tool_finished("✓ read_file", true);
         chat.tool_started("check", "two.rs");
         chat.tool_finished("! check", false);
         chat.delta("Review this.");
         chat.tool_started("test", "three.rs");
+        let text = chat.render(UiLanguage::English, true);
+        chat.toggle(text.rfind("Tools").unwrap());
         chat.tool_finished("✓ test", true);
         chat.user("Next", 0);
         chat.reasoning("second thought");

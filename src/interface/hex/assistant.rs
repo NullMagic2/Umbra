@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    agent::{AgentEvent, EditorAgentContext},
+    agent::AgentEvent,
     editor_logic::{splice_lines, unified_diff},
     tools::{self, AppToolRequest as Request, ToolOutput},
 };
@@ -176,30 +176,19 @@ pub(super) fn read_clipboard_images(clipboard: &tk::Clipboard) -> Vec<ImageAttac
     let mut images = Vec::new();
     // Umbra's text buffers own their copies. Asking X11 for every advertised
     // format on each internal paste stalls the UI before the text can arrive.
-    let targets = if clipboard.get_owner().is_some() {
+    let targets = if clipboard
+        .wait(clipboard.request_owner())
+        .ok()
+        .flatten()
+        .is_some()
+    {
         Vec::new()
     } else {
-        clipboard.wait_for_targets().unwrap_or_default()
+        clipboard
+            .wait(clipboard.request_targets())
+            .unwrap_or_default()
     };
-    if tk::selection_data::targets_include_image(&targets, false)
-        && let Ok(Some(pixels)) = clipboard.wait_for_image()
-    {
-        let dims = pixels.dimensions();
-        let surface = pixels.surface();
-        if dims.width() > 0 && dims.height() > 0 {
-            let mut rgba = Vec::with_capacity(surface.pixels().len() * 4);
-            for px in surface.pixels() {
-                rgba.extend_from_slice(&[px.red, px.green, px.blue, px.alpha]);
-            }
-            if let Ok(att) =
-                ImageAttachment::from_rgba("clipboard.png", &rgba, dims.width(), dims.height())
-            {
-                images.push(att);
-                return images;
-            }
-        }
-    }
-    // Non-PNG / raw image MIME targets (JPEG, WebP, BMP, GIF, PNG) advertised on clipboard.
+    // Raw image MIME targets (PNG, JPEG, WebP, BMP, GIF) advertised on clipboard.
     for (mime, label) in [
         ("image/png", "clipboard.png"),
         ("image/jpeg", "clipboard.jpg"),
@@ -209,7 +198,7 @@ pub(super) fn read_clipboard_images(clipboard: &tk::Clipboard) -> Vec<ImageAttac
     ] {
         if targets.iter().any(|t| t.name().eq_ignore_ascii_case(mime))
             && let Ok(target) = tk::selection_data::SelectionTarget::new(mime)
-            && let Ok(data) = clipboard.wait_for_contents(target)
+            && let Ok(data) = clipboard.wait(clipboard.request_contents(target))
             && let Some(raw) = data.data()
             && let Some(att) = image_from_raw_bytes(label, raw)
         {
@@ -223,7 +212,7 @@ pub(super) fn read_clipboard_images(clipboard: &tk::Clipboard) -> Vec<ImageAttac
         .any(|t| t.name() == "x-special/gnome-copied-files")
         && let Ok(target) =
             tk::selection_data::SelectionTarget::new("x-special/gnome-copied-files")
-        && let Ok(data) = clipboard.wait_for_contents(target)
+        && let Ok(data) = clipboard.wait(clipboard.request_contents(target))
         && let Some(raw) = data.data()
     {
         for line in String::from_utf8_lossy(raw).lines().skip(1) {
@@ -240,11 +229,19 @@ pub(super) fn read_clipboard_images(clipboard: &tk::Clipboard) -> Vec<ImageAttac
         }
     }
     // Standard `text/uri-list` copied image files.
-    if tk::selection_data::targets_include_uri(&targets)
-        && let Ok(Some(uris)) = clipboard.wait_for_uris()
+    if targets
+        .iter()
+        .any(|t| t.name().eq_ignore_ascii_case("text/uri-list"))
+        && let Ok(target) = tk::selection_data::SelectionTarget::new("text/uri-list")
+        && let Ok(data) = clipboard.wait(clipboard.request_contents(target))
+        && let Some(raw) = data.data()
     {
-        for uri in uris {
-            let path = decode_file_uri(&uri).unwrap_or_else(|| PathBuf::from(uri.trim()));
+        for line in String::from_utf8_lossy(raw).lines() {
+            let uri = line.trim();
+            if uri.is_empty() || uri.starts_with('#') {
+                continue;
+            }
+            let path = decode_file_uri(uri).unwrap_or_else(|| PathBuf::from(uri));
             if path.is_file()
                 && tools::is_image_path(&path)
                 && let Ok(att) = ImageAttachment::from_file(&path)
@@ -257,7 +254,7 @@ pub(super) fn read_clipboard_images(clipboard: &tk::Clipboard) -> Vec<ImageAttac
         }
     }
     // Plain-text single-line path or file:// URI to an image file.
-    if let Ok(Some(text)) = clipboard.wait_for_text() {
+    if let Ok(Some(text)) = clipboard.wait(clipboard.request_text()) {
         let trimmed = text.trim();
         if !trimmed.is_empty() && !trimmed.contains('\n') && trimmed.len() <= 2048 {
             let path = decode_file_uri(trimmed)
@@ -295,6 +292,11 @@ impl Ui {
     fn selected_model(&self) -> Option<&ModelInfo> {
         self.models.iter().find(|m| m.selected(&self.model.settings)).map(|m| &m.info)
     }
+    pub(super) fn thinking_options(&self) -> crate::settings::ThinkingOptions {
+        self.selected_model().map(|m| m.thinking.clone()).unwrap_or_else(|| {
+            crate::settings::ThinkingOptions::detect(self.model.settings.active_model_key())
+        })
+    }
     fn selected_model_supports_vision(&self) -> bool {
         if let Some(m) = self.selected_model() {
             return m.supports_vision;
@@ -319,7 +321,7 @@ impl Ui {
                     right: 0,
                     top: 2,
                     bottom: 2,
-                })?;
+                });
             panel::frame(&chip.widget(), panel::Frame::Chip)?;
 
             let mut has_thumb = false;
@@ -328,7 +330,7 @@ impl Ui {
                 thumb.widget().set_alignment(
                     tk::widget_layout::WidgetLayoutAxis::Vertical,
                     tk::widget_layout::WidgetAlignment::Center,
-                )?;
+                );
                 thumb
                     .widget()
                     .set_margins(tk::widget_layout::WidgetMargins {
@@ -336,7 +338,7 @@ impl Ui {
                         right: 0,
                         top: 3,
                         bottom: 3,
-                    })?;
+                    });
                 thumb.widget().set_tooltip_text(Some(&att.label))?;
                 add(&chip, thumb, false)?;
                 has_thumb = true;
@@ -347,14 +349,14 @@ impl Ui {
             name.widget().set_alignment(
                 tk::widget_layout::WidgetLayoutAxis::Vertical,
                 tk::widget_layout::WidgetAlignment::Center,
-            )?;
+            );
             name.widget()
                 .set_margins(tk::widget_layout::WidgetMargins {
                     left: if has_thumb { 0 } else { 6 },
                     right: 0,
                     top: 3,
                     bottom: 3,
-                })?;
+                });
             name.widget().set_tooltip_text(Some(&att.label))?;
             add(&chip, name, false)?;
 
@@ -364,7 +366,7 @@ impl Ui {
             remove.widget().set_alignment(
                 tk::widget_layout::WidgetLayoutAxis::Vertical,
                 tk::widget_layout::WidgetAlignment::Center,
-            )?;
+            );
             remove
                 .widget()
                 .set_margins(tk::widget_layout::WidgetMargins {
@@ -372,8 +374,8 @@ impl Ui {
                     right: 3,
                     top: 3,
                     bottom: 3,
-                })?;
-            remove.widget().set_size_request(20, 20)?;
+                });
+            remove.widget().set_size_request(20, 20);
             remove
                 .widget()
                 .set_tooltip_text(Some(&format!("Remove {}", att.label)))?;
@@ -484,18 +486,18 @@ impl Ui {
         let blocked = self.studio_access_denied();
         self.studio_access.widget().set_visible(blocked)?;
         let key = self.models.iter().find(|m| m.selected(s)).map(|m| m.label())
-            .unwrap_or_else(|| match s.active_model_key() {
-                Some(id) => format!("{} · {id} (unavailable)", s.ai_provider.label()),
-                None if blocked => "Access denied".into(),
-                None => "No model loaded".into(),
+            .unwrap_or_else(|| {
+                if blocked { "Access denied" }
+                else if self.models.is_empty() { "No model loaded" }
+                else { "Select a model" }.to_owned()
             });
         self.model_selector.set(
             self.models.iter().map(|m| m.label()).collect(), &key,
         )?;
+        self.effort.set_efforts(&self.thinking_options(), s)?;
         let mode = s.tool_execution_mode;
         self.tools.combo.set_active(Some(mode.index()))?;
         self.tools.combo.widget().set_tooltip_text(Some(mode.label()))?;
-        let vision = self.selected_model_supports_vision();
         let has_model = s.active_model_key().is_some();
         // Never lock out image attachments when a model is active; some providers
         // omit vision metadata from `/v1/models` even for multimodal models.
@@ -507,20 +509,29 @@ impl Ui {
             if let Some(image) = button.image() {
                 image
                     .widget()
-                    .set_opacity(if enabled { 1. } else { 0.28 })?;
+                    .set_opacity(if enabled { 1. } else { 0.28 });
             }
         }
-        self.image_status.set_text(if !self.images.is_empty() {
+        self.update_attachment_status()?;
+        self.rebuild_thumbnails()?;
+        Ok(())
+    }
+
+    pub(super) fn update_attachment_status(&self) -> Result {
+        self.image_status.set_text(if let Some(selection) = self.chat_selection {
+            let doc = self.model.active_document().unwrap();
+            let location = selection.location(&self.page, doc.file_name())?;
+            format!("Selection: {location}")
+        } else if !self.images.is_empty() {
             let names: Vec<&str> = self.images.iter().map(|i| i.label.as_str()).collect();
             format!("Attached ({}): {}", self.images.len(), names.join(", "))
-        } else if vision {
+        } else if self.selected_model_supports_vision() {
             "Images: ready (click image icon or Ctrl+V to paste)".to_owned()
-        } else if !has_model {
+        } else if self.model.settings.active_model_key().is_none() {
             "Images: no model selected".to_owned()
         } else {
             "Images: click image icon or Ctrl+V to attach".to_owned()
         })?;
-        self.rebuild_thumbnails()?;
         Ok(())
     }
     pub(super) fn clear_conversation(&mut self) -> Result {
@@ -573,6 +584,11 @@ impl Ui {
     pub(super) fn model_lifecycle(&mut self, load: bool) -> Result {
         let client = self.model.make_agent_client()?;
         let info = self.selected_model().ok_or("Select a model first")?.clone();
+        self.status(if load {
+            format!("Loading {}…", info.display_label())
+        } else {
+            format!("Stopping {}…", info.display_label())
+        });
         let tx = self.tx.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         if load && self.cancel.is_none() {
@@ -611,7 +627,7 @@ impl Ui {
         if let Some(cancel) = &self.cancel {
             cancel.store(true, Ordering::Relaxed);
             if self.agent_running && let Some(view) = &self.progress {
-                view.activity("Cancelling…")?;
+                view.cancelling()?;
             }
         }
         Ok(())
@@ -692,10 +708,6 @@ impl Ui {
         Ok(())
     }
 
-    fn agent_context(&self) -> EditorAgentContext {
-        self.model.build_agent_context(self.selection(), None)
-    }
-
     pub(super) fn send(&mut self) -> Result {
         let raw_prompt = self.prompt.get_buffer().text();
         if raw_prompt.trim().is_empty() && self.images.is_empty() {
@@ -712,33 +724,46 @@ impl Ui {
         if self.cancel.is_some() && !self.agent_running {
             return Err("Wait for the selection action to finish or cancel it first.".into());
         }
-        let images = std::mem::take(&mut self.images);
+        // Capture before clearing the prompt or waiting for an interrupted worker.
+        self.update_chat_selection()?;
+        let mut selections = Vec::new();
+        if let Some(selection) = self.chat_selection {
+            let doc = self.model.active_document().unwrap();
+            let file = doc.path.as_ref().map(|p| p.display().to_string())
+                .unwrap_or_else(|| doc.file_name().to_owned());
+            selections.push((selection.location(&self.page, &file)?, selection.text(&self.page)?));
+        }
+        let input = ChatInput { prompt, images: std::mem::take(&mut self.images), selections };
         self.update_model()?;
         self.prompt.get_buffer().set_text("")?;
         if let Some(cancel) = &self.cancel {
             // A worker can still be winding down when Send is pressed again.
             // Preserve every instruction and attachment until history is returned.
-            append_steer(&mut self.pending_steer, prompt, images);
+            self.pending_steer.get_or_insert_with(ChatInput::default).append(input);
             cancel.store(true, Ordering::Relaxed);
             self.status("Interrupting current step to steer…");
             return Ok(());
         }
-        self.log.user(&prompt, images.len());
-        self.start_agent_turn(prompt, images)
+        self.start_agent_turn(input)
     }
 
-    fn start_agent_turn(&mut self, prompt: String, images: Vec<ImageAttachment>) -> Result {
+    fn start_agent_turn(&mut self, input: ChatInput) -> Result {
+        let ChatInput { prompt, images, selections } = input;
+        self.log.user(&prompt, images.len());
         self.refresh_command_edits()?;
         let info = self.selected_model().cloned();
         let vision = self.selected_model_supports_vision() || !images.is_empty();
-        let context = self.agent_context();
+        let mut context = self.model.build_agent_context(None, None);
+        context.chat_selections = selections;
         let settings = &context.settings;
         let cwd = context.working_directory.clone();
         let m = &mut self.model;
         m.refresh_graph_buffers();
         let mut client = m.make_agent_client()?;
         client.set_context_window(info.as_ref().and_then(|m| m.context_window));
-        client.qwen4_alias = info.filter(|m| m.qwen4).map(|m| m.id);
+        if let Some(info) = info {
+            client.set_thinking(&info.thinking, settings);
+        }
         let mode = settings.tool_execution_mode;
         let model = settings.active_model_key().unwrap().to_owned();
         let mut dirs = tools::ToolDirectories::new(
@@ -749,9 +774,6 @@ impl Ui {
         dirs.save_mode = settings.ai_save_mode;
         let graph = m.graph_snapshot();
         let mut history = m.conversation.clone();
-        if let Some(view) = &mut self.progress {
-            view.begin_message()?;
-        }
         self.grants.clear();
         let cancel = agent::shared_cancel_flag();
         self.cancel = Some(cancel.clone());
@@ -819,10 +841,9 @@ impl Ui {
                 if let Some(view) = &mut ui.progress && let Err(e) = view.finish(&result) {
                     ui.status(e.to_string());
                 }
-                if let Some((steer_prompt, steer_images)) = ui.pending_steer.take() {
-                    ui.log.user(&steer_prompt, steer_images.len());
+                if let Some(input) = ui.pending_steer.take() {
                     ui.status("Steering…");
-                    return ui.start_agent_turn(steer_prompt, steer_images);
+                    return ui.start_agent_turn(input);
                 }
                 match result {
                     Ok(_) => ui.status("Ready"),
@@ -964,7 +985,7 @@ impl Ui {
     fn execute(&mut self, req: Request) -> Result<ToolOutput> {
         let result = match req {
             Request::AskSave { .. } => unreachable!(),
-            Request::OpenCodeFile { path } => self.model.agent_open_code_file(&path),
+            Request::OpenCodeFile { path, lookup } => self.model.agent_open_code_file(&path, lookup),
             Request::QueryCodeGraph { name, args } => {
                 return Ok(ToolOutput::text(
                     self.model.agent_codegraph_query(&name, &args),
@@ -1090,11 +1111,15 @@ impl Ui {
             }
             Request::ResizeWindow { width, height } => {
                 self.window
-                    .set_default_size(width.clamp(840, 3840), height.clamp(480, 2160))?;
+                    .set_default_size(width.clamp(840, 3840), height.clamp(480, 2160));
                 json!({"ok":true})
             }
             Request::ScreenshotWindow { ref save_path } => {
-                let captured = if let Ok(surface) = self.window.capture_surface() {
+                let w = self.window.widget().allocated_width().max(1) as u32;
+                let h = self.window.widget().allocated_height().max(1) as u32;
+                let captured = if let Ok(scale) = tk::ScaleFactor::new(1, 1)
+                    && let Ok(surface) = self.window.render_offscreen_surface(w, h, scale)
+                {
                     crate::screenshot::save_surface_png(&surface, save_path)
                 } else {
                     Err("window surface unavailable".to_owned())
@@ -1199,10 +1224,7 @@ impl Ui {
         self.model.refresh_graph_buffers();
         let graph = self.model.graph_snapshot();
         let mut client = self.model.make_agent_client()?;
-        client.qwen4_alias = self
-            .selected_model()
-            .filter(|m| m.qwen4)
-            .map(|m| m.id.clone());
+        client.set_thinking(&self.thinking_options(), &self.model.settings);
         let title = match action {
             Edit(a) => a.label(),
             Validate => "Validate",
@@ -1345,28 +1367,38 @@ impl Ui {
     }
 }
 
-fn append_steer(
-    pending: &mut Option<(String, Vec<ImageAttachment>)>,
+#[derive(Default)]
+pub(super) struct ChatInput {
     prompt: String,
     images: Vec<ImageAttachment>,
-) {
-    if let Some((text, attachments)) = pending {
-        text.push_str("\n\n");
-        text.push_str(&prompt);
-        attachments.extend(images);
-    } else {
-        *pending = Some((prompt, images));
+    selections: Vec<(String, String)>,
+}
+
+impl ChatInput {
+    fn append(&mut self, input: Self) {
+        if !self.prompt.is_empty() {
+            self.prompt.push_str("\n\n");
+        }
+        self.prompt.push_str(&input.prompt);
+        self.images.extend(input.images);
+        self.selections.extend(input.selections);
     }
 }
 
 #[test]
 fn repeated_send_during_interruption_preserves_messages_and_images() {
-    let mut pending = None;
+    let mut pending = ChatInput::default();
     for label in ["First", "Second"] {
         let image = ImageAttachment::from_bytes(label, "image/png", &[1]).unwrap();
-        append_steer(&mut pending, label.into(), vec![image]);
+        pending.append(ChatInput {
+            prompt: label.into(),
+            images: vec![image],
+            selections: vec![("example.py:1".into(), label.into())],
+        });
     }
-    let (text, images) = pending.unwrap();
+    let ChatInput { prompt: text, images, selections } = pending;
+    assert_eq!(selections[0].1, "First");
+    assert_eq!(selections[1].1, "Second");
     assert_eq!(text, "First\n\nSecond");
     assert_eq!(images[0].label, "First");
     assert_eq!(images[1].label, "Second");

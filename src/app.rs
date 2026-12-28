@@ -1,5 +1,5 @@
 use crate::agent::{AgentClient, AgentError, ConversationHistory};
-use crate::codegraph_service::{CodeGraphService, CodeGraphSnapshot, GraphError, IndexStatus, IndexSummary};
+use crate::codegraph_service::{CodeLookup, CodeGraphService, CodeGraphSnapshot, GraphError, IndexStatus, IndexSummary};
 use crate::document::{same_path, EditorDocument};
 use crate::project::{ProjectConfig, UmbraProjectFile};
 use crate::session;
@@ -165,7 +165,9 @@ impl AppModel {
         let recovery = self.settings.autosave_recovery;
         let doc = self.documents.get_mut(index).ok_or(AppError::InvalidDocument(index))?;
         doc.update_text(text, from_model);
-        if recovery {
+        if !doc.dirty {
+            let _ = session::clear_recovery_for(doc.id, doc.path.as_deref());
+        } else if recovery {
             let _ = session::write_recovery(doc);
         }
         Ok(())
@@ -313,7 +315,7 @@ impl AppModel {
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
         if written {
             self.graph.record_saved(&path, &doc.text);
-            let _ = session::clear_recovery(doc.id);
+            let _ = session::clear_recovery_for(doc.id, Some(&path));
         }
         Ok((path, written))
     }
@@ -334,11 +336,12 @@ impl AppModel {
         doc.save_as(path)?;
         doc.model_changes = Default::default();
         if let Some(old) = old.filter(|old| !same_path(old, path)) {
+            let _ = session::clear_recovery_for(doc.id, Some(&old));
             self.graph.remove_path(old);
         }
         self.settings.remember_file(path.to_owned());
         self.graph.record_saved(path, &doc.text);
-        let _ = session::clear_recovery(doc.id);
+        let _ = session::clear_recovery_for(doc.id, Some(path));
         let _ = self.persist_session();
         self.save_settings()
     }
@@ -353,13 +356,14 @@ impl AppModel {
         }
         let id = self.documents[index].id;
         let closed = self.documents.remove(index);
+        let closed_path = closed.path.clone();
         if closed.dirty {
             if let Some(path) = closed.path {
                 self.graph.remove_path(&path);
-                if path.is_file() { let _ = self.agent_open_code_file(&path); }
+                if path.is_file() { let _ = self.index_agent_file(&path); }
             }
         }
-        let _ = session::clear_recovery(id);
+        let _ = session::clear_recovery_for(id, closed_path.as_deref());
         if self.documents.is_empty() {
             let id = self.next_id();
             self.documents.push(EditorDocument::untitled(id));
@@ -555,11 +559,10 @@ impl AppModel {
         self.graph = graph;
     }
 
-    /// Parse locally on demand; the model receives an outline, never the entire source.
-    pub fn agent_open_code_file(&mut self, path: &Path) -> serde_json::Value {
+    fn index_agent_file(&mut self, path: &Path) -> Result<(), serde_json::Value> {
         if !CodeGraphService::supports_path(path) {
-            return json!({"ok": false, "status": "unsupported_language", "path": path,
-                "error": "CodeGraph supports C, C++, Rust, Pascal and Python source files. This file is not supported; use read_file with a line range for text/configuration files."});
+            return Err(json!({"ok": false, "status": "unsupported_language", "path": path,
+                "error": "CodeGraph supports C, C++, Rust, Pascal and Python source files. This file is not supported; use read_file with a line range for text/configuration files."}));
         }
         let text = if let Some(i) = self.open_index(path) {
             Ok(self.documents[i].text.clone())
@@ -570,27 +573,18 @@ impl AppModel {
                 } else { std::fs::read_to_string(path) }
             })
         };
-        let text = match text { Ok(text) => text, Err(e) => return json!({"ok": false, "error": e.to_string(), "path": path}) };
+        let text = text.map_err(|e| json!({"ok": false, "error": e.to_string(), "path": path}))?;
         if let Err(e) = self.graph.index_source_if_changed(path, &text) {
-            return json!({"ok": false, "status": "parse_failed", "error": e.to_string(), "path": path});
+            return Err(json!({"ok": false, "status": "parse_failed", "error": e.to_string(), "path": path}));
         }
-        let Some((module, tree)) = self.graph.indexed_tree(path) else {
-            return json!({"ok": false, "error": "File was not indexed.", "path": path});
-        };
-        fn collect(nodes: &[crate::codegraph_service::TreeSymbol], result: &mut Vec<serde_json::Value>) {
-            for node in nodes {
-                if result.len() >= 100 { break; }
-                result.push(json!({"id": node.id, "name": node.name, "kind": node.kind_label,
-                    "signature": node.signature.chars().take(240).collect::<String>(), "start_line": node.start_line}));
-                collect(&node.children, result);
-            }
+        Ok(())
+    }
+
+    pub fn agent_open_code_file(&mut self, path: &Path, lookup: CodeLookup) -> serde_json::Value {
+        match self.index_agent_file(path) {
+            Ok(()) => self.graph.agent_file(path, &lookup),
+            Err(error) => error,
         }
-        let mut symbols = Vec::new();
-        collect(&tree.symbols, &mut symbols);
-        json!({"ok": true, "status": "codegraph_outline", "path": path, "module": module, "symbols": symbols,
-            "symbols_truncated": symbols.len() >= 100,
-            "summary": format!("CodeGraph outline: {}", path.display()),
-            "hint": "Use codegraph_symbol_source with module and a symbol_id from the outline to fetch only the required code; use dependencies for relationships."})
     }
 
     /// Refresh requested modules so post-edit queries do not serve the request's old snapshot.
@@ -600,7 +594,7 @@ impl AppModel {
         if let Some(module) = args.get("module").and_then(serde_json::Value::as_str) { modules.push(module); }
         let graph = self.graph.snapshot();
         let paths: Vec<PathBuf> = modules.into_iter().filter_map(|module| graph.module_path(module).map(Path::to_path_buf)).collect();
-        for path in paths { let _ = self.agent_open_code_file(&path); }
+        for path in paths { let _ = self.index_agent_file(&path); }
         self.refresh_graph_buffers();
         let graph = self.graph.snapshot();
         if name == "codegraph_project_overview" {
@@ -614,7 +608,7 @@ impl AppModel {
         }
         if name == "codegraph_module_outline" {
             if let Some(path) = args["module"].as_str().and_then(|module| graph.module_path(module)).map(Path::to_path_buf) {
-                return self.agent_open_code_file(&path).to_string();
+                return self.agent_open_code_file(&path, CodeLookup::Outline).to_string();
             }
         }
         graph.tool_result(name, args)
@@ -656,7 +650,8 @@ impl AppModel {
             Some(self.settings.active_ai_api_key().to_owned()),
             self.settings.ai_temperature,
         )?;
-        client.qwen4_effort = self.settings.qwen4_effort;
+        let options = crate::settings::ThinkingOptions::detect(self.settings.active_model_key());
+        client.set_thinking(&options, &self.settings);
         client = client.with_compaction(crate::compaction::CompactionConfig {
             enabled: self.settings.auto_compact,
             every_k_tokens: self.settings.compact_every_k_tokens,
@@ -818,6 +813,7 @@ impl AppModel {
             active_file_text: active.map(|d| d.text.clone()),
             active_language: active.map(|d| d.language.clone()),
             selected_text,
+            chat_selections: Vec::new(),
             project_key: Some(settings.active_project_key()),
             report_dir: report_dir.or_else(|| cwd.as_deref().map(crate::reports::reports_dir)),
             settings,
@@ -905,6 +901,8 @@ impl AppModel {
         let id = self.active_document().unwrap().id;
         let doc = EditorDocument::open(id, &path)?;
         self.documents[self.active] = doc;
+        let _ = session::clear_recovery_for(id, Some(&path));
+        let _ = self.persist_session();
         Ok(())
     }
 
@@ -944,7 +942,14 @@ impl AppModel {
                             if let Some((_, _, body)) = session::read_recovery_by_id(rec_id) {
                                 if doc.text != body {
                                     doc.set_text(body);
+                                    if self.settings.autosave_recovery {
+                                        let _ = session::write_recovery(&doc);
+                                        session::flush_recovery();
+                                    }
                                 }
+                            }
+                            if rec_id != doc.id || !doc.dirty {
+                                let _ = session::clear_recovery(rec_id);
                             }
                         }
                         if tab.manual_language && !tab.language.is_empty() {
@@ -968,6 +973,13 @@ impl AppModel {
                             if tab.manual_language && !rec_lang.is_empty() {
                                 doc.set_manual_language(rec_lang);
                             }
+                            if self.settings.autosave_recovery && doc.dirty {
+                                let _ = session::write_recovery(&doc);
+                                session::flush_recovery();
+                            }
+                        }
+                        if rec_id != doc.id || !doc.dirty {
+                            let _ = session::clear_recovery(rec_id);
                         }
                     }
                     self.documents.push(doc);
@@ -1001,15 +1013,24 @@ impl AppModel {
     }
 
     fn restore_recovery(&mut self) -> Result<(), AppError> {
-        for (path, text) in session::scan_recovery()? {
-            if let Some(path) = path {
+        let mut migrated = false;
+        for entry in session::scan_recovery()? {
+            if let Some(path) = entry.path {
                 if let Some(index) = self
                     .documents
                     .iter()
                     .position(|d| d.path.as_deref().is_some_and(|p| same_path(p, &path)))
                 {
-                    if self.documents[index].text != text {
-                        self.documents[index].set_text(text);
+                    let doc_id = self.documents[index].id;
+                    if self.documents[index].text != entry.body {
+                        self.documents[index].set_text(entry.body);
+                        let _ = session::write_recovery(&self.documents[index]);
+                        session::flush_recovery();
+                        migrated = true;
+                    }
+                    if entry.id != Some(doc_id) || !self.documents[index].dirty {
+                        let _ = session::remove_recovery_file(&entry.file);
+                        migrated = true;
                     }
                     continue;
                 }
@@ -1019,15 +1040,53 @@ impl AppModel {
                 } else {
                     EditorDocument::untitled(id)
                 };
+                if doc.path.is_some() && doc.text == entry.body {
+                    // On-disk contents already match the snapshot; drop the stale recovery file.
+                    let _ = session::remove_recovery_file(&entry.file);
+                    migrated = true;
+                    continue;
+                }
                 doc.path = Some(path);
-                doc.set_text(text);
+                doc.set_text(entry.body);
+                if doc.dirty {
+                    let _ = session::write_recovery(&doc);
+                    session::flush_recovery();
+                }
+                if entry.id != Some(doc.id) || !doc.dirty {
+                    let _ = session::remove_recovery_file(&entry.file);
+                    migrated = true;
+                }
                 self.documents.push(doc);
-            } else if !self.documents.iter().any(|d| d.path.is_none() && d.text == text) {
+            } else if let Some(existing) = self
+                .documents
+                .iter()
+                .find(|d| d.path.is_none() && d.text == entry.body)
+            {
+                if entry.id != Some(existing.id) || !existing.dirty {
+                    let _ = session::remove_recovery_file(&entry.file);
+                    migrated = true;
+                }
+            } else {
                 let id = self.next_id();
                 let mut doc = EditorDocument::untitled(id);
-                doc.set_text(text);
+                if !entry.language.is_empty() && entry.language != "Plain Text" {
+                    doc.language = entry.language;
+                }
+                doc.set_text(entry.body);
+                if doc.dirty {
+                    let _ = session::write_recovery(&doc);
+                    session::flush_recovery();
+                }
+                if entry.id != Some(doc.id) || !doc.dirty {
+                    let _ = session::remove_recovery_file(&entry.file);
+                    migrated = true;
+                }
                 self.documents.push(doc);
             }
+        }
+        if migrated {
+            session::flush_recovery();
+            let _ = self.persist_session();
         }
         Ok(())
     }
@@ -1077,7 +1136,7 @@ mod tests {
         let mut m = model();
         m.open_document(&path).unwrap();
         m.sync_active_text("def get_wiki_pages():\n    return 'unsaved'\n".into()).unwrap();
-        let outline = m.agent_open_code_file(&dir.path().join("sub/../wiki.py"));
+        let outline = m.agent_open_code_file(&dir.path().join("sub/../wiki.py"), CodeLookup::Outline);
         assert_eq!(outline["symbols"][0]["name"], "get_wiki_pages");
         let args = json!({"module": outline["module"], "symbol_id": outline["symbols"][0]["id"]});
         assert!(m.agent_codegraph_query("codegraph_symbol_source", &args).contains("unsaved"));
@@ -1090,7 +1149,7 @@ mod tests {
         fs::write(&path, "pub fn needed() -> u32 { 7 }\npub fn unrelated() -> u32 { 91 }\n").unwrap();
         let mut m = model();
         assert!(m.graph_snapshot().is_empty());
-        let opened = m.agent_open_code_file(&path);
+        let opened = m.agent_open_code_file(&path, CodeLookup::Outline);
         assert_eq!(opened["ok"], true);
         assert_eq!(opened["status"], "codegraph_outline");
         assert!(opened["content"].is_null(), "opening a code file must not send its entire source");
@@ -1100,14 +1159,62 @@ mod tests {
         assert!(source.contains("{ 7 }"));
         assert!(!source.contains("{ 91 }"));
         fs::write(&path, "pub fn needed() -> u32 { 8 }\npub fn unrelated() -> u32 { 91 }\n").unwrap();
-        let refreshed = m.agent_open_code_file(&path);
+        let refreshed = m.agent_open_code_file(&path, CodeLookup::Outline);
         let symbol = refreshed["symbols"].as_array().unwrap().iter().find(|symbol| symbol["name"] == "needed").unwrap();
         let source = m.agent_codegraph_query("codegraph_symbol_source", &json!({"module":refreshed["module"],"symbol_id":symbol["id"]}));
         assert!(source.contains("{ 8 }"));
-        let unsupported = m.agent_open_code_file(&dir.path().join("report.html"));
+        let unsupported = m.agent_open_code_file(&dir.path().join("report.html"), CodeLookup::Outline);
         assert_eq!(unsupported["status"], "unsupported_language");
         let (ok, summary) = crate::agent::summarize_tool_outcome("codegraph_open_file", &unsupported.to_string(), 0);
         assert!(!ok && summary.unwrap().contains("not supported"));
+    }
+
+    #[test]
+    fn broad_code_reads_return_symbols_and_named_reads_fetch_only_the_definition() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("web_reader.py");
+        let mut app = model();
+        let mut source = "MAX_PAGE_SIZE = 100\n".to_owned();
+        for i in 0..100 {
+            source.push_str(&format!("item_{i} = {i}\n"));
+        }
+        source.push_str("def get_wiki_pages():\n    size = 25\n    return size\n\ndef other():\n    size = 3\n    return size\n");
+        fs::write(&path, source).unwrap();
+        let mut tools = crate::tools::ToolDirectories::new(Some(dir.path()), &[], &[]);
+        let mut call = |name, args| {
+            use crate::tools::{AppToolRequest::*, ToolOutput};
+            let out = tools.execute(name, &args, crate::settings::ToolExecutionMode::Automatic,
+                Some(dir.path()), &std::sync::atomic::AtomicBool::new(false), &mut |_| {}, &mut |_,_| true,
+                &mut |request| Ok(ToolOutput::text(match request {
+                    OpenCodeFile { path, lookup } => app.agent_open_code_file(&path, lookup),
+                    ReadOpenFile { .. } => json!({"open": false}),
+                    _ => panic!("unexpected request {request:?}"),
+                }.to_string())));
+            serde_json::from_str::<serde_json::Value>(&out.content).unwrap()
+        };
+        let lookup = |name: &str| json!({"path":"web_reader.py","name":name});
+        let hit = call("codegraph_get_symbol", lookup("get_wiki_pages"));
+        let code = hit["content"].as_str().unwrap();
+        assert!(code.contains("size = 25") && !code.contains("other") && !code.contains("item_99"));
+        assert!(call("codegraph_get_symbol", lookup("MAX_PAGE_SIZE"))["content"].as_str().unwrap().contains("= 100"));
+        let duplicates = call("codegraph_get_symbol", lookup("size"));
+        assert_eq!(duplicates["symbols"].as_array().unwrap().len(), 2);
+        assert!(duplicates.get("content").is_none());
+        assert_eq!(call("codegraph_get_symbol", lookup("unknown"))["ok"], false);
+
+        let mut range = json!({"path":"web_reader.py","start_line":1,"end_line":140});
+        let wide = call("read_file", range.clone());
+        assert_eq!(wide["status"], "codegraph_outline");
+        assert_eq!(wide["symbols_truncated"], true);
+        assert!(wide["hint"].as_str().unwrap().contains("codegraph_get_symbol"));
+        assert!(wide.get("content").is_none());
+        let late = call("read_file", json!({"path":"web_reader.py","start_line":102,"end_line":201}));
+        assert_eq!(late["symbols"][0]["name"], "get_wiki_pages");
+        assert!(late["symbols"][0].get("signature").is_none());
+        range["raw"] = json!(true);
+        assert!(call("read_file", range)["content"].as_str().unwrap().contains("def other"));
+        let snippet = call("read_file", json!({"path":"web_reader.py","start_line":1,"end_line":2}));
+        assert_eq!(snippet["end_line"], 2);
     }
 
     #[test]
@@ -1125,7 +1232,7 @@ mod tests {
                 &mut |request| Ok(ToolOutput::text(match request {
                     AuthorizePath { .. } => json!({"allowed":true}),
                     StageFile { path, content, save } => app.apply_ai_edit(&path, content, save)?,
-                    OpenCodeFile { path } => app.agent_open_code_file(&path),
+                    OpenCodeFile { path, lookup } => app.agent_open_code_file(&path, lookup),
                     PrepareBuild { save, .. } => {assert!(!save); json!({"error":"test stop"})}
                     _ => panic!("unexpected request {request:?}"),
                 }.to_string())));
@@ -1134,6 +1241,8 @@ mod tests {
         let code = "pub fn value() -> i32 { 73 }\n";
         let write = call("write_file",json!({"path":file,"content":code}));
         assert_eq!(write["unsaved"],true);
+        let hit = call("codegraph_get_symbol",json!({"path":"new/module.rs","name":"value"}));
+        assert!(hit["content"].as_str().unwrap().contains("{ 73 }"));
         let outline = call("read_file",json!({"path":file}));
         assert_eq!(outline["status"],"codegraph_outline");
         assert!(outline.get("content").is_none());
@@ -1297,7 +1406,7 @@ mod tests {
         assert_eq!(doc.line_ending, crate::document::LineEnding::CrLf);
         assert!(!doc.dirty && !doc.changed_externally());
         assert_eq!(app.current_file_text(&launch).unwrap(), "# New header\ndef updated(): pass\n");
-        assert_eq!(app.agent_open_code_file(&launch)["symbols"][0]["name"], "updated");
+        assert_eq!(app.agent_open_code_file(&launch, CodeLookup::Outline)["symbols"][0]["name"], "updated");
         assert!(app.refresh_clean_document(0).unwrap().is_none());
 
         assert!(app.refresh_clean_document(1).unwrap().is_none());
@@ -1441,5 +1550,37 @@ mod tests {
         assert_eq!(fs::read_to_string(&first).unwrap(), "written");
         m.save_document_as(2, &dir.path().join("new.txt")).unwrap();
         assert!(!m.documents()[2].dirty);
+    }
+
+    #[test]
+    fn discarded_recovered_file_does_not_return_on_next_launch() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("zombie.py");
+        fs::write(&file, "clean on disk\n").unwrap();
+
+        // Simulate a leftover recovery snapshot from a prior session with an old tab ID.
+        let mut stale = EditorDocument::open(777, &file).unwrap();
+        stale.set_text("discarded edits\n".into());
+        session::write_recovery(&stale).unwrap();
+        session::flush_recovery();
+
+        // First relaunch restores the snapshot and migrates it off the old ID (777).
+        let mut first = model();
+        first.settings.autosave_recovery = true;
+        first.restore_recovery().unwrap();
+        assert!(session::read_recovery_by_id(777).is_none());
+        let idx = first.open_index(&file).expect("recovered file should open");
+        assert!(first.documents()[idx].dirty);
+        assert_eq!(first.documents()[idx].text, "discarded edits\n");
+
+        // User discards changes by closing the tab and exits.
+        first.close_document_at(idx).unwrap();
+        first.flush_on_exit();
+
+        // Next launch must NOT bring the discarded file or edits back.
+        let mut second = model();
+        second.settings.autosave_recovery = true;
+        second.restore_recovery().unwrap();
+        assert!(second.open_index(&file).is_none());
     }
 }

@@ -2,8 +2,9 @@ use super::*;
 use crate::model_changes::ModelChanges;
 use std::cell::RefCell;
 use tk::{
-    color::{GdkRgba, RgbProfile},
-    text_view::{TextViewClass, TextViewError, TextViewLayer, TextViewStyledLayout},
+    ErrorDomain, ErrorKind, ToolkitError,
+    color::{GdkRgba, ProfiledColor, RgbProfile},
+    text_view::{TextViewClass, TextViewLayer, TextViewStyledLayout},
     vector_path::{PathCommand, PathFillRule, PathPoint, PathSnapshot},
     vector_render::VectorFill,
 };
@@ -26,7 +27,7 @@ fn band(left: f64, top: f64, right: f64, bottom: f64, color: GdkRgba) -> Result<
     ])?;
     Ok(VectorFill {
         path: Arc::new(path.flatten(Default::default())?),
-        color: color.to_profiled(RgbProfile::Srgb)?,
+        color: ProfiledColor::new([color.red, color.green, color.blue], color.alpha, RgbProfile::Srgb)?,
         rule: PathFillRule::NonZero,
     })
 }
@@ -46,7 +47,7 @@ impl TextViewClass for Tints {
         layer: TextViewLayer,
         layout: &TextViewStyledLayout,
         fills: &mut Vec<VectorFill>,
-    ) -> std::result::Result<(), TextViewError> {
+    ) -> std::result::Result<(), ToolkitError> {
         if layer != TextViewLayer::BelowText {
             return Ok(());
         }
@@ -58,7 +59,7 @@ impl TextViewClass for Tints {
         {
             horizontal
                 .set_upper(layout.width + 1.0)
-                .map_err(|e| TextViewError::Source(e.to_string()))?;
+                .map_err(|e| ToolkitError::from_display(ErrorDomain::Text, ErrorKind::Render, e))?;
         }
         let marks = self.changes.borrow();
         if marks.is_empty() {
@@ -75,8 +76,8 @@ impl TextViewClass for Tints {
             let bottom = (line.y + line.height).round();
             let mut paint = |y, end, color| {
                 fills.push(band(left, y, right, end, color)
-                    .map_err(|e| TextViewError::Source(e.to_string()))?);
-                Ok::<_, TextViewError>(())
+                    .map_err(|e| ToolkitError::from_display(ErrorDomain::Text, ErrorKind::Render, e))?);
+                Ok::<_, ToolkitError>(())
             };
             if added {
                 let alpha = if self.preview { 0.18 } else { 0.09 };

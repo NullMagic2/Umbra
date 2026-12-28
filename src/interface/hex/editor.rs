@@ -18,7 +18,7 @@ pub(super) fn changed_text<'a>(old: &str, text: &'a str) -> (std::ops::Range<usi
 }
 
 // Keep marks, tags and the current viewport outside the changed range.
-pub(super) fn update_buffer(buf: &tk::text_buffer::TextBuffer, text: &str) -> Result {
+pub(super) fn update_buffer(buf: &tk::TextBuffer, text: &str) -> Result {
     let image = buf.snapshot();
     let (range, replacement) = changed_text(image.text(), text);
     if !range.is_empty() || !replacement.is_empty() {
@@ -43,7 +43,7 @@ pub(super) fn indent_backspace(view: &TextView, mode: &crate::settings::IndentMo
     }
     let image = buf.snapshot();
     let prev = image.iter_at_offset(sel.start.offset() as i64 - 1)?;
-    if image.character(prev)? != Some(' ') {
+    if image.text_between(prev, sel.start)? != " " {
         return Ok(false);
     }
     let first = image.iter_at_line(sel.start.get_line(&image)?);
@@ -111,6 +111,35 @@ impl From<&EditorDocument> for Snapshot {
     }
 }
 
+// Cache the label's inputs only. Send reads the live editor range.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct ChatSelection {
+    document: u64,
+    revision: u64,
+    range: tk::TextSelection,
+}
+
+impl ChatSelection {
+    pub(super) fn location(&self, page: &Page, file: &str) -> Result<String> {
+        let image = page.editor.get_buffer().snapshot();
+        let first = image.iter_at_offset(self.range.start as i64)?.get_line(&image)? + 1;
+        // An end at column zero belongs to the preceding selected line.
+        let last = image.iter_at_offset(self.range.end as i64 - 1)?.get_line(&image)? + 1;
+        Ok(if first == last {
+            format!("{file}:{first}")
+        } else {
+            format!("{file}:{first}-{last}")
+        })
+    }
+
+    pub(super) fn text(&self, page: &Page) -> Result<String> {
+        let buf = page.editor.get_buffer();
+        let start = buf.iter_at_offset(self.range.start as i64)?;
+        let end = buf.iter_at_offset(self.range.end as i64)?;
+        Ok(buf.get_text(start, end, true)?)
+    }
+}
+
 pub(super) struct Page {
     id: u64,
     pub editor: TextView,
@@ -147,7 +176,7 @@ impl Page {
         let doc_lang = doc.language.clone();
         let theme = SyntaxEngine::theme_for(settings, &doc_lang);
 
-        let buf = tk::text_buffer::TextBuffer::new();
+        let buf = tk::TextBuffer::new();
         buf.set_text(&doc.text)?;
         Ui::apply_syntax_tags(&buf, &doc.text, &doc_lang, &theme)?;
         buf.place_cursor(buf.iter_at_line(0))?;
@@ -159,17 +188,19 @@ impl Page {
         let changed = self.changed.clone();
         let tx = tx.clone();
         buf.connect_committed(move |c| {
-            use tk::text_buffer::TextBufferChangeKind;
-            match c.kind {
-                TextBufferChangeKind::TextEdited { .. } if c.before.text() != c.after.text() => {
-                    changed.set(true);
-                    revision.set(revision.get() + 1);
-                    due.set(Some(std::time::Instant::now() + Duration::from_millis(120)));
-                    tx.wake();
-                }
+            if c.before.text_generation() != c.after.text_generation()
+                && c.before.text() != c.after.text()
+            {
+                changed.set(true);
+                revision.set(revision.get() + 1);
+                due.set(Some(std::time::Instant::now() + Duration::from_millis(120)));
+                tx.wake();
+            } else if c.before.cursor_position() != c.after.cursor_position()
+                || c.before.iter_at_mark(c.before.selection_bound_mark()).ok().map(|i| i.offset())
+                    != c.after.iter_at_mark(c.after.selection_bound_mark()).ok().map(|i| i.offset())
+            {
                 // Coalesce the position label with the pending selection redraw.
-                TextBufferChangeKind::SelectionChanged => tx.wake(),
-                _ => {}
+                tx.wake();
             }
         });
         self.editor.set_buffer(Some(buf))?;
@@ -195,7 +226,7 @@ impl Page {
                 .set((width as i32 + 1) * (settings.editor_font_size as i32 + 5) * 2 / 3 + 3);
             self.gutter
                 .widget()
-                .set_size_request(self.gutter_width.get() * self.editor.get_zoom() / 100, -1)?;
+                .set_size_request(self.gutter_width.get() * self.editor.get_zoom() / 100, -1);
             let mut numbers = String::with_capacity(count * (width + 1));
             for i in 1..=count {
                 if i > 1 {
@@ -218,11 +249,11 @@ impl Page {
 
         let tints = Rc::new(changes::Tints::default());
         let editor = configure_view(tints.clone(), clipboard, true, true)?;
-        editor.set_left_margin(10)?;
+        editor.set_left_margin(10);
         let gutter = text_view(clipboard, true, false)?;
         // Keep the first line and its number aligned below the tab strip.
         for view in [&editor, &gutter] {
-            view.set_top_margin(8)?;
+            view.set_top_margin(8);
         }
         gutter.widget().set_name(Some("gutter"))?;
         gutter.set_cursor_visible(false)?;
@@ -254,7 +285,7 @@ impl Page {
             let _ = vertical.set_value(vertical.get_value() + d.y * 54.);
         });
         menu::text_menu(runtime, &editor, Some(document_history(tx)), None)?;
-        let selection = interaction::selection(&editor, None)?;
+        let selection = interaction::independent_selection(&editor, None)?;
         let header = row();
         header
             .widget()
@@ -263,9 +294,9 @@ impl Page {
                 right: 5,
                 top: 3,
                 bottom: 3,
-            })?;
+            });
         let title = label(&header, "", false)?;
-        title.widget().set_size_request(-1, 28)?;
+        title.widget().set_size_request(-1, 28);
         let close = action(&header, "×", tx, move |ui| {
             if let Some(index) = ui.model.documents().iter().position(|doc| doc.id == id) {
                 ui.activate(index)?;
@@ -432,7 +463,7 @@ impl Ui {
             return Ok(());
         };
         if !doc.dirty {
-            let _ = crate::session::clear_recovery(doc.id);
+            let _ = crate::session::clear_recovery_for(doc.id, doc.path.as_deref());
         } else if recovery {
             let _ = crate::session::write_recovery(doc);
         }
@@ -511,14 +542,26 @@ impl Ui {
         self.indent.replace(mode);
     }
 
+    pub(super) fn update_chat_selection(&mut self) -> Result {
+        let document = self.page.id;
+        let revision = self.page.syntax_revision.get();
+        let range = self.page.editor.get_buffer().selection_bounds();
+        let next = (!range.is_empty()).then_some(ChatSelection { document, revision, range });
+        if self.chat_selection != next {
+            self.chat_selection = next;
+            self.update_attachment_status()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn update_position(&mut self) -> Result {
+        self.update_chat_selection()?;
         use crate::settings::IndentMode;
         let image = self.page.editor.get_buffer().snapshot();
         let cursor = image.iter_at_mark(image.insert_mark())?;
-        let pos = (
-            cursor.get_line(&image)? + 1,
-            cursor.get_line_offset(&image)? + 1,
-        );
+        let line = cursor.get_line(&image)?;
+        let col = cursor.offset().saturating_sub(image.iter_at_line(line).offset());
+        let pos = (line + 1, col + 1);
         if self.caret == Some(pos) {
             return Ok(());
         }
@@ -755,6 +798,11 @@ impl Ui {
         let Some(page) = self.pages.get(index).filter(|page| page.id == doc.id) else {
             return Ok(());
         };
+        let path = doc.path.as_deref().and_then(Path::to_str);
+        let title = page.title.widget();
+        if title.get_tooltip_text().as_deref() != path {
+            title.set_tooltip_text(path)?;
+        }
         let name = tab_caption(doc);
         if page.title.text() != name {
             page.title.set_text(&name)?;
@@ -774,7 +822,8 @@ impl Ui {
         let docs = self.model.documents();
         self.languages.select(&docs[active].language)?;
         for i in (0..self.pages.len()).rev() {
-            if !docs.iter().any(|doc| doc.id == self.pages[i].id) {
+            let id = self.pages[i].id;
+            if docs.get(i).is_none_or(|doc| doc.id != id) && !docs.iter().any(|doc| doc.id == id) {
                 self.tabs
                     .remove_page(self.tabs.nth_page(i as i32).unwrap().id)?;
                 self.pages.remove(i);
@@ -801,9 +850,6 @@ impl Ui {
                 self.pages.insert(i, page);
             }
             self.refresh_caption(i)?;
-            self.pages[i].title
-                .widget()
-                .set_tooltip_text(doc.path.as_ref().and_then(|p| p.to_str()))?;
         }
         if self.page.id != docs[active].id {
             self.page.toolbar.borrow().hide()?;
@@ -888,7 +934,7 @@ impl Ui {
     }
 
     fn apply_syntax_tags(
-        buf: &tk::text_buffer::TextBuffer,
+        buf: &tk::TextBuffer,
         text: &str,
         language: &str,
         theme: &crate::syntax::Theme,
@@ -898,12 +944,10 @@ impl Ui {
     }
 
     fn apply_spans(
-        buf: &tk::text_buffer::TextBuffer,
+        buf: &tk::TextBuffer,
         spans: Vec<crate::syntax::StyleSpan>,
         theme: &crate::syntax::Theme,
     ) -> Result {
-        // The editor buffer owns only syntax tags. Reuse the existing tags
-        // and change only ranges that differ after the buffer moved them.
         let image = buf.snapshot();
         let mut tags = HashMap::new();
         let mut ranges = Vec::with_capacity(spans.len());
@@ -921,9 +965,13 @@ impl Ui {
                         };
                         let tag = buf.create_tag(
                             Some(&name),
-                            tk::text_tag::TextTagProperties {
+                            tk::TextTagProperties {
                                 font_weight: style.bold.then_some(700),
-                                foreground: Some(color.to_profiled(tk::color::RgbProfile::Srgb)?),
+                                foreground: Some(tk::color::ProfiledColor::new(
+                                    [color.red, color.green, color.blue],
+                                    color.alpha,
+                                    tk::color::RgbProfile::Srgb,
+                                )?),
                                 ..Default::default()
                             },
                         )?;
@@ -931,45 +979,15 @@ impl Ui {
                     }
                 }
             };
-            ranges.push((
-                handle,
-                image.iter_at_byte(span.start)?.offset(),
-                image.iter_at_byte(span.end)?.offset(),
-            ));
+            ranges.push(tk::TextTagRange {
+                tag: handle,
+                range: tk::TextSelection {
+                    start: image.iter_at_byte(span.start)?.offset(),
+                    end: image.iter_at_byte(span.end)?.offset(),
+                },
+            });
         }
-        Self::sync_tags(buf, ranges)
-    }
-
-    pub(super) fn sync_tags(
-        buf: &tk::text_buffer::TextBuffer,
-        mut ranges: Vec<(tk::text_tag::TextTagHandle, usize, usize)>,
-    ) -> Result {
-        ranges.sort_unstable();
-        let image = buf.snapshot();
-        let current = image.tag_intervals();
-        let key = |r: &tk::text_buffer::TextTagRange| (r.tag, r.range.start, r.range.end);
-        for r in current {
-            let (tag, start, end) = key(r);
-            if ranges.binary_search(&(tag, start, end)).is_err() {
-                buf.remove_tag_default(
-                    tag,
-                    buf.iter_at_offset(start as i64)?,
-                    buf.iter_at_offset(end as i64)?,
-                )?;
-            }
-        }
-        for (tag, start, end) in ranges {
-            if current
-                .binary_search_by_key(&(tag, start, end), key)
-                .is_err()
-            {
-                buf.apply_tag_default(
-                    tag,
-                    buf.iter_at_offset(start as i64)?,
-                    buf.iter_at_offset(end as i64)?,
-                )?;
-            }
-        }
+        buf.set_tag_ranges(ranges)?;
         Ok(())
     }
     pub(super) fn load_tab(&mut self) -> Result {
@@ -986,11 +1004,11 @@ impl Ui {
             page.populate(doc, &self.model.settings, &self.tx)?;
         }
         let previous = self.language.replace(doc.language.clone());
-        if !previous.is_empty() && previous != doc.language {
-            let theme = SyntaxEngine::theme_for(&self.model.settings, &doc.language);
-            apply_style(&self.styles, &self.model.settings, &theme);
-        }
+        let language_changed = !previous.is_empty() && previous != doc.language;
         self.refresh_tabs()?;
+        if language_changed {
+            apply_style(&self.styles, &self.model.settings, &self.page.theme.borrow());
+        }
         self.refresh_changes()?;
         self.page
             .gutter
@@ -1034,7 +1052,7 @@ mod tests {
 
     #[test]
     fn buffer_edits_preserve_unchanged_unicode_and_skip_identical_text() -> Result {
-        let buf = tk::text_buffer::TextBuffer::new();
+        let buf = tk::TextBuffer::new();
         for (before, after, replacement) in [
             ("αé尾", "αè尾", "è"),
             ("a😀b", "a🠀b", "🠀"),
@@ -1159,7 +1177,7 @@ mod tests {
 
     #[test]
     fn python_comment_retyped_at_offset_zero_recovers_its_color() -> Result {
-        let buf = tk::text_buffer::TextBuffer::new();
+        let buf = tk::TextBuffer::new();
         let theme = Default::default();
         let code = "# Web reader λ\n# Second comment\n";
         buf.set_text(code)?;
@@ -1183,7 +1201,7 @@ mod tests {
         let mut code = "let x = 42; // café λ\n".repeat(500);
         let offset = code.chars().count();
         code.push_str("let folder_chip = Button::new_with_label(\"Archbuilder ▾\");");
-        let buf = tk::text_buffer::TextBuffer::new();
+        let buf = tk::TextBuffer::new();
         buf.set_text(&code)?;
         Ui::apply_syntax_tags(&buf, &code, "Rust", &Default::default())?;
         let image = buf.snapshot();

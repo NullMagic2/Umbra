@@ -9,7 +9,7 @@ Umbra gives the model structure first and text second. Instead of sending whole 
 3. The system prompt lists the indexed modules. The user turn carries the working folder, open files, the active file's outline and the current selection.
 4. Everything else is fetched through tools.
 
-The intended flow is overview or search, then a symbol, then its source or its relationships.
+For a known definition, call `codegraph_get_symbol` with the project-relative path and exact name. Otherwise use the outline or search to identify the symbol, then fetch its source or relationships.
 
 ## CodeGraph tools
 
@@ -17,6 +17,7 @@ These are always available, even with other tools switched off.
 
 | Tool | Returns |
 |---|---|
+| `codegraph_get_symbol` | One definition by file path and name, or matching IDs and locations for ambiguous names. |
 | `codegraph_open_file` | Indexes one file on demand and returns its outline with symbol IDs. |
 | `codegraph_project_overview` | Indexed modules, 50 per page. |
 | `codegraph_module_outline` | The symbol tree of one module. |
@@ -47,7 +48,7 @@ Independent tools include `update_progress` (milestone status), `validate_tool` 
 
 ## Rules the tools follow
 
-- **Reading.** Without a line range, `read_file` returns a CodeGraph outline when supported symbols are available. Use `codegraph_symbol_source` for one function or `start_line` and `end_line` for specific lines. Unsupported and symbol-free files fall back to bounded text.
+- **Reading.** For indexed source, `read_file` returns an outline by default. Ranges of up to 60 lines return text. Wider or open-ended ranges return matching symbol names and line numbers when available. For exact text across multiple definitions, set `raw: true` with explicit line bounds. The configured read limit still applies. Unsupported and symbol-free files fall back to bounded text.
 - **Editing.** `edit_module` changes a line range and `write_file` replaces a document. Both update the editor and index. Check `saved` and `unsaved` before relying on the disk version. The saving preference applies to every model. Manual saving is the default. Ask before saving lets the user decide on each edit.
 - **Builds.** When saving is manual or requires a prompt, builds leave pending tabs alone. Commands and build tools see only the disk version.
 - **Commands.** `run_command` runs in the open project by default. Other folders are chosen by an ID returned from `list_directory` or `request_directory_access`.

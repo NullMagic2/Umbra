@@ -1,6 +1,23 @@
 use super::*;
 use crate::interface::reference::{CodeTarget, resolve_code_reference};
-use tk::gesture::GestureDrag;
+use tk::gesture::{DEFAULT_GESTURE_DISTANCE, GestureDrag};
+
+pub(super) fn is_drag(dx: f64, dy: f64) -> bool {
+    dx.abs().max(dy.abs()) >= DEFAULT_GESTURE_DISTANCE
+}
+
+// HexTk clears the previous text field on primary press. Move focus during
+// capture, before the native press handler, without consuming the click.
+pub(super) fn independent_selection(view: &TextView, chat: Option<&Sender>) -> Result<GestureDrag> {
+    let drag = selection(view, chat)?;
+    let weak = view.downgrade();
+    drag.connect_drag_begin(move |_| {
+        if let Some(view) = weak.upgrade() {
+            let _ = view.widget().grab_focus();
+        }
+    });
+    Ok(drag)
+}
 
 pub(super) fn selection(view: &TextView, chat: Option<&Sender>) -> Result<GestureDrag> {
     let drag = GestureDrag::new(&view.widget())?;
@@ -26,7 +43,7 @@ pub(super) fn selection(view: &TextView, chat: Option<&Sender>) -> Result<Gestur
     let origin = start.clone();
     let weak = view.downgrade();
     drag.connect_drag_update(move |delta| {
-        if delta.x.abs().max(delta.y.abs()) < 3. {
+        if !is_drag(delta.x, delta.y) {
             return;
         }
         let Some((x, y, offset, _)) = origin.get() else {
@@ -57,7 +74,7 @@ pub(super) fn selection(view: &TextView, chat: Option<&Sender>) -> Result<Gestur
     if let Some(tx) = chat {
         let sender = tx.clone();
         drag.connect_drag_end(move |d| {
-            if d.x.abs().max(d.y.abs()) < 3. {
+            if !is_drag(d.x, d.y) {
                 if let Some((_, _, offset, true)) = start.take() {
                     let _ = sender.send(Box::new(move |ui| ui.transcript_click(offset)));
                 }

@@ -60,17 +60,17 @@ fn language_picker(
     label(&body, "▾", false)?;
     body.widget().show()?;
     button.set_child(Some(&OwnedWidget::new(body)))?;
-    button.widget().set_size_request(210, 34)?;
+    button.widget().set_size_request(210, 34);
     add(&field(root, "Language")?, button.clone(), false)?;
 
     let list = tk::list_box::ListBox::new();
     let mut marks = Vec::new();
     for language in languages {
         let line = row();
-        line.widget().set_size_request(-1, 30)?;
-        line.widget().set_margin_left(10)?;
+        line.widget().set_size_request(-1, 30);
+        line.widget().set_margin_left(10);
         let mark = label(&line, if language == current { "✓" } else { "" }, false)?;
-        mark.widget().set_size_request(16, -1)?;
+        mark.widget().set_size_request(16, -1);
         marks.push(mark);
         label(&line, language, true)?;
         let item = list.insert(OwnedWidget::new(line), -1)?;
@@ -87,7 +87,7 @@ fn language_picker(
     list.widget().show_all()?;
     let viewport = scrolled(list.clone())?;
     list.set_adjustment(Some(viewport.vadjustment()));
-    viewport.widget().set_size_request(210, 7 * 30)?;
+    viewport.widget().set_size_request(210, 7 * 30);
     viewport.widget().show()?;
     let popup = tk::popover::Popover::new(None)?;
     popup.set_transitions_enabled(false)?;
@@ -136,7 +136,7 @@ impl Ui {
             true,
         )?
         .widget()
-        .set_margin_left(6)?;
+        .set_margin_left(6);
         let row = field(root, "Build folder")?;
         let entry = self.entry(&row, &saved.directory)?;
         let auto = if let Some(dir) = cargo::script_directory(&target.root) {
@@ -197,7 +197,7 @@ impl Ui {
         };
         let directory = label(&root, &path, false)?;
         directory.set_ellipsize(tk::TextEllipsizeMode::Middle)?;
-        directory.set_width_chars(1)?;
+        directory.set_width_chars(1);
         directory.widget().set_tooltip_text(Some(&path))?;
         let rust = column();
         add(&root, rust.clone(), false)?;
@@ -434,7 +434,7 @@ impl Ui {
         let (dialog, root) = self.dialog("Cargo Targets and Profiles", 780, 510)?;
         let path = label(&root, &target.root.display().to_string(), false)?;
         path.set_ellipsize(tk::TextEllipsizeMode::Middle)?;
-        path.set_width_chars(1)?;
+        path.set_width_chars(1);
         let fields = self.cargo_fields(&dialog, &root, &target, &saved, metadata.as_ref().ok())?;
         label(&root, "Build targets", false)?
             .widget()
@@ -449,7 +449,7 @@ impl Ui {
             Err(e) => {
                 let warning = label(&root, &e, false)?;
                 warning.set_ellipsize(tk::TextEllipsizeMode::End)?;
-                warning.set_width_chars(1)?;
+                warning.set_width_chars(1);
                 warning.widget().set_tooltip_text(Some(&e))?;
                 Vec::new()
             }
@@ -691,9 +691,9 @@ impl Ui {
         let status = label(&root, &task.title, false)?;
         status.widget().set_name(Some("heading"))?;
         status.set_ellipsize(tk::TextEllipsizeMode::End)?;
-        status.set_width_chars(1)?;
+        status.set_width_chars(1);
         output.set_wrap_mode(tk::text_attributes::TextAttributeWrap::WordCharacter)?;
-        output.set_top_margin(6)?;
+        output.set_top_margin(6);
         output.set_cursor_visible(false)?;
         output.get_buffer().set_text(&task.text)?;
         add(&root, scrolled(output.clone())?, true)?;

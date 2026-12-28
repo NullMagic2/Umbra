@@ -1,7 +1,6 @@
 //! Local undo for plain text controls. Source tabs keep their document history.
 use super::*;
 use std::cell::RefCell;
-use tk::text_buffer::{TextBufferChangeKind, TextBufferSnapshot};
 
 pub(super) type Action = Rc<dyn Fn(bool) -> Result>;
 
@@ -12,20 +11,11 @@ struct State {
 }
 
 impl State {
-    fn view(snapshot: &TextBufferSnapshot) -> Self {
-        let offset = |mark| snapshot.iter_at_mark(mark).unwrap().offset();
+    fn new(text: &str, cursor: usize, anchor: usize) -> Self {
         Self {
-            text: snapshot.text().to_owned(),
-            cursor: offset(snapshot.insert_mark()),
-            anchor: offset(snapshot.selection_bound_mark()),
-        }
-    }
-
-    fn entry(snapshot: tk::editable::EditableSnapshot) -> Self {
-        Self {
-            text: snapshot.text,
-            cursor: snapshot.cursor,
-            anchor: snapshot.selection_anchor,
+            text: text.to_owned(),
+            cursor,
+            anchor,
         }
     }
 }
@@ -85,7 +75,8 @@ impl History {
 }
 
 pub(super) fn shortcut(keyval: u32, state: u32) -> Option<bool> {
-    use tk::accelerator::{ACCEL_CONTROL, ACCEL_LOCK, ACCEL_MOD2, ACCEL_SHIFT};
+    use tk::accelerator::{ACCEL_CONTROL, ACCEL_LOCK, ACCEL_SHIFT};
+    const ACCEL_MOD2: u32 = 1 << 4;
     let mods = state & !(ACCEL_LOCK | ACCEL_MOD2);
     if mods & !ACCEL_SHIFT != ACCEL_CONTROL {
         return None;
@@ -117,7 +108,7 @@ pub(super) fn view(view: &TextView, fallback: Option<Action>) -> Result<Action> 
     let edits = history.clone();
     let last = Cell::new(None);
     view.get_buffer().connect_changed(move |change| {
-        if !matches!(change.kind, TextBufferChangeKind::TextEdited { .. }) {
+        if change.before.text_generation() == change.after.text_generation() {
             return;
         }
         let mut h = edits.borrow_mut();
@@ -131,7 +122,10 @@ pub(super) fn view(view: &TextView, fallback: Option<Action>) -> Result<Action> 
             return;
         };
         if last.replace(Some(id)) != Some(id) {
-            h.record(State::view(&change.before));
+            let b = &change.before;
+            let cursor = b.iter_at_mark(b.insert_mark()).unwrap().offset();
+            let anchor = b.iter_at_mark(b.selection_bound_mark()).unwrap().offset();
+            h.record(State::new(b.text(), cursor, anchor));
         }
     });
     let weak = view.downgrade();
@@ -154,7 +148,12 @@ pub(super) fn view(view: &TextView, fallback: Option<Action>) -> Result<Action> 
             History::step(
                 &history,
                 redo,
-                || State::view(&buf.snapshot()),
+                || {
+                    let s = buf.snapshot();
+                    let cursor = s.iter_at_mark(s.insert_mark()).unwrap().offset();
+                    let anchor = s.iter_at_mark(s.selection_bound_mark()).unwrap().offset();
+                    State::new(s.text(), cursor, anchor)
+                },
                 |s| {
                     update_buffer(&buf, &s.text)?;
                     let cursor = buf.iter_at_offset(s.cursor as i64)?;
@@ -169,21 +168,21 @@ pub(super) fn view(view: &TextView, fallback: Option<Action>) -> Result<Action> 
 
 pub(super) fn entry(entry: &Entry) -> Result<Action> {
     let history = Rc::new(RefCell::new(History::default()));
-    // An entry can emit both delete and insert for one replacement. HexTk
-    // emits text_changed once at the end of that group.
-    let pending = Rc::new(RefCell::new(None));
-    let first = pending.clone();
-    entry.editable().connect_change(move |change| {
-        if change.before.text != change.after.text {
-            first
-                .borrow_mut()
-                .get_or_insert_with(|| State::entry(change.before.clone()));
-        }
-    });
+    let init = entry.editable().snapshot();
+    let previous = Rc::new(RefCell::new(State::new(
+        &init.text,
+        init.cursor,
+        init.selection_anchor,
+    )));
     let edits = history.clone();
     let weak = entry.downgrade();
+    let prev_ref = previous.clone();
     entry.editable().connect_text_changed(move |after| {
-        let Some(before) = pending.take() else { return };
+        let before = prev_ref.replace(State::new(
+            &after.text,
+            after.cursor,
+            after.selection_anchor,
+        ));
         let mut h = edits.borrow_mut();
         if h.restoring {
             return;
@@ -207,7 +206,10 @@ pub(super) fn entry(entry: &Entry) -> Result<Action> {
             History::step(
                 &history,
                 redo,
-                || State::entry(entry.editable().snapshot()),
+                || {
+                    let snap = entry.editable().snapshot();
+                    State::new(&snap.text, snap.cursor, snap.selection_anchor)
+                },
                 |s| {
                     let old = entry.get_text()?;
                     let (range, replacement) = editor::changed_text(&old, &s.text);

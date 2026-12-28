@@ -117,6 +117,10 @@ enum RecoveryCmd {
     Clear {
         dir: PathBuf,
         id: u64,
+        path: Option<PathBuf>,
+    },
+    RemoveFile {
+        path: PathBuf,
     },
     Flush(Sender<()>),
 }
@@ -149,8 +153,28 @@ fn recovery_sender() -> &'static Sender<RecoveryCmd> {
                         RecoveryCmd::Write { dir, id, path, language, text } => {
                             pending.insert((dir, id), Some((path, language, text)));
                         }
-                        RecoveryCmd::Clear { dir, id } => {
-                            pending.insert((dir, id), None);
+                        RecoveryCmd::Clear { dir, id, path } => {
+                            pending.remove(&(dir.clone(), id));
+                            if let Some(target) = &path {
+                                pending.retain(|(d, _), action| {
+                                    if d != &dir {
+                                        return true;
+                                    }
+                                    !matches!(
+                                        action,
+                                        Some((Some(p), _, _)) if same_recovery_path(p, target)
+                                    )
+                                });
+                            }
+                            let _ = clear_recovery_sync(&dir, id);
+                            if let Some(target) = &path {
+                                let _ = clear_recovery_by_path_sync(&dir, target);
+                            }
+                        }
+                        RecoveryCmd::RemoveFile { path } => {
+                            if path.exists() {
+                                let _ = fs::remove_file(&path);
+                            }
                         }
                         RecoveryCmd::Flush(ack) => {
                             flush_pending(&mut pending);
@@ -164,6 +188,16 @@ fn recovery_sender() -> &'static Sender<RecoveryCmd> {
         });
         tx
     })
+}
+
+fn same_recovery_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
 }
 
 fn flush_pending(pending: &mut HashMap<(PathBuf, u64), Option<(Option<PathBuf>, String, String)>>) {
@@ -194,6 +228,26 @@ fn clear_recovery_sync(dir: &Path, id: u64) -> io::Result<()> {
     Ok(())
 }
 
+fn clear_recovery_by_path_sync(dir: &Path, target: &Path) -> io::Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let (doc_path, _, _) = parse_recovery(&raw);
+        if doc_path.as_deref().is_some_and(|p| same_recovery_path(p, target)) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
+}
+
 pub fn write_recovery(document: &EditorDocument) -> io::Result<()> {
     if !document.dirty {
         return Ok(());
@@ -208,7 +262,23 @@ pub fn write_recovery(document: &EditorDocument) -> io::Result<()> {
 }
 
 pub fn clear_recovery(id: u64) -> io::Result<()> {
-    recovery_sender().send(RecoveryCmd::Clear { dir: recovery_dir(), id })
+    clear_recovery_for(id, None)
+}
+
+pub fn clear_recovery_for(id: u64, path: Option<&Path>) -> io::Result<()> {
+    recovery_sender().send(RecoveryCmd::Clear {
+        dir: recovery_dir(),
+        id,
+        path: path.map(Path::to_path_buf),
+    })
+    .map_err(io::Error::other)
+}
+
+pub fn remove_recovery_file(path: &Path) -> io::Result<()> {
+    recovery_sender()
+        .send(RecoveryCmd::RemoveFile {
+            path: path.to_path_buf(),
+        })
         .map_err(io::Error::other)
 }
 
@@ -220,6 +290,7 @@ pub fn flush_recovery() {
 }
 
 pub fn read_recovery_by_id(id: u64) -> Option<(Option<PathBuf>, String, String)> {
+    flush_recovery();
     let path = recovery_dir().join(format!("{id}.recovery"));
     Some(parse_recovery(&fs::read_to_string(path).ok()?))
 }
@@ -238,7 +309,16 @@ fn parse_recovery(raw: &str) -> (Option<PathBuf>, String, String) {
     (doc_path, language, body.to_owned())
 }
 
-pub fn scan_recovery() -> io::Result<Vec<(Option<PathBuf>, String)>> {
+#[derive(Debug, Clone)]
+pub struct RecoveryEntry {
+    pub file: PathBuf,
+    pub id: Option<u64>,
+    pub path: Option<PathBuf>,
+    pub language: String,
+    pub body: String,
+}
+
+pub fn scan_recovery() -> io::Result<Vec<RecoveryEntry>> {
     flush_recovery();
     let dir = recovery_dir();
     if !dir.exists() {
@@ -250,8 +330,20 @@ pub fn scan_recovery() -> io::Result<Vec<(Option<PathBuf>, String)>> {
         if !entry.file_type()?.is_file() {
             continue;
         }
-        let (path, _, body) = parse_recovery(&fs::read_to_string(entry.path())?);
-        out.push((path, body));
+        let file = entry.path();
+        let id = file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".recovery"))
+            .and_then(|s| s.parse::<u64>().ok());
+        let (path, language, body) = parse_recovery(&fs::read_to_string(&file)?);
+        out.push(RecoveryEntry {
+            file,
+            id,
+            path,
+            language,
+            body,
+        });
     }
     Ok(out)
 }
@@ -296,5 +388,23 @@ mod tests {
         assert_eq!(rec.2, "fn demo() {}");
         clear_recovery(101).unwrap();
         flush_recovery();
+    }
+
+    #[test]
+    fn clear_recovery_for_removes_stale_ids_with_same_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("discarded.py");
+        fs::write(&file, "original\n").unwrap();
+
+        let mut old = EditorDocument::open(707, &file).unwrap();
+        old.set_text("unsaved old edit\n".into());
+        write_recovery(&old).unwrap();
+        flush_recovery();
+        assert!(read_recovery_by_id(707).is_some());
+
+        // Discarding under a new document ID (e.g. after restart) must still clear 707.recovery.
+        clear_recovery_for(1, Some(&file)).unwrap();
+        flush_recovery();
+        assert!(read_recovery_by_id(707).is_none());
     }
 }

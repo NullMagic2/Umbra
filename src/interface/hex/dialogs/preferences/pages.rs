@@ -8,7 +8,7 @@ fn hint(page: &WidgetBox, text: &str, width: usize) -> Result<WidgetBox> {
         if line.chars().count() + 1 + word.chars().count() > width && !line.is_empty() {
             label(&block, &line, false)?
                 .widget()
-                .set_size_request(-1, 19)?;
+                .set_size_request(-1, 19);
             line.clear();
         }
         if !line.is_empty() {
@@ -18,7 +18,7 @@ fn hint(page: &WidgetBox, text: &str, width: usize) -> Result<WidgetBox> {
     }
     label(&block, &line, false)?
         .widget()
-        .set_size_request(-1, 19)?;
+        .set_size_request(-1, 19);
     add(page, block.clone(), false)?;
     Ok(block)
 }
@@ -29,14 +29,14 @@ pub(super) fn permissions(
 ) -> Result<impl Fn() -> settings::ToolPermissions + use<>> {
     let lang = s.ui_language;
     let p = &s.tool_permissions;
-    page.set_spacing(0)?;
+    page.set_spacing(0);
     hint(page, tr(lang, "perm.hint"), 101)?;
     let permission = |key, detail, width, on| -> Result<CheckButton> {
         let b = tick(page, tr(lang, key), on)?;
-        b.widget().set_margins(margins(4, 0, 14, 2))?;
+        b.widget().set_margins(margins(4, 0, 14, 2));
         hint(page, tr(lang, detail), width)?
             .widget()
-            .set_margins(margins(24, 0, 0, 0))?;
+            .set_margins(margins(24, 0, 0, 0));
         Ok(b)
     };
     let dev = permission("perm.compile", "perm.compile_detail", 95, p.compile_debug)?;
@@ -65,7 +65,7 @@ impl Ui {
         let s = &self.model.settings;
         let profile = s.active_profile();
         let toolbar = line(system)?;
-        toolbar.set_spacing(7)?;
+        toolbar.set_spacing(7);
         label(&toolbar, "Preset:", false)?;
         label(
             system,
@@ -73,7 +73,7 @@ impl Ui {
             false,
         )?
         .widget()
-        .set_size_request(-1, 19)?;
+        .set_size_request(-1, 19);
         let prompt = self.pref_text(system, &profile.system_prompt)?;
         let presets = Rc::new(RefCell::new(profile.prompt_presets));
         let names = {
@@ -180,7 +180,7 @@ impl Ui {
         };
         refresh()?;
         let toolbar = line(page)?;
-        toolbar.set_spacing(8)?;
+        toolbar.set_spacing(8);
         let picker = Picker::new(self, dialog);
         let (dest, reload, selected) = (paths.clone(), refresh.clone(), index.clone());
         let insert = action_button(&toolbar, "Add directory…", 128, move || {
@@ -238,7 +238,7 @@ impl Ui {
             pe.show_debug,
         )?;
         let grid = column();
-        grid.widget().set_margins(margins(0, 0, 8, 10))?;
+        grid.widget().set_margins(margins(0, 0, 8, 10));
         add(page, grid.clone(), false)?;
         let field = |title| field_row(&grid, title, 230);
         let model_row = field("Embedding model:")?;
@@ -271,7 +271,7 @@ impl Ui {
         let actions = line(page)?;
         let status = label(page, "", false)?;
         status.set_ellipsize(tk::TextEllipsizeMode::End)?;
-        status.set_width_chars(1)?;
+        status.set_width_chars(1);
         let settings = s.clone();
         let connection = {
             let (key, url, model, enabled, hybrid) = (

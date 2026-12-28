@@ -9,7 +9,7 @@ pub(super) struct Formatting {
 }
 
 pub(super) fn init(view: &TextView) -> Result {
-    use tk::text_tag::TextTagProperties;
+    use tk::TextTagProperties;
     let buf = view.get_buffer();
     for (name, color) in [
         ("heading", "#9dd9ff"),
@@ -22,8 +22,12 @@ pub(super) fn init(view: &TextView) -> Result {
     ] {
         let mut props = TextTagProperties::default();
         if !color.is_empty() {
-            props.foreground =
-                Some(tk::color::GdkRgba::parse(color)?.to_profiled(tk::color::RgbProfile::Srgb)?);
+            let rgba = tk::color::GdkRgba::parse(color)?;
+            props.foreground = Some(tk::color::ProfiledColor::new(
+                [rgba.red, rgba.green, rgba.blue],
+                rgba.alpha,
+                tk::color::RgbProfile::Srgb,
+            )?);
         }
         match name {
             "bold" | "heading" => props.font_weight = Some(700),
@@ -39,7 +43,7 @@ pub(super) fn init(view: &TextView) -> Result {
 impl Formatting {
     pub fn update(
         &self,
-        buf: &tk::text_buffer::TextBuffer,
+        buf: &tk::TextBuffer,
         displayed: &str,
         text: &str,
         previous: &[(Range<usize>, &'static str)],
@@ -65,14 +69,17 @@ impl Formatting {
         let mut ranges = Vec::with_capacity(self.spans.len());
         for (range, style) in &self.spans {
             if !range.is_empty() {
-                ranges.push((
-                    buf.tag_table().lookup(style).ok_or("Missing transcript style")?,
-                    image.iter_at_byte(range.start)?.offset(),
-                    image.iter_at_byte(range.end)?.offset(),
-                ));
+                ranges.push(tk::TextTagRange {
+                    tag: buf.tag_table().lookup(style).ok_or("Missing transcript style")?,
+                    range: tk::TextSelection {
+                        start: image.iter_at_byte(range.start)?.offset(),
+                        end: image.iter_at_byte(range.end)?.offset(),
+                    },
+                });
             }
         }
-        Ui::sync_tags(buf, ranges)
+        buf.set_tag_ranges(ranges)?;
+        Ok(())
     }
 
     // Keep file references clickable even when the model omitted Markdown link syntax.

@@ -1,7 +1,8 @@
 use super::*;
+use std::cell::RefCell;
 use tk::{
-    dialog::{DialogOutcome, ResponseId},
-    file_chooser::{FileChooserAction, FileChooserDesktopSettings, FileChooserNative},
+    dialog::ResponseId,
+    file_chooser::{FileChooserAction, FileChooserDesktopSettings, FileChooserNative, FileLocation},
     file_filter::{FileFilter, FilterMimeDatabase},
 };
 
@@ -88,7 +89,7 @@ impl Picker {
         }));
         native.set_cancel_label(Some("Cancel"));
         let window = native.fallback_dialog().window();
-        window.set_default_size(1080, 680)?;
+        window.set_default_size(1080, 680);
         window.set_destroy_with_parent(true);
         let chooser = native.chooser();
         if multiple {
@@ -105,15 +106,8 @@ impl Picker {
             .set_margins(tk::widget_layout::WidgetMargins {
                 right: 10,
                 ..Default::default()
-            })?;
-        for entry in [
-            chooser.name_entry(),
-            chooser.location_entry(),
-            chooser.search_entry(),
-            chooser.new_folder_name_entry(),
-        ] {
-            entry_menu(&entry, &parent)?;
-        }
+            });
+        entry_menu(&chooser.search_entry(), &parent)?;
         let filter = |name: &str, patterns: &[&str]| -> Result {
             let filter = FileFilter::new();
             filter.set_name(Some(name));
@@ -139,36 +133,37 @@ impl Picker {
             .filter(|p| p.is_dir())
             .unwrap_or(&self.folder);
         native.set_current_folder(folder)?;
-        if let Some(name) = suggested.and_then(Path::file_name) {
-            native.set_current_name(&name.to_string_lossy())?;
-        }
-        let response = native.response_async()?;
-        if action == FileChooserAction::Save {
-            let name = chooser.name_entry();
-            window.set_focus(Some(&OwnedWidget::new(name.clone())))?;
-            name.editable().select_region(0, None);
-        } else {
-            window.set_focus(Some(&OwnedWidget::new(chooser.tree_view())))?;
+        if let Some(suggested) = suggested.filter(|p| p.exists()) {
+            let _ = chooser.set_filename(suggested);
         }
         let tx = self.tx.clone();
-        self.clipboard.context.spawn_local(async move {
-            let accepted = response.await == DialogOutcome::Response(ResponseId::ACCEPT);
-            let result = if accepted {
+        let apply = RefCell::new(Some(apply));
+        let dialog_handle = native.clone();
+        native.native_dialog().connect_response(move |(_, resp)| {
+            let Some(apply) = apply.borrow_mut().take() else {
+                return;
+            };
+            let accepted = *resp == ResponseId::ACCEPT;
+            let result: std::result::Result<Vec<PathBuf>, tk::ToolkitError> = if accepted {
                 if multiple {
-                    native.get_filenames().and_then(|paths| {
+                    dialog_handle.get_uris().and_then(|uris| {
+                        let paths: Vec<PathBuf> = uris
+                            .into_iter()
+                            .filter_map(|u| FileLocation::from_uri(&u).ok().map(|l| l.path().to_path_buf()))
+                            .collect();
                         if paths.is_empty() {
-                            native.get_filename().map(|p| p.into_iter().collect())
+                            dialog_handle.get_filename().map(|p| p.into_iter().collect())
                         } else {
                             Ok(paths)
                         }
                     })
                 } else {
-                    native.get_filename().map(|p| p.into_iter().collect())
+                    dialog_handle.get_filename().map(|p| p.into_iter().collect())
                 }
             } else {
                 Ok(Vec::new())
             };
-            let _ = native.destroy();
+            let _ = dialog_handle.destroy();
             let result = match result {
                 Ok(paths) if !paths.is_empty() => apply(paths),
                 Ok(_) => Ok(()),
@@ -179,6 +174,10 @@ impl Picker {
                 let _ = tx.send(Box::new(move |_| Err(message.into())));
             }
         });
+        native.show()?;
+        if action != FileChooserAction::Save {
+            let _ = window.set_focus(Some(&OwnedWidget::new(chooser.tree_view())));
+        }
         Ok(())
     }
 }
@@ -191,7 +190,7 @@ pub(super) fn entry_menu(entry: &Entry, parent: &Window) -> Result {
     menu.attach_to_widget(&entry.widget(), None)?;
     menu::history_items(&menu, field_history::entry(entry)?)?;
     let item = |title: &str,
-                f: fn(&Entry) -> std::result::Result<(), tk::entry::EntryError>|
+                f: fn(&Entry) -> std::result::Result<(), tk::ToolkitError>|
      -> Result<MenuItem> {
         let item = MenuItem::new_with_label(title)?;
         let weak = entry.downgrade();
@@ -218,7 +217,7 @@ pub(super) fn entry_menu(entry: &Entry, parent: &Window) -> Result {
     entry.widget().connect_specific_event(
         tk::widget::WidgetEventKind::ButtonPress,
         move |event| {
-            if !event.event.triggers_context_menu() {
+            if !is_context_menu_event(&event.event) {
                 return false;
             }
             let Some(entry) = weak.upgrade() else {

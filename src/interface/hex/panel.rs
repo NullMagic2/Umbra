@@ -179,8 +179,8 @@ pub(super) fn frame(widget: &WidgetState, style: Frame) -> Result {
 pub(super) fn control(b: Button, name: &str, width: i32, icon: Option<&str>) -> Result<Button> {
     let w = b.widget();
     w.set_name(Some(name))?;
-    w.set_alignment(WidgetLayoutAxis::Vertical, WidgetAlignment::Center)?;
-    w.set_size_request(width, 26)?;
+    w.set_alignment(WidgetLayoutAxis::Vertical, WidgetAlignment::Center);
+    w.set_size_request(width, 26);
     frame(&w, Frame::Button)?;
     if let Some(icon) = icon {
         // Resolve the same symbolic actions as the original Ubuntu panel.
@@ -208,7 +208,7 @@ pub(super) fn control(b: Button, name: &str, width: i32, icon: Option<&str>) -> 
             if name == "icon" {
                 b.set_label_option(None)?;
             } else {
-                b.set_image_spacing(5)?;
+                b.set_image_spacing(5);
             }
             b.set_always_show_image(true)?;
             let image = tk::image::Image::new_from_scaled_pixels(
