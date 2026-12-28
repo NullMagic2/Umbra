@@ -75,7 +75,6 @@ impl Ui {
             &self.runtime.window_environment(),
         )?;
         let window = dialog.window();
-        disarm_window_control_focus(&window);
         let class = self.window.get_wmclass();
         window.set_wmclass(class.name.as_deref(), class.class.as_deref())?;
         window.set_transient_for(Some(&self.window))?;

@@ -16,16 +16,9 @@ curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profi
 
 # Keep HexTk outside the editor tree. Pin the source so a replaced GitHub
 # release cannot silently change the statically linked toolkit.
-hextk_commit=ead01f90259b3a0356b8f7694a5c7b672e03eb74
+hextk_commit=fbed1612d30b26e1e22654ca0c9832a298a43992
 HEXTK_SDK_ROOT=$(mktemp -d)
 export HEXTK_SDK_ROOT
-if [[ -n "${HEXTK_SDK_DEB:-}" ]]; then
-    echo "2e57af7b33ed04bcc17693821bf04ec0a118c56e7ebbb3d5ac742d101f0ce594  $HEXTK_SDK_DEB" | sha256sum -c -
-    sdk=./usr/lib/x86_64-linux-gnu/hextk
-    if rustc -vV | cmp -s - <(dpkg-deb --fsys-tarfile "$HEXTK_SDK_DEB" | tar -xOf - "$sdk/rustc.txt"); then
-        dpkg-deb -x "$HEXTK_SDK_DEB" "$HEXTK_SDK_ROOT"
-    fi
-fi
 if [[ ! -d "$HEXTK_SDK_ROOT/usr/lib" ]]; then
     # HexTk's Cargo.toml uses the Ubuntu serde_json source by absolute path.
     if [[ ! -f /usr/share/cargo/registry/serde_json-1.0.145/Cargo.toml ]]; then
