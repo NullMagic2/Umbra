@@ -314,22 +314,20 @@ impl Ui {
             return Ok(());
         };
         let tx = self.tx.clone();
-        std::thread::Builder::new()
-            .name("umbra-outline".into())
-            .spawn(move || {
-                let tree = source.tree();
-                let _ = tx.send(Box::new(move |ui| {
-                    if ui
-                        .model
-                        .active_graph_source()
-                        .is_some_and(|active| Arc::ptr_eq(&active, &source))
-                        && *ui.sidebar.shown_outline.borrow() != tree
-                    {
-                        ui.refresh_files()?;
-                    }
-                    Ok(())
-                }));
-            })?;
+        tk::submit_cpu(move || {
+            let tree = source.tree();
+            let _ = tx.send(Box::new(move |ui| {
+                if ui
+                    .model
+                    .active_graph_source()
+                    .is_some_and(|active| Arc::ptr_eq(&active, &source))
+                    && *ui.sidebar.shown_outline.borrow() != tree
+                {
+                    ui.refresh_files()?;
+                }
+                Ok(())
+            }));
+        })?;
         Ok(())
     }
 

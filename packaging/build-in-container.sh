@@ -16,7 +16,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profi
 
 # Keep HexTk outside the editor tree. Pin the source so a replaced GitHub
 # release cannot silently change the statically linked toolkit.
-hextk_commit=fbed1612d30b26e1e22654ca0c9832a298a43992
+hextk_commit=578a6d7b6ceb211e5649806d51336cd8ab065aa7
 HEXTK_SDK_ROOT=$(mktemp -d)
 export HEXTK_SDK_ROOT
 if [[ ! -d "$HEXTK_SDK_ROOT/usr/lib" ]]; then

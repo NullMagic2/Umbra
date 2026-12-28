@@ -408,10 +408,10 @@ impl Ui {
         }
         self.status("Reading Cargo targets…");
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
+        tk::submit_io(move || {
             let metadata = cargo::discover(&target.root);
             let _ = tx.send(Box::new(move |ui| ui.show_cargo_settings(target, metadata)));
-        });
+        })?;
         Ok(())
     }
 
@@ -563,34 +563,35 @@ impl Ui {
         }
         self.status(title);
         let tx = self.tx.clone();
-        let worker = std::thread::Builder::new()
-            .name(format!("Umbra {mode:?}"))
-            .spawn(move || {
-                let result = std::panic::catch_unwind(|| {
-                    commands::execute(
-                        mode,
-                        plan,
-                        args,
-                        &cancel,
-                        &mut |msg| {
-                            let _ = tx.send(Box::new(move |ui| ui.command_status(mode, msg)));
-                        },
-                        &mut |chunk| {
-                            let text = chunk.to_owned();
-                            let _ = tx.send(Box::new(move |ui| ui.append_output(mode, &text)));
-                        },
-                    )
-                })
-                .unwrap_or_else(|_| {
-                    (
-                        format!("{mode:?} failed"),
-                        "The command worker stopped unexpectedly.".into(),
-                    )
-                });
-                let _ = tx.send(Box::new(move |ui| ui.finish_command(mode, result)));
+        let worker = tk::thread(format!("Umbra {mode:?}")).try_run(move |_| {
+            let result = std::panic::catch_unwind(|| {
+                commands::execute(
+                    mode,
+                    plan,
+                    args,
+                    &cancel,
+                    &mut |msg| {
+                        let _ = tx.send(Box::new(move |ui| ui.command_status(mode, msg)));
+                    },
+                    &mut |chunk| {
+                        let text = chunk.to_owned();
+                        let _ = tx.send(Box::new(move |ui| ui.append_output(mode, &text)));
+                    },
+                )
+            })
+            .unwrap_or_else(|_| {
+                (
+                    format!("{mode:?} failed"),
+                    "The command worker stopped unexpectedly.".into(),
+                )
             });
-        if let Err(err) = worker {
-            self.finish_command(mode, (format!("{mode:?} failed"), err.to_string()))?;
+            let _ = tx.send(Box::new(move |ui| ui.finish_command(mode, result)));
+        });
+        match worker {
+            Ok(handle) => handle.detach(),
+            Err(err) => {
+                self.finish_command(mode, (format!("{mode:?} failed"), err.to_string()))?;
+            }
         }
         Ok(())
     }

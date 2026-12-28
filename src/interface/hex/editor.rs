@@ -517,7 +517,7 @@ impl Ui {
         let config = self.model.settings.project.clone();
         let key = self.model.settings.active_project_key();
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
+        let _ = tk::submit_io(move || {
             let graph = AppModel::build_project_index(&config);
             let _ = tx.send(Box::new(move |ui| {
                 if ui.model.settings.active_project_key() == key {

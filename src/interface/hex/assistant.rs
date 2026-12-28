@@ -5,7 +5,6 @@ use crate::{
     tools::{self, AppToolRequest as Request, ToolOutput},
 };
 use serde_json::{Value, json};
-use std::thread;
 
 type Reply = mpsc::Sender<std::result::Result<ToolOutput, String>>;
 fn output(value: Value) -> ToolOutput {
@@ -561,7 +560,7 @@ impl Ui {
         self.cancel = Some(cancel.clone());
         let tx = self.tx.clone();
         self.status("Compacting conversation…");
-        thread::spawn(move || {
+        tk::submit_net(move || {
             let result = client.compact_conversation_now(model.as_deref(), &mut history, &cancel);
             let _ = tx.send(Box::new(move |ui| {
                 ui.cancel = None;
@@ -578,7 +577,7 @@ impl Ui {
                     }
                 }
             }));
-        });
+        })?;
         Ok(())
     }
     pub(super) fn model_lifecycle(&mut self, load: bool) -> Result {
@@ -594,7 +593,7 @@ impl Ui {
         if load && self.cancel.is_none() {
             self.cancel = Some(cancel.clone());
         }
-        thread::spawn(move || {
+        tk::submit_net(move || {
             let result = if load {
                 client.load_model(&info, &cancel, |_, _| {})
             } else {
@@ -612,7 +611,7 @@ impl Ui {
                 ui.status(message);
                 Ok(())
             }));
-        });
+        })?;
         Ok(())
     }
     fn append(&mut self, text: &str) {
@@ -780,7 +779,7 @@ impl Ui {
         let queue = agent::shared_message_queue();
         self.agent_running = true;
         let tx = self.tx.clone();
-        thread::spawn(move || {
+        let worker = tk::thread("umbra-agent").try_run(move |_| {
             let result = client.ask_streaming(
                 Some(&model),
                 vision,
@@ -859,6 +858,14 @@ impl Ui {
                 Ok(())
             }));
         });
+        match worker {
+            Ok(handle) => handle.detach(),
+            Err(err) => {
+                self.agent_running = false;
+                self.cancel = None;
+                return Err(err.into());
+            }
+        }
         Ok(())
     }
     fn target(&self, m: &str) -> Result<PathBuf> {
@@ -1235,7 +1242,7 @@ impl Ui {
         let tx = self.tx.clone();
         self.log.user(title, 0);
         self.status(format!("{title}…"));
-        thread::spawn(move || {
+        if let Err(err) = tk::submit_net(move || {
             let lang = context.active_language.as_deref().unwrap_or("Plain text");
             let original = context.active_file_text.as_deref().unwrap_or_default();
             let selection = context.selected_text.as_deref().unwrap_or_default();
@@ -1362,7 +1369,10 @@ impl Ui {
                     }
                 })
             }));
-        });
+        }) {
+            self.cancel = None;
+            return Err(err.into());
+        }
         Ok(())
     }
 }

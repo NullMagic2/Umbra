@@ -415,22 +415,25 @@ fn background_task<T: Send + 'static>(
     work: impl FnOnce() -> std::result::Result<T, String> + Send + 'static,
     done: impl Fn(T) -> String + 'static,
 ) {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(work());
-    });
-    let status = label.clone();
-    let _ = runtime.main_loop().timeout_add(100, move || {
-        if status.widget().is_destroyed() {
-            return false;
-        }
-        let message = match rx.try_recv() {
-            Ok(Ok(result)) => done(result),
-            Ok(Err(e)) => e,
-            Err(mpsc::TryRecvError::Empty) => return true,
-            Err(_) => "Embedding task stopped".into(),
-        };
-        let _ = status.set_text(message);
-        false
-    });
+    tk::net(work)
+        .then_ui_or_err(
+            &runtime.context(),
+            label,
+            move |status, result| {
+                if !status.widget().is_destroyed() {
+                    let message = match result {
+                        Ok(value) => done(value),
+                        Err(e) => e,
+                    };
+                    let _ = status.set_text(message);
+                }
+            },
+            label,
+            |status, _| {
+                if !status.widget().is_destroyed() {
+                    let _ = status.set_text("Embedding task stopped");
+                }
+            },
+        )
+        .detach();
 }

@@ -2,7 +2,9 @@
 mod local;
 use super::*;
 use crate::settings::AiProvider;
-use std::{thread, time::Instant};
+use std::time::Instant;
+#[cfg(test)]
+use std::thread;
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Choice {
@@ -224,21 +226,28 @@ impl Server {
 fn discover(servers: Vec<Server>, force_refresh: bool) -> (Vec<Choice>, Vec<Issue>) {
     let mut choices = Vec::new();
     let mut errors = Vec::new();
-    thread::scope(|scope| {
-        let jobs: Vec<_> = servers
-            .into_iter()
-            .map(|server| scope.spawn(move || server.catalog(force_refresh)))
-            .collect();
-        for job in jobs {
-            match job.join() {
-                Ok((rows, error)) => {
-                    choices.extend(rows);
-                    errors.extend(error);
-                }
-                Err(_) => errors.push(Issue::Other("Model discovery stopped unexpectedly".into())),
+    let count = servers.len();
+    let (tx, rx) = mpsc::channel();
+    for server in servers {
+        let tx = tx.clone();
+        tk::net(move || server.catalog(force_refresh))
+            .run_then(move |outcome| {
+                let _ = tx.send(outcome);
+            })
+            .detach();
+    }
+    drop(tx);
+    for _ in 0..count {
+        match rx.recv() {
+            Ok(Ok((rows, error))) => {
+                choices.extend(rows);
+                errors.extend(error);
+            }
+            Ok(Err(_)) | Err(_) => {
+                errors.push(Issue::Other("Model discovery stopped unexpectedly".into()));
             }
         }
-    });
+    }
     choices.sort_by_key(|row| !row.info.loaded);
     (choices, errors)
 }
@@ -300,7 +309,7 @@ impl Ui {
         let refresh = self.model_refresh;
         let servers = Server::configured(&self.model.settings);
         let tx = self.tx.clone();
-        thread::spawn(move || {
+        let _ = tk::submit_net(move || {
             let (rows, errors) = discover(servers, !quiet);
             let _ = tx.send(Box::new(move |ui| {
                 if refresh != ui.model_refresh {
